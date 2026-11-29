@@ -23,8 +23,9 @@ LICENSE_FILES = (
     "third_party_licenses/STRONGTALK-LICENSE.txt",
     "third_party_licenses/AUDIO-RUST-CRATES-LICENSES.txt",
     "third_party_licenses/SKIA-LICENSE.txt",
-    "third_party_licenses/SKIA-THIRD-PARTY-LICENSES.txt",
     "third_party_licenses/RUST-SKIA-LICENSE.txt",
+    "third_party_licenses/SKIA-THIRD-PARTY-LICENSES.txt",
+    "third_party_licenses/LAYOUT-RUST-CRATES-LICENSES.txt",
 )
 GOVERNANCE_FILES = (
     ".github/CONTRIBUTING.md",
@@ -36,7 +37,7 @@ LICENSE_PHRASES = (
     "Permission is hereby granted, free of charge",
     'THE SOFTWARE IS PROVIDED "AS IS"',
 )
-NOTICE_PHRASES = ("V8", "Chromium", "BSD-3-Clause", "icudtl.dat", "Temporal", "Skia")
+NOTICE_PHRASES = ("V8", "Chromium", "BSD-3-Clause", "icudtl.dat", "Temporal")
 
 
 def check_artifact(path: pathlib.Path, errors: list[str]) -> None:

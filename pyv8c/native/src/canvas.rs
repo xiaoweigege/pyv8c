@@ -432,6 +432,31 @@ impl RasterCanvas {
 
     fn draw_path(
         &mut self,
+        parts: Vec<Vec<(f32, f32)>>,
+        rgba: Rgba,
+        gradient: Option<Gradient>,
+        blend: &str,
+        stroke: Option<Stroke>,
+        even_odd: bool,
+    ) -> PyResult<()> {
+        let mut path = PathBuilder::new();
+        if even_odd {
+            path.set_fill_type(PathFillType::EvenOdd);
+        }
+        for part in parts {
+            let closed = part.len() > 1 && part.first() == part.last();
+            let points: Vec<_> = part.into_iter().map(Point::from).collect();
+            path.add_polygon(&points, closed);
+        }
+        self.with_surface(|surface| {
+            surface
+                .canvas()
+                .draw_path(&path.detach(), &brush(rgba, gradient, blend, stroke));
+        })
+    }
+
+    fn draw_verbs(
+        &mut self,
         verbs: Vec<(String, Vec<f32>)>,
         rgba: Rgba,
         gradient: Option<Gradient>,

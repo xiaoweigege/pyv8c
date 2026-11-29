@@ -2,6 +2,7 @@ use pyo3::{ffi, prelude::*};
 
 mod audio;
 mod canvas;
+mod layout_document;
 mod png;
 
 unsafe extern "C" {
@@ -15,11 +16,12 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     audio::register(&audio_module)?;
     module.add("audio", audio_module)?;
     module.add_function(wrap_pyfunction!(png::zlib_level1, module)?)?;
-    module.add_class::<canvas::RasterCanvas>()?;
-    module.add_class::<canvas::RasterImage>()?;
 
     // The C++ initializer returns a new reference or sets a Python exception.
     let dom_module = unsafe { Bound::from_owned_ptr_or_err(py, pyv8c_create_dom_module()) }?;
     module.add("dom", dom_module)?;
+    module.add_class::<canvas::RasterCanvas>()?;
+    module.add_class::<canvas::RasterImage>()?;
+    layout_document::register(module)?;
     Ok(())
 }
