@@ -11,6 +11,7 @@ from ....foundation.arguments import (MISSING, IdlArgumentError, boolean, dom_st
 from ...page_errors import IndexSizeError, PageTypeError
 from .bitmap import ImageData, bitmap_source_image, signature_error
 from .colors import canvas_color, number_text, parse_color, serialize_color
+from .pixels import PixelSurface
 from .contexts import enum_error
 from .gradient import CanvasGradient
 from .text import TextMetrics
@@ -139,7 +140,9 @@ class CanvasRenderingContext2D:
             from PIL import Image, ImageDraw
             self._image = Image.new("RGBA", (canvas._width, canvas._height), (0, 0, 0, 0))
             self._draw = ImageDraw.Draw(self._image)
-        except ImportError: self._image = self._draw = None
+        except ImportError:
+            self._image = PixelSurface(canvas._width, canvas._height)
+            self._draw = None
     def _reset(self):
         creation = self._creation
         self.__init__(self._canvas)
@@ -259,7 +262,8 @@ class CanvasRenderingContext2D:
         The family list goes through the table layout measures with, so the glyphs on the
         surface and the width reported for them come from one face.
         """
-        if self._image is None: return None
+        if self._image is None or isinstance(self._image, PixelSurface):
+            return None
         from PIL import ImageFont
         from ...dom import layout
         from ....foundation.environment import environment_of
@@ -325,6 +329,9 @@ class CanvasRenderingContext2D:
                 " parameter 1 is not of type 'ImageData'.")
         if self._image is None:
             return
+        if isinstance(self._image, PixelSurface):
+            self._put_pixels(data, dx, dy, dirty)
+            return
         from PIL import Image
         width, height = data._width, data._height
         pixels = bytearray(int(data._data[index]) for index in range(4 * width * height))
@@ -351,6 +358,27 @@ class CanvasRenderingContext2D:
             source = source.crop((left, top, right, bottom))
             x += left; y += top
         # putImageData deliberately ignores the current transform and compositing state.
+        self._image.paste(source, (x, y))
+
+    def _put_pixels(self, data, dx, dy, dirty):
+        """Straight RGBA onto the pixel buffer. Opaque white needs no premultiply round trip."""
+        width, height = data._width, data._height
+        pixels = bytearray(int(data._data[index]) for index in range(4 * width * height))
+        source = PixelSurface(width, height, pixels)
+        x, y = int(float(number(dx))), int(float(number(dy)))
+        if len(dirty) >= 4:
+            sx, sy, sw, sh = (int(float(number(value))) for value in dirty[:4])
+            if sw < 0:
+                sx, sw = sx + sw, -sw
+            if sh < 0:
+                sy, sh = sy + sh, -sh
+            left, top = max(0, sx), max(0, sy)
+            right, bottom = min(width, sx + sw), min(height, sy + sh)
+            if right <= left or bottom <= top:
+                return
+            source = source.crop((left, top, right, bottom))
+            x += left
+            y += top
         self._image.paste(source, (x, y))
 
     def _device(self, x, y):
@@ -390,9 +418,38 @@ class CanvasRenderingContext2D:
                     draw.polygon(points, fill=255)
         self._paint(self._fill, polygons)
 
+    def _axis_aligned_rect(self, x, y, w, h):
+        """A half-open device rectangle, or ``None`` when this buffer will not paint it.
+
+        The right and bottom edges are excluded, matching ``_draw_rect_mask``: ``fillRect``
+        of an integral 1×1 covers one pixel. A rotated or non-integral rectangle is left
+        unpainted. Zero width or height covers nothing.
+        """
+        if float(w) == 0 or float(h) == 0:
+            return None
+        a, b, c, d, _e, _f = self._transform
+        if not ((abs(b) < 1e-12 and abs(c) < 1e-12) or (abs(a) < 1e-12 and abs(d) < 1e-12)):
+            return None
+        box = self._rect(x, y, w, h)
+        if not all(abs(value - round(value)) < 1e-9 for value in box):
+            return None
+        left, top, right, bottom = (round(value) for value in box)
+        return (left, top, right, bottom)
+
     def fn_fillRect(self, x=0, y=0, w=0, h=0, *_):
+        if isinstance(self._image, PixelSurface):
+            if not isinstance(self._fill, CanvasGradient):
+                box = self._axis_aligned_rect(x, y, w, h)
+                if box is not None:
+                    self._image.fill_rect(box, canvas_color(self._fill))
+            return
         self._paint(self._fill, lambda draw: self._draw_rect_mask(draw, x, y, w, h))
     def fn_clearRect(self, x=0, y=0, w=0, h=0, *_):
+        if isinstance(self._image, PixelSurface):
+            box = self._axis_aligned_rect(x, y, w, h)
+            if box is not None:
+                self._image.clear_rect(box)
+            return
         if self._image is not None:
             from PIL import Image, ImageDraw
             mask = Image.new('L', self._image.size)
@@ -421,12 +478,102 @@ class CanvasRenderingContext2D:
             else:
                 self._draw.text(corner, text, font=font, fill=None,
                                 stroke_width=1, stroke_fill=stroke)
+    def _shaped_text(self, text):
+        """Glyphs from the same face ``measureText`` uses, or ``None`` without a file."""
+        from ...dom import layout
+        from ....foundation.environment import environment_of
+        style = self._font_style()
+        environment = environment_of(getattr(self._canvas, "_services", None))
+        run, record = layout._shaped(text, style, environment)
+        path = layout._face_path(record) if record is not None else None
+        index = getattr(record, "index", 0) if record is not None else 0
+        size = layout._font_size(style)
+        shaped = None
+        if (run is not None and run.faces and run.glyphs
+                and len(run.glyphs) == len(run.advances) == len(run.offsets)):
+            pen, positions = 0.0, []
+            for advance, (offset_x, offset_y) in zip(run.advances, run.offsets):
+                positions.append((pen + offset_x, -offset_y))
+                pen += advance
+            glyphs = [int(glyph) for glyph in run.glyphs]
+            if glyphs and all(0 <= glyph <= 65535 for glyph in glyphs):
+                path, index = run.faces[0]
+                shaped = (pen, [(run.faces[0], glyphs, positions)])
+        if not path:
+            return None
+        return str(path), int(index), float(size), shaped
+
+    def _skia_text(self, text, x, y, color, *, stroke=False):
+        """Draw one run with Skia and blend it onto the pixel buffer.
+
+        The temporary surface starts clear, so this is source-over. Rectangles
+        stay on ``PixelSurface`` and ``toDataURL`` keeps the existing PNG encoder.
+        """
+        if not isinstance(self._image, PixelSurface) or isinstance(color, CanvasGradient):
+            return
+        try:
+            from pyv8c._native import RasterCanvas
+        except ImportError:
+            return
+        if RasterCanvas is None:
+            return
+        text, x, y = str(text), float(x), float(y)
+        if not text or not math.isfinite(x) or not math.isfinite(y):
+            return
+        width, height = int(self._canvas._width), int(self._canvas._height)
+        if width <= 0 or height <= 0:
+            return
+        shaped = self._shaped_text(text)
+        if shaped is None:
+            return
+        path, index, size, runs = shaped
+        anchor = self._text_anchor()
+        stroke_state = None
+        if stroke:
+            stroke_state = (self._line_cap, self._line_join,
+                            [float(value) for value in self._line_dash])
+        surface = RasterCanvas(width, height)
+        surface.draw_text(text, (x, y), tuple(float(value) for value in self._transform),
+                          (path, index, size), (anchor[0], anchor[1]), canvas_color(color),
+                          None, "source-over", stroke_state, runs)
+        self._image.source_over(surface.read(0, 0, width, height))
+
+    def _skia_fill(self, rule):
+        """Fill the current path with Skia and blend it onto the pixel buffer.
+
+        Coordinates are already in device space. A gradient is left unpainted,
+        the same way text leaves a gradient unpainted. Integer ``fillRect`` and
+        the PNG encoder stay on the pixel buffer.
+        """
+        if not isinstance(self._image, PixelSurface) or isinstance(self._fill, CanvasGradient):
+            return
+        try:
+            from pyv8c._native import RasterCanvas
+        except ImportError:
+            return
+        if RasterCanvas is None:
+            return
+        verbs = self._path.fill_verbs()
+        if not verbs:
+            return
+        width, height = int(self._canvas._width), int(self._canvas._height)
+        if width <= 0 or height <= 0:
+            return
+        surface = RasterCanvas(width, height)
+        surface.draw_path(verbs, canvas_color(self._fill), None, "source-over", None,
+                          rule == "evenodd")
+        self._image.source_over(surface.read(0, 0, width, height))
+
     def fn_fillText(self, text='', x=0, y=0, *_):
         if self._draw:
             self._draw_text(str(text), x, y, fill=canvas_color(self._fill))
+            return
+        self._skia_text(text, x, y, self._fill)
     def fn_strokeText(self, text='', x=0, y=0, *_):
         if self._draw:
             self._draw_text(str(text), x, y, fill=None, stroke=canvas_color(self._stroke))
+            return
+        self._skia_text(text, x, y, self._stroke, stroke=True)
     def fn_rect(self, x=MISSING, y=MISSING, width=MISSING, height=MISSING, *_extra):
         x, y, width, height = self._path_numbers('rect', (x, y, width, height))
         if not all(math.isfinite(value) for value in (x, y, width, height)):
@@ -531,6 +678,9 @@ class CanvasRenderingContext2D:
                 rule = args[1]
         if rule not in ("nonzero", "evenodd"):
             raise enum_error(interface, 'fill', rule, "CanvasFillRule")
+        if isinstance(self._image, PixelSurface):
+            self._skia_fill(rule)
+            return
         self._paint_path()
     def fn_stroke(self, *_):
         if self._draw:
@@ -627,14 +777,23 @@ class CanvasRenderingContext2D:
                 f"Failed to execute 'drawImage' on '{interface}':"
                 " The image argument is a canvas element with a width or height of 0.")
         image = bitmap_source_image(source)
-        if image is None or self._draw is None or self._image is None: return
+        if image is None or self._image is None:
+            return
+        if self._draw is None and not isinstance(self._image, PixelSurface):
+            return
         # A negative source side is read as a rectangle drawn the other way round.
         if sw is not MISSING:
             if sw < 0: sx, sw = sx + sw, -sw
             if sh < 0: sy, sh = sy + sh, -sh
             if sw == 0 or sh == 0: return
-        width = dw if dw is not MISSING else (sw if sw is not MISSING else int(source._width))
-        height = dh if dh is not MISSING else (sh if sh is not MISSING else int(source._height))
+        # An HTMLImageElement has no bitmap ``_width``. ``drawImage(image, x, y)`` uses
+        # the decoded pixel size, which is the image's intrinsic size.
+        source_width = getattr(source, "_width", None)
+        source_height = getattr(source, "_height", None)
+        if source_width is None or source_height is None:
+            source_width, source_height = image.size
+        width = dw if dw is not MISSING else (sw if sw is not MISSING else int(source_width))
+        height = dh if dh is not MISSING else (sh if sh is not MISSING else int(source_height))
         if width == 0 or height == 0: return
         (x0, y0), (x1, y1) = self._device(dx, dy), self._device(dx + width, dy + height)
         box = (round(min(x0, x1)), round(min(y0, y1)), round(max(x0, x1)), round(max(y0, y1)))
@@ -740,7 +899,7 @@ class CanvasRenderingContext2D:
 
 
     def _paint(self, style, draw_mask):
-        if self._image is None:
+        if self._image is None or isinstance(self._image, PixelSurface):
             return
         from PIL import Image, ImageDraw, ImageChops
         mask = Image.new('L', self._image.size)

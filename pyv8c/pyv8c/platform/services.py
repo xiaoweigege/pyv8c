@@ -416,6 +416,8 @@ class WorkerRealmServices:
         from .resources.worker import WorkerResourceCapability
         self.graphics_backend = getattr(getattr(runtime.config, 'browser', None), '_graphics_backend', None)
         self.gpu_enabled = runtime.config.browser.gpu_enabled
+        # Unmasked WebGL vendor and renderer read this attribute, as they do on a page.
+        self.environment = runtime.config.environment
         self.task_services = _TaskCapability(tasks, runtime.animation_frame_lane, runtime.config.background)
         runtime._resource_scope.add(self.task_services.cancel_animation_frames)
         self.realm_services = _WorkerRealmCapability(tasks, runtime)

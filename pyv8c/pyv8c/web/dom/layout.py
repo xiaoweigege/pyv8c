@@ -686,8 +686,15 @@ def _place(element, style, walk, containing, positioned):
     left = containing.left + margin["left"]
     top = containing.top + margin["top"]
     if not _auto(declared_height):
-        reference = (positioned.height if positioned is not None and
-                     style.get("position") == "absolute" else containing.height)
+        # A fixed box, and an absolute box with no positioned ancestor, takes
+        # its percentage height from the initial containing block. A positioned
+        # ancestor still wins for absolute boxes.
+        if position == "fixed" or (position == "absolute" and positioned is None):
+            reference = walk.viewport[1]
+        elif position == "absolute":
+            reference = positioned.height
+        else:
+            reference = containing.height
         height = _px(declared_height, reference)
         content_height = max(0.0, height - vertical
                              if style.get("box-sizing", "content-box") == "border-box"

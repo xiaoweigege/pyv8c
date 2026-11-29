@@ -21,7 +21,7 @@ _ABSOLUTE_LENGTH_PROPERTIES = frozenset({
     'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height',
     'left', 'right', 'top', 'bottom', 'flex-basis', 'column-width',
     'letter-spacing', 'word-spacing', 'line-height', 'text-indent',
-    'outline-width',
+    'outline-width', 'inline-size', 'block-size',
     *(f'{kind}-{side}' for kind in ('margin', 'padding')
       for side in ('top', 'right', 'bottom', 'left')),
     *(f'border-{side}-width' for side in ('top', 'right', 'bottom', 'left')),

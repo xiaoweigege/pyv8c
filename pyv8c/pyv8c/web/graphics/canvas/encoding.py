@@ -15,11 +15,36 @@ def _png_chunk(kind, data):
             + struct.pack('>I', zlib.crc32(kind + data)))
 
 
-def _canvas_png(width, height, pixels):
-    """Encode RGBA rows with PNG's Up filter and low compression.
+def _idat_chunks(parts):
+    """Cut each zlib piece on Chromium's 4096-byte IDAT buffer.
 
-    The separate flushed and final IDAT chunks follow Chromium's streaming
-    encoder. Very short streams use literal Huffman coding, as its encoder does.
+    A full buffer ends one chunk. Each piece also ends its chunk, which is the
+    sync-flush boundary and the final finish tail.
+    """
+    chunks = []
+    pending = bytearray()
+    for part in parts:
+        data = memoryview(part)
+        offset = 0
+        while offset < len(data):
+            room = 4096 - len(pending)
+            take = min(room, len(data) - offset)
+            pending.extend(data[offset:offset + take])
+            offset += take
+            if len(pending) == 4096:
+                chunks.append(_png_chunk(b'IDAT', pending))
+                pending = bytearray()
+        if pending:
+            chunks.append(_png_chunk(b'IDAT', pending))
+            pending = bytearray()
+    return b''.join(chunks)
+
+
+def _canvas_png(width, height, pixels):
+    """Encode RGBA rows with PNG's Up filter and Chromium's low compression.
+
+    Filtered rows go through miniz level 1. The stream is sync-flushed, then
+    finished, and each of those pieces is split into 4096-byte IDAT chunks.
     """
     row_size = width * 4
     filtered = bytearray()
@@ -29,13 +54,11 @@ def _canvas_png(width, height, pixels):
         filtered.append(2)
         filtered.extend((value - above) & 255 for value, above in zip(row, previous))
         previous = row
-    strategy = zlib.Z_HUFFMAN_ONLY if len(filtered) <= 5 else zlib.Z_DEFAULT_STRATEGY
-    compressor = zlib.compressobj(1, zlib.DEFLATED, 15, 8, strategy)
-    first = compressor.compress(filtered) + compressor.flush(zlib.Z_SYNC_FLUSH)
-    last = compressor.flush(zlib.Z_FINISH)
+    from pyv8c._native._native import zlib_level1
+    sync, tail = zlib_level1(bytes(filtered))
     header = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
     return (b'\x89PNG\r\n\x1a\n' + _png_chunk(b'IHDR', header)
-            + _png_chunk(b'IDAT', first) + _png_chunk(b'IDAT', last)
+            + _idat_chunks((sync, tail))
             + _png_chunk(b'IEND', b''))
 
 

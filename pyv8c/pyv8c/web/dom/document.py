@@ -489,6 +489,9 @@ class Document(_ParentNodeMixin, Node):
         if root is MISSING:
             raise missing_error('Document', 'createTreeWalker', 1, 0, constructor=False)
         return create_tree_walker(self, root, what_to_show, filter)
+    def fn_createRange(self, *_extra):
+        from .range import Range
+        return Range(document=self)
     def fn_createAttribute(self, name=MISSING, *_extra):
         if name is MISSING:
             raise missing_error('Document', 'createAttribute', 1, 0, constructor=False)

@@ -430,5 +430,31 @@ def computed_style_object(element, *, rendered=True, layout_snapshot):
                 extent -= sum(box.padding.get(side, 0) + box.border.get(side, 0)
                               for side in sides)
             values[name] = f'{max(0.0, extent):.12g}px'
+    _install_logical_sizes(values)
     return CSSStyleDeclaration(element=element, computed=values)
+
+
+_VERTICAL_WRITING_MODES = frozenset({
+    'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
+})
+
+
+def _install_logical_sizes(values):
+    """Used inline-size and block-size follow the used width and height.
+
+    ``getComputedStyle`` reads the logical sizes. Horizontal writing modes map
+    inline to width; the four vertical modes swap the two axes. A missing
+    writing-mode is the initial ``horizontal-tb``.
+    """
+    width = values.get('width')
+    height = values.get('height')
+    if width is None or height is None:
+        return
+    mode = str(values.get('writing-mode', 'horizontal-tb')).strip().lower()
+    if mode in _VERTICAL_WRITING_MODES:
+        values['inline-size'] = height
+        values['block-size'] = width
+    else:
+        values['inline-size'] = width
+        values['block-size'] = height
 

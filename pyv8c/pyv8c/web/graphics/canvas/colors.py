@@ -4,12 +4,43 @@ import math
 import re
 
 
+# CSS green is (0, 128, 0). These six are parsed here so a missing Pillow does not
+# reject a colour the canvas painter already understands. An illegal hex stays out
+# of this table: the painter's black fallback is not a successful parse.
+_NAMED_COLORS = {
+    "red": (255, 0, 0, 255),
+    "green": (0, 128, 0, 255),
+    "blue": (0, 0, 255, 255),
+    "black": (0, 0, 0, 255),
+    "white": (255, 255, 255, 255),
+    "transparent": (0, 0, 0, 0),
+}
+
+
+def _hex_rgba(text):
+    """``#RGB`` / ``#RGBA`` / ``#RRGGBB`` / ``#RRGGBBAA``, or ``None`` when it is not hex."""
+    if not text.startswith("#"):
+        return None
+    digits = text[1:]
+    if len(digits) in (3, 4):
+        digits = "".join(char * 2 for char in digits)
+    if len(digits) == 6:
+        digits += "ff"
+    if len(digits) != 8:
+        return None
+    try:
+        return tuple(int(digits[index:index + 2], 16) for index in (0, 2, 4, 6))
+    except ValueError:
+        return None
+
+
 def parses_as_color(value):
     """Whether the canvas colour parser would take this string."""
     text = str(value).strip()
     if not text:
         return False
-    if text.lower() == "transparent":
+    lowered = text.lower()
+    if lowered in _NAMED_COLORS or _hex_rgba(lowered) is not None:
         return True
     if re.fullmatch(r"rgba?\([^)]*\)|hsla?\([^)]*\)|hwb\([^)]*\)|lab\([^)]*\)|lch\([^)]*\)"
                     r"|oklab\([^)]*\)|oklch\([^)]*\)|color\([^)]*\)", text, re.I):
@@ -24,26 +55,24 @@ def parses_as_color(value):
 
 def canvas_color(value):
     value = str(value or "").strip().lower()
-    named = {"red": (255, 0, 0, 255), "green": (0, 128, 0, 255), "blue": (0, 0, 255, 255),
-             "black": (0, 0, 0, 255), "white": (255, 255, 255, 255), "transparent": (0, 0, 0, 0)}
-    if value in named: return named[value]
-    if value.startswith("#"):
-        h = value[1:]
-        if len(h) in (3, 4): h = ''.join(c * 2 for c in h)
-        if len(h) == 6: h += "ff"
-        try: return tuple(int(h[i:i+2], 16) for i in (0, 2, 4, 6))
-        except ValueError: return (0, 0, 0, 255)
-    m = re.match(r"rgba?\(([^)]+)\)", value)
-    if m:
-        p = [x.strip() for x in m.group(1).split(',')]
+    if value in _NAMED_COLORS:
+        return _NAMED_COLORS[value]
+    parsed = _hex_rgba(value)
+    if parsed is not None:
+        return parsed
+    match = re.match(r"rgba?\(([^)]+)\)", value)
+    if match:
+        parts = [part.strip() for part in match.group(1).split(",")]
         try:
-            rgb = [round(float(x[:-1]) * 2.55) if x.endswith('%') else int(float(x)) for x in p[:3]]
-            if len(p) > 3:
-                a = float(p[3]) * 255 if not p[3].endswith('%') else float(p[3][:-1]) * 2.55
+            rgb = [round(float(part[:-1]) * 2.55) if part.endswith("%") else int(float(part))
+                   for part in parts[:3]]
+            if len(parts) > 3:
+                alpha = float(parts[3]) * 255 if not parts[3].endswith("%") else float(parts[3][:-1]) * 2.55
             else:
-                a = 255
-            return tuple(max(0, min(255, int(x))) for x in (*rgb, a))
-        except (ValueError, IndexError): pass
+                alpha = 255
+            return tuple(max(0, min(255, int(channel))) for channel in (*rgb, alpha))
+        except (ValueError, IndexError):
+            pass
     return (0, 0, 0, 255)
 
 
@@ -73,6 +102,14 @@ def parse_color(value):
         return (*(max(0, min(255, channel)) for channel in channels), max(0.0, min(1.0, alpha)))
     if re.fullmatch(r"hsla?\([^)]*\)", text, re.I):
         red, green, blue, alpha = canvas_color(text)
+        return (red, green, blue, alpha / 255)
+    lowered = text.lower()
+    if lowered in _NAMED_COLORS:
+        red, green, blue, alpha = _NAMED_COLORS[lowered]
+        return (red, green, blue, alpha / 255)
+    parsed = _hex_rgba(lowered)
+    if parsed is not None:
+        red, green, blue, alpha = parsed
         return (red, green, blue, alpha / 255)
     try:
         from PIL import ImageColor

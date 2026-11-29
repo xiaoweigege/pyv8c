@@ -129,6 +129,8 @@ pip-licenses --format=markdown --with-urls --with-license-file
 
 统一原生扩展的音频组件使用 PyO3 0.27.2、RustFFT 6.4.1 及其运行时依赖。扩展采用 Chromium 的 FFT 数据布局，对应的上游许可证在 `third_party_licenses/CHROMIUM-LICENSE.txt`。所链接的 Rust crate 许可证文本在 `third_party_licenses/AUDIO-RUST-CRATES-LICENSES.txt`。构建脚本使用 `cc` 编译 DOM C++ 源码，并使用 `sha2` 记录源码摘要。这两个 crate 仅在构建期间使用。依赖升级后应重新核对并更新许可证材料。
 
+Canvas 文字光栅使用 rust-skia 0.156.0 和 Skia m156.5。矩形以及 `toDataURL` 的 PNG 仍由 `PixelSurface` 和 `zlib_level1` 编码器写出。原文见 [RUST-SKIA-LICENSE.txt](third_party_licenses/RUST-SKIA-LICENSE.txt) 和 [SKIA-LICENSE.txt](third_party_licenses/SKIA-LICENSE.txt)。编解码器及相关依赖的上游许可见 [SKIA-THIRD-PARTY-LICENSES.txt](third_party_licenses/SKIA-THIRD-PARTY-LICENSES.txt)。发布前按目标平台的链接产物审核。
+
 V8 的 monolith 和各平台链接输入还可能包含其自身的第三方代码。特别是 Windows 构建会链接 Temporal 的 Rust 库及其传递依赖；不同平台、GN 参数、V8 来源和 ICU 覆盖均可能改变组成。上述文件不是完整物料清单，不能仅凭通过基础检查就认定 wheel 可发布。
 
 对本机 V8 15.4.68 Windows x64 构建的 `obj/mksnapshot.ninja` 进行初步检查，发现 Abseil、Highway、ICU、simdutf、zlib 及 `inspector_protocol` 的构建输入；链接记录还列出 `temporal_capi`、`temporal_rs`、`diplomat_runtime`、ICU4X 和其他 Rust 库以及 Rust 标准库。构建工具的输入并不一定全部进入最终 wheel，反过来这份记录也不能证明已覆盖所有目标或平台；它只是后续审计的起点。

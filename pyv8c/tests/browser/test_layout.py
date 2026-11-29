@@ -453,6 +453,38 @@ async def test_root_client_box_uses_viewport_even_with_empty_body(page):
       document.body.clientHeight]""") == [True, True, 0]
 
 
+async def test_absolute_percentage_height_uses_the_viewport(page):
+    """BrowserLeaks measures the viewport with an absolute 100% box on the body.
+
+    A static parent with its own height is not that box's containing block.
+    A positioned ancestor is, and a fixed box still uses the viewport.
+    """
+    assert page.evaluate("""(() => {
+      document.body.style.margin = '0';
+      const probe = document.createElement('div');
+      probe.style.cssText = 'width:100%;height:100%;position:absolute;left:0;top:0';
+      document.body.appendChild(probe);
+      const parent = document.createElement('div');
+      parent.style.cssText = 'position:relative;width:120px;height:24px';
+      const child = document.createElement('div');
+      child.style.cssText = 'position:absolute;width:100%;height:100%;margin:0';
+      parent.appendChild(child);
+      document.body.appendChild(parent);
+      const fixed = document.createElement('div');
+      fixed.style.cssText = 'position:fixed;height:100%';
+      parent.appendChild(fixed);
+      const trapped = document.createElement('div');
+      trapped.style.cssText = 'height:40px';
+      const escaped = document.createElement('div');
+      escaped.style.cssText = 'position:absolute;height:100%';
+      trapped.appendChild(escaped);
+      document.body.appendChild(trapped);
+      return [probe.clientWidth === innerWidth, probe.clientHeight === innerHeight,
+              child.getBoundingClientRect().height, fixed.clientHeight === innerHeight,
+              escaped.clientHeight === innerHeight];
+    })()""") == [True, True, 24, True, True]
+
+
 async def test_negative_absolute_positions_keep_computed_precision_and_quantize_geometry(page):
     assert page.evaluate("""(() => {
       const box = document.createElement('div');

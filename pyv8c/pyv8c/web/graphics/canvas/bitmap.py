@@ -73,14 +73,17 @@ def bitmap_source_image(source):
             return Image.frombytes("RGBA", (source._width, source._height), bytes(source._data))
         except (ImportError, ValueError):
             return None
-    for name in ("_bytes", "_body", "_buffer"):
+    for name in ("_bytes", "_body", "_buffer", "_image_bytes"):
         data = getattr(source, name, None)
         if isinstance(data, (bytes, bytearray)) and data:
             try:
                 from io import BytesIO
                 from PIL import Image
                 return Image.open(BytesIO(bytes(data))).convert("RGBA")
-            except (ImportError, OSError, ValueError):
+            except ImportError:
+                from .pixels import decode_png
+                return decode_png(bytes(data))
+            except (OSError, ValueError):
                 return None
     return None
 
