@@ -86,6 +86,7 @@ struct TraceSourceFilter {
     X(uncaught_handler)      \
     X(rejection_handler)     \
     X(code_generation_handler) \
+    X(dynamic_import_handler) \
     X(dependencies)
 
 typedef struct context_c
@@ -103,6 +104,7 @@ typedef struct context_c
     PyObject* uncaught_handler;
     PyObject* rejection_handler;
     PyObject* code_generation_handler;
+    PyObject* dynamic_import_handler;
     PyObject* dependencies;
     ContextResources* resources;
     ContextState state;
@@ -199,6 +201,7 @@ PyObject* context_gc(context_c* self);
 PyObject* context_close(context_c* self, PyObject* ignored);
 PyObject* context_enqueue_microtask(context_c* self, PyObject* function);
 PyObject* context_set_error_hooks(context_c* self, PyObject* args, PyObject* kwargs);
+PyObject* context_set_dynamic_import(context_c* self, PyObject* handler);
 
 // Embedder data slots
 #define CONTEXT_OBJECT_SLOT 1

@@ -1,6 +1,6 @@
 """Script execution, inline handlers and JS helpers for a Page."""
 
-import re
+import json
 from collections import deque
 from urllib.parse import urljoin
 
@@ -9,6 +9,7 @@ from pyv8c import pyv8
 from ..foundation.host_errors import HostStateError
 from ..foundation.tasks import TaskSource
 from ..foundation.error_policy import control_exceptions
+from .module_source import parse_module
 
 
 class ScriptController:
@@ -16,6 +17,12 @@ class ScriptController:
 
     #: Compiled ad-hoc scripts kept so a repeated evaluate skips compilation.
     COMPILE_CACHE_LIMIT = 32
+    # Lexical completion is empty, so the expression hands the object back.
+    _REGISTRY_INIT = "const __pyv8_module_ns = Object.create(null);\n__pyv8_module_ns"
+    _REGISTRY_CLEAR = (
+        "for (var __pyv8_k of Object.getOwnPropertyNames(__pyv8_module_ns))"
+        " delete __pyv8_module_ns[__pyv8_k];"
+    )
 
     def __init__(self, page):
         self.page = page
@@ -28,14 +35,42 @@ class ScriptController:
         # The realm this controller settles promises in; pinned so that a call in flight
         # keeps belonging to the document that made it, and dropped with that document.
         self._realm_owner = None
+        # One lexical registry per V8 context. A new context declares it again.
+        self._module_registry_ready = False
+        self._module_registry_context = None
+        # Modules currently evaluating. Dynamic import re-enters before the cache bit.
+        self._module_trail = set()
+        # One runner per module script on the stack. The script calls the top one
+        # after its function exports exist and before the rest of the body.
+        self._dep_runners = []
 
     def reset(self):
         self.dom_blocking_scripts = 0
         self.queue.clear()
         self.defer.clear()
         self.module_cache.clear()
+        self._module_trail.clear()
+        self._dep_runners.clear()
         # Compiled scripts die with the context they were created in.
         self._compiled.clear()
+        context = getattr(self.page, "v8_context", None)
+        same = (
+            self._module_registry_ready
+            and context is not None
+            and context is self._module_registry_context
+        )
+        if context is None or context is not self._module_registry_context:
+            self._module_registry_ready = False
+            self._module_registry_context = None
+        if not same:
+            return
+        try:
+            context.exec_js(self._REGISTRY_CLEAR)
+        except control_exceptions():
+            raise
+        except BaseException:
+            self._module_registry_ready = False
+            self._module_registry_context = None
 
     def clear_js_helpers(self):
         self._realm_owner = None
@@ -118,7 +153,7 @@ class ScriptController:
         document.current_script = node
         try:
             if str(getattr(node, "get_type", lambda: "")() or "").lower() == "module":
-                self.execute_module(source, filename or self.page.url, set())
+                self.execute_module(source, filename or self.page.url)
             else:
                 self.evaluate(source, filename=filename or self.page.url)
             return True
@@ -138,54 +173,105 @@ class ScriptController:
             document.current_script = previous
             self.page.executor.after_callback()
 
-    def execute_module(self, source, filename, trail):
-        """Execute static module imports in dependency-first order.
+    def execute_module(self, source, filename):
+        """Execute one module as a classic script.
 
-        V8's public extension exposes classic script execution only; this adapter
-        covers the static-import subset.
+        Dependencies are fetched before the body, then executed from the body
+        once exported function bindings are installed. ``const`` / ``let`` /
+        ``class`` exports stay at the end of the body. A module already on the
+        trail is skipped, so a cycle observes function exports only.
         """
         key = str(filename)
-        if key in self.module_cache:
+        if key in self.module_cache or key in self._module_trail:
             return
-        if key in trail:
-            return  # cyclic static imports are already evaluating
-        trail = set(trail)
-        trail.add(key)
-        imports = re.findall(r"(^|;)\s*import\s+([\s\S]*?)\s+from\s+(['\"])([^'\"]+)\3\s*;?", source)
-        side_effects = re.findall(r"(?:^|;)\s*import\s*(['\"])([^'\"]+)\1\s*;?", source)
-        for _prefix, _clause, _quote, specifier in imports:
-            dep_url = urljoin(key, specifier)
-            dep = self.page.resource_fetcher.load_resource(
-                dep_url, {"method": "GET", "mode": "cors", "destination": "script",
-                          "resource_type": "script"},
-            )
-            self.execute_module(dep.body_text(), dep.url or dep_url, trail)
-        for _quote, specifier in side_effects:
-            dep_url = urljoin(key, specifier)
-            dep = self.page.resource_fetcher.load_resource(
-                dep_url, {"method": "GET", "mode": "cors", "destination": "script",
-                          "resource_type": "script"},
-            )
-            self.execute_module(dep.body_text(), dep.url or dep_url, trail)
-        transformed = re.sub(r"(?:^|;)\s*import\s+([\s\S]*?)\s+from\s+(['\"])([^'\"]+)\2\s*;?", "", source)
-        transformed = re.sub(r"(?:^|;)\s*import\s*(['\"])([^'\"]+)\1\s*;?", "", transformed)
-        transformed = re.sub(r"\bexport\s+default\s+", "", transformed)
-        transformed = re.sub(r"\bexport\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)", "", transformed)
-        transformed = re.sub(r"\bexport\s*\{[^}]*\}\s*;?", "", transformed)
-        # Imported names are global lexical bindings from dependency evaluation; alias
-        # forms need a local declaration in this script.
-        for _prefix, clause, _quote, _specifier in imports:
-            for item in clause.strip().strip("{}").split(","):
-                item = item.strip()
-                if not item or item == "*":
-                    continue
-                if item.startswith("*"):
-                    continue
-                parts = re.split(r"\s+as\s+", item)
-                if len(parts) == 2:
-                    transformed = f"const {parts[1].strip()} = {parts[0].strip()};\n{transformed}"
-        self.evaluate(transformed, filename=key)
-        self.module_cache[key] = True
+        self._prepare_namespace(key)
+        self._module_trail.add(key)
+        try:
+            parsed = parse_module(source, key)
+            loaded = []
+            urls = {}
+            for specifier in parsed.dependency_specifiers:
+                dep_url = urljoin(key, specifier)
+                dep = self.page.resource_fetcher.load_resource(
+                    dep_url, self._module_request(),
+                )
+                actual = str(dep.url or dep_url)
+                urls[specifier] = actual
+                loaded.append((dep.body_text(), actual))
+            # A dependency called from the parent script must not checkpoint.
+            # The outermost evaluate still drains microtasks before the cache bit.
+            nested = bool(self._dep_runners)
+
+            def run_deps():
+                for body, actual in loaded:
+                    self.execute_module(body, actual)
+
+            self._dep_runners.append(run_deps)
+            try:
+                script = parsed.render(urls)
+                if nested:
+                    self._evaluate_script(script, key)
+                else:
+                    self.evaluate(script, filename=key)
+                self.module_cache[key] = True
+            finally:
+                self._dep_runners.pop()
+        finally:
+            self._module_trail.discard(key)
+
+    def _run_module_deps(self):
+        if not self._dep_runners:
+            return
+        self._dep_runners[-1]()
+
+    def import_module_namespace(self, specifier, referrer):
+        """Load *specifier* and return its namespace object for dynamic ``import()``."""
+        if not isinstance(referrer, str) or not referrer:
+            referrer = self.page.url or ""
+        requested = urljoin(referrer, str(specifier))
+        if requested in self.module_cache or requested in self._module_trail:
+            return self._namespace_object(requested)
+        dep = self.page.resource_fetcher.load_resource(requested, self._module_request())
+        actual = str(dep.url or requested)
+        if actual in self.module_cache or actual in self._module_trail:
+            return self._namespace_object(actual)
+        self.execute_module(dep.body_text(), actual)
+        return self._namespace_object(actual)
+
+    @staticmethod
+    def _module_request():
+        return {
+            "method": "GET",
+            "mode": "cors",
+            "destination": "script",
+            "resource_type": "script",
+        }
+
+    def _ensure_registry(self):
+        context = self.page.v8_context
+        if context is None or context is not self._module_registry_context:
+            self._module_registry_ready = False
+            self._module_registry_context = None
+        if self._module_registry_ready:
+            return
+        if context is None:
+            raise HostStateError("Page is closed")
+        context.exec_js(self._REGISTRY_INIT)
+        context.expose(__pyv8_run_module_deps=self._run_module_deps)
+        self._module_registry_ready = True
+        self._module_registry_context = context
+
+    def _prepare_namespace(self, key):
+        self._ensure_registry()
+        self.page.v8_context.exec_js(
+            "__pyv8_module_ns[" + json.dumps(key) + "]=Object.create(null)"
+        )
+
+    def _namespace_object(self, key):
+        self._ensure_registry()
+        return self.page.v8_context.exec_js(
+            "__pyv8_module_ns[" + json.dumps(key) + "]"
+        )
 
     def _sandboxed(self, token):
         """True when this realm is sandboxed without granting *token*."""

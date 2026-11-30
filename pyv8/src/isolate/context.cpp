@@ -289,6 +289,8 @@ PyMethodDef context_methods[] = {
      METH_VARARGS, "private, non-executing promise identity/notification bookkeeping"},
     {"set_error_hooks", (PyCFunction)PythonBoundary<context_set_error_hooks>::call,
      METH_VARARGS | METH_KEYWORDS, NULL},
+    {"set_dynamic_import", (PyCFunction)PythonBoundary<context_set_dynamic_import>::call,
+     METH_O, "Set the handler dynamic import() calls, or None to reject it."},
     {"close", (PyCFunction)PythonBoundary<context_close>::call, METH_NOARGS, NULL},
     {"detach", (PyCFunction)PythonBoundary<context_detach>::call, METH_NOARGS,
      "mark the realm as left behind by a navigation"},
@@ -1158,6 +1160,16 @@ context_set_error_hooks(context_c *self, PyObject *args, PyObject *kwargs)
     if (!execution) return nullptr;
     if (!error_hooks_install(self, on_uncaught, on_rejection))
         return NULL;
+    PYV8_RETURN_NONE;
+}
+
+PyObject*
+context_set_dynamic_import(context_c* self, PyObject* handler)
+{
+    ExecutionScope execution(self);
+    if (!execution) return nullptr;
+    if (!dynamic_import_install(self, handler))
+        return nullptr;
     PYV8_RETURN_NONE;
 }
 

@@ -18,4 +18,8 @@ bool error_hooks_install(context_c* context, PyObject* on_uncaught, PyObject* on
 // on an isolate that never installed them.
 void error_hooks_uninstall(IsolateState* state);
 
+// Route dynamic import() at this realm's handler. None clears it. The callback
+// is per isolate; a context with no handler rejects with "Not supported".
+bool dynamic_import_install(context_c* context, PyObject* handler);
+
 #endif

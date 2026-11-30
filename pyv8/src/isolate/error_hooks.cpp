@@ -10,6 +10,10 @@
 #include "isolate_scope.h"
 #include "isolate_state.h"
 
+#include <span>
+#include <string>
+#include <vector>
+
 using namespace v8;
 
 namespace
@@ -239,4 +243,383 @@ error_hooks_uninstall(IsolateState* state)
         return;
     isolate->RemoveMessageListeners(CallbackBoundary<on_uncaught_message>::call);
     isolate->SetPromiseRejectCallback(nullptr);
+}
+
+namespace
+{
+
+// Copies the pending Python error into a string and clears it. The callback
+// must not return into V8 with a Python exception still set.
+std::string
+python_error_message()
+{
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    std::string message = "Error";
+    if (value != nullptr)
+    {
+        PyObject* text = PyObject_Str(value);
+        if (text != nullptr)
+        {
+            const char* utf8 = PyUnicode_AsUTF8_abi3(text);
+            if (utf8 != nullptr)
+                message.assign(utf8);
+            Py_DECREF(text);
+        }
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
+    PyErr_Clear();
+    return message;
+}
+
+Local<Value>
+error_message(Isolate* isolate, const char* text)
+{
+    Local<String> message;
+    if (text == nullptr ||
+        !String::NewFromUtf8(isolate, text, NewStringType::kNormal).ToLocal(&message))
+        message = String::NewFromUtf8Literal(isolate, "Error");
+    return Exception::Error(message);
+}
+
+bool
+reject_resolver(Local<Context> context, Local<Promise::Resolver> resolver, Local<Value> reason)
+{
+    bool rejected = false;
+    return resolver->Reject(context, reason).To(&rejected) && rejected;
+}
+
+void
+reject_caught(Local<Context> context, Local<Promise::Resolver> resolver, TryCatch& caught)
+{
+    if (!caught.CanContinue())
+    {
+        caught.ReThrow();
+        return;
+    }
+    Isolate* isolate = Isolate::GetCurrent();
+    Local<Value> reason;
+    if (caught.HasCaught())
+        reason = caught.Exception();
+    caught.Reset();
+    if (reason.IsEmpty())
+        reason = error_message(isolate, "Not supported");
+    reject_resolver(context, resolver, reason);
+}
+
+void
+reject_text(Local<Context> context, Local<Promise::Resolver> resolver, TryCatch& caught,
+            const std::string& text)
+{
+    if (!caught.CanContinue())
+    {
+        caught.ReThrow();
+        return;
+    }
+    caught.Reset();
+    const char* message = text.empty() ? "Error" : text.c_str();
+    reject_resolver(context, resolver, error_message(Isolate::GetCurrent(), message));
+}
+
+PyObject*
+unicode_from_value(Isolate* isolate, Local<Value> value)
+{
+    String::Utf8Value utf8(isolate, value);
+    if (*utf8 == nullptr || utf8.length() > static_cast<size_t>(PY_SSIZE_T_MAX))
+    {
+        PyErr_SetString(PyExc_ValueError, "invalid module string");
+        return nullptr;
+    }
+    return PyUnicode_DecodeUTF8(*utf8, static_cast<Py_ssize_t>(utf8.length()), nullptr);
+}
+
+bool
+collect_export_names(Local<Context> context, Local<Object> object,
+                     std::vector<Local<String>>* names)
+{
+    Local<Array> keys;
+    if (!object->GetOwnPropertyNames(context).ToLocal(&keys))
+        return false;
+    uint32_t length = keys->Length();
+    names->reserve(length);
+    for (uint32_t index = 0; index < length; ++index)
+    {
+        Local<Value> key;
+        if (!keys->Get(context, index).ToLocal(&key))
+            return false;
+        Local<String> name;
+        if (key->IsString())
+            name = key.As<String>();
+        else if (!key->ToString(context).ToLocal(&name))
+            return false;
+        names->push_back(name);
+    }
+    return true;
+}
+
+// Synthetic evaluation must hand back an already resolved Promise. An empty
+// MaybeLocal means the steps threw; V8 then rejects Module::Evaluate.
+MaybeLocal<Promise>
+synthetic_evaluation_steps(Local<Context> context, Local<Module> module)
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    EscapableHandleScope scope(isolate);
+    Local<Value> options = module->GetSyntheticModuleHostDefinedOptions().As<Value>();
+    if (options.IsEmpty() || !options->IsObject())
+    {
+        isolate->ThrowException(error_message(isolate, "Not supported"));
+        return MaybeLocal<Promise>();
+    }
+    Local<Object> exports = options.As<Object>();
+    Local<Array> keys;
+    if (!exports->GetOwnPropertyNames(context).ToLocal(&keys))
+        return MaybeLocal<Promise>();
+    uint32_t length = keys->Length();
+    for (uint32_t index = 0; index < length; ++index)
+    {
+        Local<Value> key;
+        if (!keys->Get(context, index).ToLocal(&key))
+            return MaybeLocal<Promise>();
+        Local<String> name;
+        if (key->IsString())
+            name = key.As<String>();
+        else if (!key->ToString(context).ToLocal(&name))
+            return MaybeLocal<Promise>();
+        Local<Value> value;
+        if (!exports->Get(context, name).ToLocal(&value))
+            return MaybeLocal<Promise>();
+        bool exported = false;
+        if (!module->SetSyntheticModuleExport(isolate, name, value).To(&exported) || !exported)
+            return MaybeLocal<Promise>();
+    }
+    Local<Promise::Resolver> resolver;
+    if (!Promise::Resolver::New(context).ToLocal(&resolver))
+        return MaybeLocal<Promise>();
+    bool resolved = false;
+    if (!resolver->Resolve(context, Undefined(isolate)).To(&resolved) || !resolved)
+        return MaybeLocal<Promise>();
+    return scope.Escape(resolver->GetPromise());
+}
+
+MaybeLocal<Module>
+unused_module_resolve(Local<Context> context, Local<String> specifier,
+                      Local<FixedArray> import_attributes, Local<Module> referrer)
+{
+    (void)context;
+    (void)specifier;
+    (void)import_attributes;
+    (void)referrer;
+    return MaybeLocal<Module>();
+}
+
+// Runs after the classic script that called import() has returned. Evaluate
+// stays off that call stack: a dynamic import is a Promise, and the queue
+// checkpoint is what drains it.
+void
+on_dynamic_import_microtask(Local<Data> data)
+{
+    Isolate* isolate = Isolate::GetCurrent();
+    HandleScope handle_scope(isolate);
+    Local<Array> payload = data.As<Value>().As<Array>();
+    Local<Context> context;
+    if (!payload->GetCreationContext(isolate).ToLocal(&context))
+        return;
+    Context::Scope context_scope(context);
+    TryCatch caught(isolate);
+
+    Local<Value> resolver_value;
+    Local<Value> specifier_value;
+    Local<Value> referrer_value;
+    if (!payload->Get(context, 0).ToLocal(&resolver_value) ||
+        !payload->Get(context, 1).ToLocal(&specifier_value) ||
+        !payload->Get(context, 2).ToLocal(&referrer_value) ||
+        !resolver_value->IsObject())
+    {
+        if (caught.HasCaught() && !caught.CanContinue())
+            caught.ReThrow();
+        else
+            caught.Reset();
+        return;
+    }
+    Local<Promise::Resolver> resolver = resolver_value.As<Promise::Resolver>();
+
+    context_c* owner = context_from_v8(context);
+    PyObject* handler = nullptr;
+    if (owner != nullptr && context_is_active(owner))
+        handler = owner->dynamic_import_handler;
+    if (handler == nullptr)
+    {
+        reject_text(context, resolver, caught, "Not supported");
+        return;
+    }
+
+    PyObject* specifier = unicode_from_value(isolate, specifier_value);
+    if (specifier == nullptr)
+    {
+        reject_text(context, resolver, caught, python_error_message());
+        return;
+    }
+    PyOwnedRef keep_specifier(specifier);
+
+    PyObject* referrer = nullptr;
+    if (referrer_value->IsString())
+        referrer = unicode_from_value(isolate, referrer_value);
+    if (referrer == nullptr)
+    {
+        PyErr_Clear();
+        referrer = PyV8_NewRef(Py_None);
+    }
+    PyOwnedRef keep_referrer(referrer);
+
+    PyObject* arguments = PyTuple_Pack(2, specifier, referrer);
+    if (arguments == nullptr)
+    {
+        reject_text(context, resolver, caught, python_error_message());
+        return;
+    }
+    PyOwnedRef keep_arguments(arguments);
+    Py_INCREF(handler);
+    PyOwnedRef keep_handler(handler);
+    PyObject* result = PyObject_CallObject(handler, arguments);
+    if (result == nullptr)
+    {
+        reject_text(context, resolver, caught, python_error_message());
+        return;
+    }
+    PyOwnedRef keep_result(result);
+
+    Local<Value> exported = js_from_py(result, context);
+    if (exported.IsEmpty() || !exported->IsObject() || PyErr_Occurred())
+    {
+        std::string message = PyErr_Occurred() ? python_error_message() : std::string("Not supported");
+        reject_text(context, resolver, caught, message);
+        return;
+    }
+    Local<Object> exports = exported.As<Object>();
+    std::vector<Local<String>> export_names;
+    if (!collect_export_names(context, exports, &export_names))
+    {
+        reject_caught(context, resolver, caught);
+        return;
+    }
+    Local<String> module_name = String::NewFromUtf8Literal(isolate, "module");
+    if (specifier_value->IsString())
+        module_name = specifier_value.As<String>();
+    if (module_name.IsEmpty())
+    {
+        reject_text(context, resolver, caught, "Not supported");
+        return;
+    }
+    std::span<const Local<String>> names(export_names.data(), export_names.size());
+    Local<Module> module = Module::CreateSyntheticModule(
+        isolate, module_name, names, synthetic_evaluation_steps, exports);
+    bool instantiated = false;
+    if (module.IsEmpty() ||
+        !module->InstantiateModule(context, unused_module_resolve).To(&instantiated) ||
+        !instantiated)
+    {
+        reject_caught(context, resolver, caught);
+        return;
+    }
+    Local<Promise> evaluated;
+    if (!module->Evaluate(context).ToLocal(&evaluated))
+    {
+        reject_caught(context, resolver, caught);
+        return;
+    }
+    if (evaluated->State() == Promise::kRejected)
+    {
+        Local<Value> reason = evaluated->Result();
+        caught.Reset();
+        if (reason.IsEmpty())
+            reason = error_message(isolate, "Not supported");
+        reject_resolver(context, resolver, reason);
+        return;
+    }
+    if (evaluated->State() != Promise::kFulfilled)
+    {
+        reject_text(context, resolver, caught, "Not supported");
+        return;
+    }
+    Local<Value> ns = module->GetModuleNamespace();
+    if (ns.IsEmpty())
+    {
+        reject_text(context, resolver, caught, "Not supported");
+        return;
+    }
+    caught.Reset();
+    bool resolved = false;
+    if (resolver->Resolve(context, ns).To(&resolved) && resolved)
+        return;
+    if (!caught.CanContinue())
+        caught.ReThrow();
+    else
+        caught.Reset();
+}
+
+// import() itself only queues the load. Evaluating a module here would run
+// inside script->Run, and the returned Promise would still be pending when
+// user code attaches reactions.
+MaybeLocal<Promise>
+host_import_module_dynamically(Local<Context> context, Local<Data> host_defined_options,
+                               Local<Value> resource_name, Local<String> specifier,
+                               Local<FixedArray> import_attributes)
+{
+    (void)host_defined_options;
+    (void)import_attributes;
+    Isolate* isolate = Isolate::GetCurrent();
+    EscapableHandleScope scope(isolate);
+    Context::Scope context_scope(context);
+
+    Local<Promise::Resolver> resolver;
+    if (!Promise::Resolver::New(context).ToLocal(&resolver))
+        return MaybeLocal<Promise>();
+    Local<Promise> promise = resolver->GetPromise();
+
+    PyObject* handler = nullptr;
+    {
+        GILAcquireScope gil;
+        context_c* owner = context_from_v8(context);
+        if (owner != nullptr && context_is_active(owner))
+            handler = owner->dynamic_import_handler;
+    }
+    MicrotaskQueue* queue = context->GetMicrotaskQueue();
+    if (handler == nullptr || queue == nullptr)
+    {
+        if (!reject_resolver(context, resolver, error_message(isolate, "Not supported")))
+            return MaybeLocal<Promise>();
+        return scope.Escape(promise);
+    }
+
+    Local<Array> payload = Array::New(isolate, 3);
+    Local<Value> referrer = resource_name->IsString() ? resource_name : Local<Value>(Null(isolate));
+    bool stored = false;
+    if (!payload->Set(context, 0u, resolver).To(&stored) || !stored ||
+        !payload->Set(context, 1u, specifier).To(&stored) || !stored ||
+        !payload->Set(context, 2u, referrer).To(&stored) || !stored)
+        return MaybeLocal<Promise>();
+    queue->EnqueueMicrotask(
+        isolate, CallbackBoundary<on_dynamic_import_microtask>::call, payload);
+    return scope.Escape(promise);
+}
+
+}  // namespace
+
+bool
+dynamic_import_install(context_c* context, PyObject* handler)
+{
+    if (!require_callable(handler, "handler"))
+        return false;
+    PyObject* stored = handler == Py_None ? nullptr : handler;
+    Py_XINCREF(stored);
+    Py_CLEAR(context->dynamic_import_handler);
+    context->dynamic_import_handler = stored;
+    context->isolate_state->isolate()->SetHostImportModuleDynamicallyCallback(
+        host_import_module_dynamically);
+    return true;
 }

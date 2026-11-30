@@ -359,6 +359,7 @@ class PageRealm:
         self.v8_context.set_error_hooks(
             page.report_uncaught_message, self.rejections.record,
         )
+        self.v8_context.set_dynamic_import(page.scripts.import_module_namespace)
         browser._record_startup(
             binding_binder_ms=(binding_prepared - binding_started) / 1_000_000,
             profile_create_ms=(context_created - binding_prepared) / 1_000_000,

@@ -362,6 +362,11 @@ class Context:
         on_uncaught: Optional[Callable[[Any, Any, int, int, Any], Any]] = None,
         on_rejection: Optional[Callable[[str, int, Any, Any], Any]] = None,
     ) -> None: ...
+    def set_dynamic_import(
+        self,
+        handler: Optional[Callable[[str, Optional[str]], Any]],
+        /,
+    ) -> None: ...
     def enqueue_microtask(self, function: JSFunction, /) -> None: ...
     def _run_foreground_task(self) -> bool:
         """Run at most one ready V8 foreground task; owner thread, outside JS, no checkpoint."""
