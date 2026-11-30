@@ -30,10 +30,10 @@ from pyv8c.network.curl_cffi import CurlCffiTransport
 # URL = 'https://www.e-food.gr'
 # URL = "https://fractal-testnet.unisat.io/explorer"
 # URL = "https://cn.airbusan.com/content/individual"
-URL = "https://simple.ripley.com.pe/"
+# URL = "https://simple.ripley.com.pe/"
 URL = 'https://steamdb.info/login/'
 # URL = 'https://stackoverflow.com/questions/59187905/proper-procedure-to-restart-reload-apache-php-fpm-combo'
-# -country-vn
+# -country-in
 DEFAULT_PROXY = 'http://127.0.0.1:7890'
 
 CHECKBOX = 'input[type="checkbox"]'
