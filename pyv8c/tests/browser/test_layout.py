@@ -133,6 +133,23 @@ async def test_hit_testing_reuses_layout_styles_and_sees_mutations(page):
     })()""") != "box"
 
 
+async def test_border_box_matches_layout_and_is_zero_when_unrendered(page):
+    from pyv8c.web.dom.hit_testing import border_box
+
+    (await page.set_content(
+        "<div id='box' style='width:40px;height:20px'></div>"
+        "<div id='gone' style='display:none;width:40px;height:20px'></div>",
+        url="http://layout.test/", wait_until="commit"))
+    node = page.document.fn_getElementById('box')
+    box = border_box(node)
+    laid_out = layout.layout(node)
+    assert (box.width, box.height) == (laid_out.width, laid_out.height) == (40, 20)
+    hidden = border_box(page.document.fn_getElementById('gone'))
+    assert (hidden.width, hidden.height) == (0, 0)
+    detached = page.document.fn_createElement('div')
+    assert (border_box(detached).width, border_box(detached).height) == (0, 0)
+
+
 async def test_get_computed_style_invalid_element_throws_in_javascript(page):
     assert page.evaluate("""(() => [null, undefined, {}, document.createTextNode('x')].map(value => {
         try { getComputedStyle(value); return null; }

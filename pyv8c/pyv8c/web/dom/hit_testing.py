@@ -9,11 +9,16 @@ deepest first.  Measured against Chrome 153.
 
 from pyv8c import pyv8
 
-from .layout import layout_snapshot
+from .layout import layout, layout_snapshot
 
 
 #: Viewport used when a document has no environment to ask, matching ``dom.layout``.
 _DEFAULT_VIEWPORT = (1280, 720)
+
+
+def border_box(element):
+    """The element's border box, or the zero box when it is not rendered."""
+    return layout(element)
 
 
 def viewport_size(document):
@@ -69,6 +74,7 @@ def deep_element_from_point(document, x, y):
     return stack[0] if stack else None
 
 __all__ = [
+    "border_box",
     "element_from_point", "elements_from_point",
     "viewport_size",
 ]
