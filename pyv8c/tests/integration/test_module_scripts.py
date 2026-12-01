@@ -1,5 +1,9 @@
+import asyncio
+import threading
+
+import pytest
+
 from pyv8c.async_api import Browser
-from pyv8c.platform.module_source import parse_module
 from pyv8c.web.fetch.response import Response
 
 
@@ -8,12 +12,12 @@ async def test_static_module_imports_execute_dependency_before_entry_and_block_d
 
     def loader(url, request):
         if url.endswith("/dep.js"):
-            return Response("window.__order.push('dep'); const answer = 41;", {"url": url, "content-type": "text/javascript"})
+            return _script("window.__order.push('dep'); export const answer = 41;", url)
         if url.endswith("/main.js"):
             # Sampled when the module graph is fetched: nothing has executed
             # yet, because module execution is deferred until after parsing.
             deferred.append(page.evaluate("__order"))
-            return Response("import { answer as value } from './dep.js'; window.__order.push('main:' + value);", {"url": url, "content-type": "text/javascript"})
+            return _script("import { answer as value } from './dep.js'; window.__order.push('main:' + value);", url)
         return Response("", {"url": url})
 
     browser = (await Browser(resource_loader=loader).__aenter__())
@@ -28,15 +32,16 @@ async def test_static_module_imports_execute_dependency_before_entry_and_block_d
     (await browser.close())
 
 
-def _script(source):
-    return Response(source, {"content-type": "text/javascript"})
+def _script(source, url="", *, mime="text/javascript"):
+    headers = {} if mime is None else {"content-type": mime}
+    return Response(source, {"url": url, "headers": headers})
 
 
 async def _open(files, html):
     def loader(url, request):
         for suffix, source in files.items():
             if url.endswith(suffix):
-                response = _script(source)
+                response = source if isinstance(source, Response) else _script(source)
                 response.url = url
                 return response
         response = _script("")
@@ -58,10 +63,10 @@ async def _read(files, html, expression):
         (await browser.close())
 
 
-async def test_unspaced_import_reads_global_lexical_fallback():
+async def test_unspaced_import_reads_native_export():
     value = await _read(
         {
-            "/dep.js": "window.__order.push('dep'); const answer = 41;",
+            "/dep.js": "window.__order.push('dep'); export const answer = 41;",
             "/main.js": "import{answer as value}from'./dep.js'; window.__order.push('main:' + value);",
         },
         "<script>window.__order=[]; window.addEventListener('DOMContentLoaded', () => __order.push('dcl'))</script>"
@@ -69,16 +74,6 @@ async def test_unspaced_import_reads_global_lexical_fallback():
         "__order",
     )
     assert value == ["dep", "main:41", "dcl"]
-
-
-def test_import_meta_url_skips_identifier_and_member_tails():
-    body = parse_module(
-        "import.meta.urlFoo; import.meta.url.length; import.meta.url;",
-        "http://example.test/m.js",
-    ).body
-    assert "import.meta.urlFoo" in body
-    assert "import.meta.url.length" in body
-    assert body.count('"http://example.test/m.js"') == 1
 
 
 async def test_import_meta_url_replaces_only_the_exact_property():
@@ -133,43 +128,14 @@ async def test_export_alias_stays_distinct_from_a_local_function():
 async def test_self_import_does_not_loop_and_later_import_sees_the_export():
     seen_undefined, later = await _read(
         {
-            "/self.js": "import { value as seen } from './self.js'; export const value = 9; window.__seen = seen;",
+            "/self.js": "import { value as seen } from './self.js'; window.__seen = (() => { try { return seen } catch (e) { return e.name } })(); export const value = 9;",
             "/later.js": "import { value } from './self.js'; window.__later = value;",
         },
         "<script type=module src=/later.js></script>",
-        "[__seen === undefined, __later]",
+        "[__seen === 'ReferenceError', __later]",
     )
     assert seen_undefined is True
     assert later == 9
-
-
-def test_function_exports_render_before_dependency_callback():
-    parsed = parse_module(
-        "import './use.js';\n"
-        "function b(x){return x+1}\n"
-        "function* gen(){yield 1}\n"
-        "function helper(x){return b(x)}\n"
-        "export { helper as g, gen };\n"
-        "export const value = 9;\n"
-        "export class Box {}\n"
-        "if(true){ function hidden(){return 1} }\n"
-        "export default function(x){return x}\n",
-        "http://example.test/lib.js",
-    )
-    assert parsed.hoisted_functions == ["b", "gen", "helper", "__pyv8_default"]
-    rendered = parsed.render({"./use.js": "http://example.test/use.js"})
-    strict, tail = rendered.split("'use strict';", 1)
-    assert "__pyv8_run_module_deps" not in strict
-    before, after = tail.split("__pyv8_run_module_deps();", 1)
-    assert before.count('__pyv8_exports,"g"') == 1
-    assert before.count('__pyv8_exports,"gen"') == 1
-    assert before.count('__pyv8_exports,"default"') == 1
-    assert '__pyv8_exports,"value"' not in before
-    assert '__pyv8_exports,"Box"' not in before
-    assert "function helper" not in before
-    assert after.count('__pyv8_exports,"g"') == 0
-    assert after.index("function helper") < after.index('__pyv8_exports,"value"')
-    assert after.index("class Box") < after.index('__pyv8_exports,"Box"')
 
 
 async def test_cycle_calls_exported_function_before_the_other_body():
@@ -211,3 +177,162 @@ async def test_dynamic_import_returns_namespace_exports():
         "__box",
     )
     assert value == 9
+
+
+async def test_dynamic_import_reuses_namespace_and_awaits_evaluation():
+    browser, page = await _open(
+        {"/counter.js": "await new Promise(r => setTimeout(r, 10)); "
+                        "export let count = 0; export function increment() { count++; }"},
+        """<script>
+        Promise.all([import('/counter.js'), import('/counter.js')]).then(([a, b]) => {
+            a.increment();
+            window.result = [a === b, b.count];
+        });
+        </script>""",
+    )
+    try:
+        await page.wait_for('window.result !== undefined', timeout=3)
+        assert page.evaluate('result') == [True, 1]
+    finally:
+        await browser.close()
+
+
+async def test_dynamic_import_preserves_network_compile_link_and_evaluation_errors():
+    browser, page = await _open(
+        {
+            '/missing.js': Response('', {'status': 404}),
+            '/plain.js': _script('export const value = 1;', mime='text/plain'),
+            '/no-mime.js': _script('export const value = 1;', mime=None),
+            '/syntax.js': 'export const = 1;',
+            '/link.js': "import { absent } from './valid.js';",
+            '/valid.js': _script('export const value = 1;', mime='Text/JavaScript; charset=utf-8'),
+            '/throw.js': "throw new RangeError('original failure');",
+        },
+        """<script>
+        (async () => {
+            const errors = [];
+            for (const specifier of ['/missing.js', '/plain.js', '/no-mime.js', '/syntax.js',
+                                     '/syntax.js', '/link.js', '/throw.js', 'bare-module']) {
+                try { await import(specifier); errors.push(null); }
+                catch (error) { errors.push([error.name, error.message, error instanceof Error]); }
+            }
+            window.result = [errors, (await import('/valid.js')).value];
+        })();
+        </script>""",
+    )
+    try:
+        await page.wait_for('window.result !== undefined', timeout=3)
+        errors, value = page.evaluate('result')
+        assert value == 1
+        assert [error[0] for error in errors] == [
+            'TypeError', 'TypeError', 'TypeError', 'SyntaxError',
+            'SyntaxError', 'SyntaxError', 'RangeError', 'TypeError',
+        ]
+        assert all(error[2] for error in errors)
+        assert 'text/plain' in errors[1][1]
+        assert errors[3] == errors[4]
+        assert 'absent' in errors[5][1]
+        assert errors[6][1] == 'original failure'
+    finally:
+        await browser.close()
+
+
+async def test_external_module_reports_fetch_and_link_errors_separately():
+    browser, page = await _open(
+        {
+            '/plain.js': _script("events.push('unexpected execution');", mime='text/plain'),
+            '/link.js': "import { absent } from './valid.js';",
+            '/valid.js': 'export const present = 1;',
+        },
+        """<script>
+            window.events = [];
+            addEventListener('error', event => events.push(event.error.name));
+        </script>
+        <script type=module src=/plain.js
+            onload="events.push('plain-load')" onerror="events.push('plain-error')"></script>
+        <script type=module src=/link.js
+            onload="events.push('link-load')" onerror="events.push('link-error')"></script>""",
+    )
+    try:
+        await page.wait_for_load_state('load', timeout=3)
+        assert page.evaluate('events') == ['plain-error', 'SyntaxError', 'link-load']
+    finally:
+        await browser.close()
+
+
+@pytest.mark.parametrize('async_script', [False, True])
+@pytest.mark.parametrize('bad_mime', [False, True])
+async def test_module_element_waits_for_dependency_graph(async_script, bad_mime):
+    entered, release = threading.Event(), threading.Event()
+
+    def loader(url, request):
+        if url.endswith('/entry.js'):
+            return _script("import './dependency.js'; events.push('entry');", url)
+        if url.endswith('/dependency.js'):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release the dependency')
+            return _script("events.push('dependency');", url,
+                           mime='text/plain' if bad_mime else 'text/javascript')
+        return Response('', {'url': url})
+
+    async with Browser(resource_loader=loader, threaded_loaders=True) as browser:
+        page = browser.new_profile().new_page()
+        try:
+            async_attr = 'async' if async_script else ''
+            await page.set_content(f"""
+                <script>
+                    window.events = [];
+                    addEventListener('DOMContentLoaded', () => events.push('dcl'));
+                    addEventListener('load', () => events.push('window-load'));
+                </script>
+                <script type=module {async_attr} src=/entry.js
+                    onload="events.push('element-load')" onerror="events.push('element-error')"></script>
+                """, url='http://example.test/', wait_until='commit')
+            assert await asyncio.to_thread(entered.wait, 3), 'module did not request its dependency'
+            if async_script:
+                await page.wait_for_load_state('domcontentloaded', timeout=3)
+                assert page.evaluate('events') == ['dcl']
+            else:
+                assert page.evaluate('events') == []
+        finally:
+            release.set()
+        await page.wait_for_load_state('load', timeout=3)
+        expected = ['element-error'] if bad_mime else ['dependency', 'entry', 'element-load']
+        expected = ['dcl', *expected] if async_script else [*expected, 'dcl']
+        assert page.evaluate('events') == [*expected, 'window-load']
+
+
+async def test_navigation_drops_an_old_module_graph_completion():
+    entered, release, returned = (threading.Event() for _ in range(3))
+
+    def loader(url, request):
+        if url.endswith('/entry.js'):
+            return _script("import './slow.js'; window.oldModuleRan = true;", url)
+        if url.endswith('/slow.js'):
+            entered.set()
+            try:
+                if not release.wait(5):
+                    raise TimeoutError('test did not release the dependency')
+                return _script('window.oldDependencyRan = true;', url)
+            finally:
+                returned.set()
+        return Response('', {'url': url})
+
+    async with Browser(resource_loader=loader, threaded_loaders=True) as browser:
+        page = browser.new_profile().new_page()
+        try:
+            await page.set_content("""<script type=module src=/entry.js
+                onload="window.oldElementLoaded = true"></script>""",
+                url='http://example.test/old', wait_until='commit')
+            assert await asyncio.to_thread(entered.wait, 3)
+            await page.set_content('<title>replacement</title>', url='http://example.test/new',
+                                   wait_until='load')
+        finally:
+            release.set()
+        assert await asyncio.to_thread(returned.wait, 3)
+        await page.run_until_idle(timeout=1)
+        assert page.evaluate("""[
+            document.title, document.readyState,
+            'oldModuleRan' in window, 'oldDependencyRan' in window, 'oldElementLoaded' in window
+        ]""") == ['replacement', 'complete', False, False, False]

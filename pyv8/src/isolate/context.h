@@ -30,6 +30,8 @@ struct ContextLifetime {
 };
 
 struct ContextResources {
+    std::vector<std::unique_ptr<V8HandleSlot<v8::Module>>> modules;
+    std::vector<std::string> module_urls;
     std::size_t handle_count() const { return handles.size(); }
     std::vector<std::shared_ptr<WasmStreamSession>> wasm_streams;
     // Type-erased shared_ptr<InspectorHub>, owned by tools/debugger.cpp.  Its
@@ -201,7 +203,6 @@ PyObject* context_gc(context_c* self);
 PyObject* context_close(context_c* self, PyObject* ignored);
 PyObject* context_enqueue_microtask(context_c* self, PyObject* function);
 PyObject* context_set_error_hooks(context_c* self, PyObject* args, PyObject* kwargs);
-PyObject* context_set_dynamic_import(context_c* self, PyObject* handler);
 
 // Embedder data slots
 #define CONTEXT_OBJECT_SLOT 1

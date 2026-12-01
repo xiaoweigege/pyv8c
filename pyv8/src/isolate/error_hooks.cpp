@@ -10,7 +10,6 @@
 #include "isolate_scope.h"
 #include "isolate_state.h"
 
-#include <span>
 #include <string>
 #include <vector>
 
@@ -295,24 +294,6 @@ reject_resolver(Local<Context> context, Local<Promise::Resolver> resolver, Local
 }
 
 void
-reject_caught(Local<Context> context, Local<Promise::Resolver> resolver, TryCatch& caught)
-{
-    if (!caught.CanContinue())
-    {
-        caught.ReThrow();
-        return;
-    }
-    Isolate* isolate = Isolate::GetCurrent();
-    Local<Value> reason;
-    if (caught.HasCaught())
-        reason = caught.Exception();
-    caught.Reset();
-    if (reason.IsEmpty())
-        reason = error_message(isolate, "Not supported");
-    reject_resolver(context, resolver, reason);
-}
-
-void
 reject_text(Local<Context> context, Local<Promise::Resolver> resolver, TryCatch& caught,
             const std::string& text)
 {
@@ -336,85 +317,6 @@ unicode_from_value(Isolate* isolate, Local<Value> value)
         return nullptr;
     }
     return PyUnicode_DecodeUTF8(*utf8, static_cast<Py_ssize_t>(utf8.length()), nullptr);
-}
-
-bool
-collect_export_names(Local<Context> context, Local<Object> object,
-                     std::vector<Local<String>>* names)
-{
-    Local<Array> keys;
-    if (!object->GetOwnPropertyNames(context).ToLocal(&keys))
-        return false;
-    uint32_t length = keys->Length();
-    names->reserve(length);
-    for (uint32_t index = 0; index < length; ++index)
-    {
-        Local<Value> key;
-        if (!keys->Get(context, index).ToLocal(&key))
-            return false;
-        Local<String> name;
-        if (key->IsString())
-            name = key.As<String>();
-        else if (!key->ToString(context).ToLocal(&name))
-            return false;
-        names->push_back(name);
-    }
-    return true;
-}
-
-// Synthetic evaluation must hand back an already resolved Promise. An empty
-// MaybeLocal means the steps threw; V8 then rejects Module::Evaluate.
-MaybeLocal<Promise>
-synthetic_evaluation_steps(Local<Context> context, Local<Module> module)
-{
-    Isolate* isolate = Isolate::GetCurrent();
-    EscapableHandleScope scope(isolate);
-    Local<Value> options = module->GetSyntheticModuleHostDefinedOptions().As<Value>();
-    if (options.IsEmpty() || !options->IsObject())
-    {
-        isolate->ThrowException(error_message(isolate, "Not supported"));
-        return MaybeLocal<Promise>();
-    }
-    Local<Object> exports = options.As<Object>();
-    Local<Array> keys;
-    if (!exports->GetOwnPropertyNames(context).ToLocal(&keys))
-        return MaybeLocal<Promise>();
-    uint32_t length = keys->Length();
-    for (uint32_t index = 0; index < length; ++index)
-    {
-        Local<Value> key;
-        if (!keys->Get(context, index).ToLocal(&key))
-            return MaybeLocal<Promise>();
-        Local<String> name;
-        if (key->IsString())
-            name = key.As<String>();
-        else if (!key->ToString(context).ToLocal(&name))
-            return MaybeLocal<Promise>();
-        Local<Value> value;
-        if (!exports->Get(context, name).ToLocal(&value))
-            return MaybeLocal<Promise>();
-        bool exported = false;
-        if (!module->SetSyntheticModuleExport(isolate, name, value).To(&exported) || !exported)
-            return MaybeLocal<Promise>();
-    }
-    Local<Promise::Resolver> resolver;
-    if (!Promise::Resolver::New(context).ToLocal(&resolver))
-        return MaybeLocal<Promise>();
-    bool resolved = false;
-    if (!resolver->Resolve(context, Undefined(isolate)).To(&resolved) || !resolved)
-        return MaybeLocal<Promise>();
-    return scope.Escape(resolver->GetPromise());
-}
-
-MaybeLocal<Module>
-unused_module_resolve(Local<Context> context, Local<String> specifier,
-                      Local<FixedArray> import_attributes, Local<Module> referrer)
-{
-    (void)context;
-    (void)specifier;
-    (void)import_attributes;
-    (void)referrer;
-    return MaybeLocal<Module>();
 }
 
 // Runs after the classic script that called import() has returned. Evaluate
@@ -493,68 +395,16 @@ on_dynamic_import_microtask(Local<Data> data)
     }
     PyOwnedRef keep_result(result);
 
-    Local<Value> exported = js_from_py(result, context);
-    if (exported.IsEmpty() || !exported->IsObject() || PyErr_Occurred())
+    Local<Value> loaded = js_from_py(result, context);
+    if (loaded.IsEmpty() || !loaded->IsPromise() || PyErr_Occurred())
     {
-        std::string message = PyErr_Occurred() ? python_error_message() : std::string("Not supported");
+        std::string message = PyErr_Occurred() ? python_error_message() : "Expected a module loading Promise";
         reject_text(context, resolver, caught, message);
-        return;
-    }
-    Local<Object> exports = exported.As<Object>();
-    std::vector<Local<String>> export_names;
-    if (!collect_export_names(context, exports, &export_names))
-    {
-        reject_caught(context, resolver, caught);
-        return;
-    }
-    Local<String> module_name = String::NewFromUtf8Literal(isolate, "module");
-    if (specifier_value->IsString())
-        module_name = specifier_value.As<String>();
-    if (module_name.IsEmpty())
-    {
-        reject_text(context, resolver, caught, "Not supported");
-        return;
-    }
-    std::span<const Local<String>> names(export_names.data(), export_names.size());
-    Local<Module> module = Module::CreateSyntheticModule(
-        isolate, module_name, names, synthetic_evaluation_steps, exports);
-    bool instantiated = false;
-    if (module.IsEmpty() ||
-        !module->InstantiateModule(context, unused_module_resolve).To(&instantiated) ||
-        !instantiated)
-    {
-        reject_caught(context, resolver, caught);
-        return;
-    }
-    Local<Promise> evaluated;
-    if (!module->Evaluate(context).ToLocal(&evaluated))
-    {
-        reject_caught(context, resolver, caught);
-        return;
-    }
-    if (evaluated->State() == Promise::kRejected)
-    {
-        Local<Value> reason = evaluated->Result();
-        caught.Reset();
-        if (reason.IsEmpty())
-            reason = error_message(isolate, "Not supported");
-        reject_resolver(context, resolver, reason);
-        return;
-    }
-    if (evaluated->State() != Promise::kFulfilled)
-    {
-        reject_text(context, resolver, caught, "Not supported");
-        return;
-    }
-    Local<Value> ns = module->GetModuleNamespace();
-    if (ns.IsEmpty())
-    {
-        reject_text(context, resolver, caught, "Not supported");
         return;
     }
     caught.Reset();
     bool resolved = false;
-    if (resolver->Resolve(context, ns).To(&resolved) && resolved)
+    if (resolver->Resolve(context, loaded).To(&resolved) && resolved)
         return;
     if (!caught.CanContinue())
         caught.ReThrow();
@@ -571,7 +421,6 @@ host_import_module_dynamically(Local<Context> context, Local<Data> host_defined_
                                Local<FixedArray> import_attributes)
 {
     (void)host_defined_options;
-    (void)import_attributes;
     Isolate* isolate = Isolate::GetCurrent();
     EscapableHandleScope scope(isolate);
     Context::Scope context_scope(context);
@@ -580,6 +429,11 @@ host_import_module_dynamically(Local<Context> context, Local<Data> host_defined_
     if (!Promise::Resolver::New(context).ToLocal(&resolver))
         return MaybeLocal<Promise>();
     Local<Promise> promise = resolver->GetPromise();
+    if (import_attributes->Length()) {
+        auto reason = Exception::TypeError(String::NewFromUtf8Literal(isolate, "Unsupported module import attributes"));
+        if (!reject_resolver(context, resolver, reason)) return {};
+        return scope.Escape(promise);
+    }
 
     PyObject* handler = nullptr;
     {
@@ -610,16 +464,8 @@ host_import_module_dynamically(Local<Context> context, Local<Data> host_defined_
 
 }  // namespace
 
-bool
-dynamic_import_install(context_c* context, PyObject* handler)
+void
+install_dynamic_import_hook(IsolateState* state)
 {
-    if (!require_callable(handler, "handler"))
-        return false;
-    PyObject* stored = handler == Py_None ? nullptr : handler;
-    Py_XINCREF(stored);
-    Py_CLEAR(context->dynamic_import_handler);
-    context->dynamic_import_handler = stored;
-    context->isolate_state->isolate()->SetHostImportModuleDynamicallyCallback(
-        host_import_module_dynamically);
-    return true;
+    state->isolate()->SetHostImportModuleDynamicallyCallback(host_import_module_dynamically);
 }
