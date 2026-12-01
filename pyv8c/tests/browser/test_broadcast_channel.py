@@ -78,6 +78,38 @@ async def test_two_profiles_of_one_browser_do_not_share_a_broadcast_channel():
         (await browser.close())
 
 
+async def test_srcdoc_uses_its_inherited_origin_for_broadcasts(page):
+    await page.set_content("<iframe srcdoc='<p>child</p>'></iframe>",
+                           url='https://probe.test/', wait_until='load')
+    page.evaluate("""(() => {
+        const receiver = new BroadcastChannel('inherited');
+        receiver.onmessage = event => window.received = [event.data, event.origin];
+        const child = document.querySelector('iframe').contentWindow;
+        const sender = new child.BroadcastChannel('inherited');
+        sender.postMessage('child');
+        sender.close();
+    })()""")
+    await page.wait_for('window.received !== undefined', timeout=3)
+    assert page.evaluate('received') == ['child', 'https://probe.test']
+
+
+async def test_distinct_opaque_origins_have_separate_channels():
+    async with Browser(real_network=False, stub_logging='off') as browser:
+        profile = browser.new_profile()
+        first, second = profile.new_page(), profile.new_page()
+        for page in (first, second):
+            await page.goto('data:text/html,<title>isolated</title>')
+        first.evaluate("""
+            globalThis.received = [];
+            const receiver = new BroadcastChannel('opaque');
+            receiver.onmessage = event => received.push([event.data, event.origin]);
+        """)
+        second.evaluate("new BroadcastChannel('opaque').postMessage('other document')")
+        first.evaluate("new BroadcastChannel('opaque').postMessage('same document')")
+        await first.wait_for('received.length > 0', timeout=3)
+        assert first.evaluate('received') == [['same document', 'null']]
+
+
 async def test_a_worker_and_its_page_clone_broadcast_payloads():
     """Window and worker share a Profile channel, each with its own isolate copy."""
     browser = (await Browser(stub_logging="off", real_network=False).__aenter__())

@@ -22,19 +22,13 @@ from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string, missing_error
 from ...foundation.realm import realm_of
 from ...foundation.tasks import TaskSource
-from ...foundation.urls import origin_string
+from ...foundation.urls import serialize_origin
 from ..page_errors import InvalidStateError
 from ..clone import structured_clone
 from ..dom.events import EventTarget
 from ..fetch.events import MessageEvent
 
 __all__ = ["BroadcastChannel"]
-
-
-def _origin_of(services):
-    """The origin *services* belongs to; a blob or worker URL reports its inner origin."""
-    realm = getattr(services, "realm_services", None)
-    return origin_string(str(getattr(realm, "url", "") or ""))
 
 
 def _profile_of(services):
@@ -48,11 +42,10 @@ def _table_lock(services):
     return profile._state_lock if profile is not None else nullcontext()
 
 
-def _channels_of(services, orphan):
+def _channels_of(services, origin):
     profile = _profile_of(services)
-    if profile is None:
-        return orphan
-    origin = _origin_of(services)
+    if profile is None or origin is None:
+        return {}
     with profile._state_lock:
         return profile._broadcast_channels.setdefault(origin, {})
 
@@ -72,8 +65,9 @@ class BroadcastChannel(EventTarget):
         super().__init__(services=services or _realm)
         self._name = dom_string(name)
         self._closed = False
-        self._orphan = {}
-        self._table = _channels_of(self._services, self._orphan)
+        realm = getattr(self._services, 'realm_services', None)
+        self._origin = getattr(realm, 'origin', None)
+        self._table = _channels_of(self._services, self._origin)
         with _table_lock(self._services):
             self._table.setdefault(self._name, []).append(self)
 
@@ -89,7 +83,7 @@ class BroadcastChannel(EventTarget):
         if self._closed:
             raise InvalidStateError("Cannot send messages on a closed BroadcastChannel.")
         data = structured_clone(message, context=_posting_context(self), caller="BroadcastChannel")
-        origin = _origin_of(self._services)
+        origin = serialize_origin(self._origin) if self._origin is not None else 'null'
         with _table_lock(self._services):
             targets = [target for target in self._table.get(self._name, ())
                        if target is not self and not target._closed]
