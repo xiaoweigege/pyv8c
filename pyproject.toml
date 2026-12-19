@@ -1,65 +1,27 @@
 [build-system]
-requires = ["setuptools>=77.0.3", "setuptools-rust>=1.10,<2", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin==1.14.1"]
+build-backend = "maturin"
 
 [project]
 name = "pyv8c"
-dynamic = ["version"]
-description = "A deterministic Chromium-like BOM/DOM environment on pyv8"
-readme = "README.md"
-requires-python = ">=3.12"
-# The source project is MIT; the wheel also incorporates V8 and other code.
-# Declare a distribution-wide SPDX expression only after auditing every linked input.
+version = "0.1.0"
+description = "Python API for the Rust browser runtime"
+requires-python = ">=3.15"
+
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party_licenses/*.txt"]
-dependencies = [
-    "loguru>=0.7",
-    "curl_cffi>=0.7",
-    "websockets>=17",
-    "uniseg>=0.9",
-    "tldextract>=5.3,<6",
-    "idna>=3.6,<4",
-    "filelock>=3.16",
-    "pycryptodome>=3.23,<4",
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.maturin]
+manifest-path = "src/rust/pyv8c/Cargo.toml"
+python-source = "src"
+module-name = "pyv8c._pyv8c"
+bindings = "pyo3"
+exclude = ["**/__pycache__/**", "**/*.pyc"]
+include = [
+  { path = "src/pyv8c/*.dll", format = "wheel" },
+  { path = "src/pyv8c/idl/idl.zip", format = "wheel" },
+  { path = "src/pyv8c/envs/default.json", format = "wheel" },
+  { path = "src/pyv8c/icudtl.dat", format = "wheel" },
 ]
-
-[project.urls]
-Homepage = "https://github.com/ConlinH/pyv8c"
-Repository = "https://github.com/ConlinH/pyv8c"
-Issues = "https://github.com/ConlinH/pyv8c/issues"
-Security = "https://github.com/ConlinH/pyv8c/security/advisories/new"
-
-[project.optional-dependencies]
-# The optional cycronet engine serves the HTTP role only; sockets use websockets.
-# Keep the upper bound on the next major so a new Chrome TLS profile series is
-# opted into deliberately; 157 is needed to match current Chrome for TLS tests.
-cronet = ["cycronet>=144.4.7,<158"]
-# ANGLE libraries for the experimental opt-in WebGL backend.
-angle = ["comfy-angle==0.1.1"]
-dev = [
-    "pytest>=8.4",
-    "pytest-asyncio>=1.4,<2",
-    "pytest-timeout>=2.2",
-    "pytest-repeat>=0.9",
-    "pytest-xdist>=3.6",
-    "cryptography>=42",
-]
-# Process-memory measurements can use psutil; the benchmark also has a fallback.
-benchmark = ["psutil>=5.9"]
-# The reference browser for tests/repros.  It drives the Chrome already installed on
-# the machine (PYV8C_CHROME points it elsewhere); nothing else is downloaded.
-reference = ["playwright>=1.40"]
-# Local MaxMind lookups for Browser(geoip=...). A missing path is downloaded into
-# the user cache on the first profile. The database is not vendored.
-geoip = ["geoip2>=4.8"]
-
-[tool.black]
-line-length = 100
-target-version = ["py312"]
-include = '\.pyi?$'
-
-[tool.setuptools.dynamic]
-version = {attr = "pyv8c._version.__version__"}
-
-[tool.isort]
-profile = "black"
-line_length = 100

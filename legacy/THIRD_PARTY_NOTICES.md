@@ -2,10 +2,12 @@
 
 本文件记录已识别的非本项目原创材料及其许可与版权声明。发行物的完整静态依赖清单尚待按平台和实际构建输入核对，本文件不代表该审计已完成。
 
-- **本项目自研的 Python 与 C++ 源码**采用 [MIT License](LICENSE)，版权归 `Copyright (c) 2026 ConlinH and pyv8c contributors`。
-- 本文件、`LICENSE` 和 `third_party_licenses/` 中的许可原文通过 `pyproject.toml` 进入 wheel，并通过 `MANIFEST.in` 进入 sdist。
+- **本项目自研的 Python、Rust 与 C++ 源码**采用 [MIT License](LICENSE)，版权归 `Copyright (c) 2026 ConlinH and pyv8c contributors`。
+- 本文件、`LICENSE` 和 `third_party_licenses/` 中的许可原文通过 `pyproject.toml` 进入 wheel。
 - MIT 只要求保留版权与许可声明；但 **V8 与 Chromium 的 BSD-3-Clause 明确要求二进制分发时在随附文档或其他材料中复制版权声明、条件列表与免责声明**，因此本文件必须随 wheel 一同分发，不可只放在网页上。
-- 下文的版本号来自仓库根的 `CHROMIUM_VERSION` 与 `pyv8/V8_VERSION`；使用外部 V8 或自定义 ICU 数据构建时，必须另行核对实际版本及其许可。Python 依赖以实际安装环境为准。
+- 下文的版本号来自归档的 `legacy/CHROMIUM_VERSION` 与 `legacy/pyv8/V8_VERSION`；使用外部 V8 或自定义 ICU 数据构建时，必须另行核对实际版本及其许可。Python 依赖以实际安装环境为准。
+
+新工程以根目录 Cargo.lock 为 Rust 依赖版本依据，包括 PyO3、wreq、wreq-util 和 Tokio。公开发布前需核对实际静态链接依赖、V8 SDK 和 ICU 数据的声明。
 
 > 本文件用于履行署名与告知义务，不构成法律意见。
 

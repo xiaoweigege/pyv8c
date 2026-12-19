@@ -1,0 +1,7 @@
+src/** text=auto eol=lf
+tests/** text=auto eol=lf
+tools/** text=auto eol=lf
+refactoring-plan/** text=auto eol=lf
+/*.ps1 text eol=lf
+/*.toml text eol=lf
+envs/*.json text eol=lf

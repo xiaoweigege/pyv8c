@@ -1,3 +1,19 @@
+# Local build and verification
+build/
+/build-*/
+/target/
+/src/rust/pyv8c/target/
+dist/
+*.log
+*.dll
+*.pyd
+*.pdb
+*.obj
+*.lib
+*.exp
+/src/pyv8c/icudtl.dat
+
+# Python and IDE state
 __pycache__/
 *.py[co]
 *.egg-info/
@@ -8,39 +24,7 @@ __pycache__/
 htmlcov/
 .tox/
 .venv*/
-build/
-dist/
-*.log
-
-# Local Chromium source and generated bindings
+.vs/
 .chromium-build/
-
-# Local V8/build state
 .pyv8-build/
 .pyv8-version
-.vs/
-*.pdb
-*.obj
-*.lib
-*.exp
-*.dll
-
-# Native extension and matching V8 runtime data are built into wheels.
-pyv8c/pyv8c/pyv8/_pyv8*.pyd
-pyv8c/pyv8c/pyv8/_pyv8*.so
-pyv8c/pyv8c/pyv8/icudtl.dat
-pyv8c/pyv8c/_native/*.pyd
-pyv8c/pyv8c/_native/*.so
-pyv8c/native/target/
-
-# Extracted bundled-IDL caches. Releases only contain the ZIP artifact.
-pyv8c/pyv8c/idl/*.json
-pyv8c/pyv8c/idl/*.pyv8ccache
-# The same, beside the versioned archives in pyv8c/idls/.
-pyv8c/idls/*.json
-pyv8c/idls/*.pyv8ccache
-
-# One machine's readings, written by collect_fonts.py, collect_text_layout.py and benchmark.py --record.
-tools/fonts-baseline.json
-tools/text-layout-baseline.json
-benchmarks/perf_baseline.json

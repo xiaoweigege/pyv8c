@@ -1,0 +1,7 @@
+[workspace]
+members = ["src/rust/core", "src/rust/host-client", "src/rust/pyv8c", "src/rust/idl"]
+default-members = ["src/rust/core"]
+resolver = "3"
+
+[profile.release]
+panic = "unwind"

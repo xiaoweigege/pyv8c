@@ -17,25 +17,14 @@ pyv8c 是用于复现浏览器脚本行为的研究与测试工具。我们欢�
 
 ## 2. 开发环境与常用命令
 
-需要 Python 3.12+；原生扩展依赖仓库内的 V8 构建产物，具体安装步骤见 `docs/pyv8c/development.md`。
+当前目标为 Windows x64、Python 3.15 与 3.15t。按 [README](../README.md) 构建 SDK 与 wheel，在独立环境运行测试。
 
-```bash
-python -m pytest -q                  # 纯 Python 单元与集成测试（根 pytest.ini）
-python tools/check_policy.py         # 策略六道门：layers / native-layout / companions / startup / offline / duplicates
-tox -e lint                          # 静态检查
-tox                                  # py312~py315 wheel 矩阵
-python -m build --wheel --outdir dist .
-python tools/smoke_wheels.py         # 从安装后的环境冒烟
-```
+## 3. 工程约定
 
-改过 C++ 源码后必须重建扩展（`python setup.py build_ext --inplace`）再跑测试。
+- Rust core 不依赖 Python，V8 桥接放在 src/cpp，Python 公开接口放在 src/pyv8c。
+- 新增行为同时添加回归测试。原生测试位于 tests/cpp，Python 测试位于 tests/python。
+- legacy 仅作参考，不从生产代码引用。
 
-## 3. 代码约定
-
-- 分层方向：`foundation` → `network` / `engine` / `features` → `platform` → `web/*` → `pyv8` 原生 → V8；由 `pyv8c/tests/unit/test_architecture.py` 静态检查。
-- 修复必须落在拥有该状态或行为的层；不伪造成功值、不删除检测、不复用真实浏览器的认证状态。
-- 先建立最小失败场景，再改实现，并配回归测试。
-- 新增 `web/**` 实现必须同批改测试（companions 门）；unit 测试用 `pytest.importorskip("pyv8c.pyv8")` 以通过 offline 门。
 - 与 Chrome 对齐使用规范或实测真值，不硬编码环境差异值。
 - 专题文档采用小写短横线命名，正文使用中文。
 - 不提交大体积 HAR、构建产物、虚拟环境目录或任何凭据文件。
@@ -44,7 +33,7 @@ python tools/smoke_wheels.py         # 从安装后的环境冒烟
 
 - 小步提交，提交信息说明「为什么」而非只写「改了什么」。
 - 每个 commit 使用 `git commit -s` 追加 `Signed-off-by`（见下一节 DCO）。
-- PR 描述写明验证命令与结果；CI 与 `check_policy.py` 需全部通过。
+- PR 描述写明验证命令与结果；CI 与受影响的本地测试 需全部通过。
 - 若改动涉及打包元数据或第三方组件，同步更新 `THIRD_PARTY_NOTICES.md`。
 
 ## 5. 开发者原创声明（DCO）
