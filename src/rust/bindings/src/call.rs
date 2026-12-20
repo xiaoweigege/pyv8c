@@ -40,7 +40,7 @@ struct Reply {
 }
 const _: () = assert!(
     size_of::<View>() == 56
-        && size_of::<Interface>() == 36
+        && size_of::<Interface>() == 40
         && size_of::<Member>() == 36
         && size_of::<Slot>() == 20
         && size_of::<Arg>() == 16
@@ -177,7 +177,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 1,
+            version: 2,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,

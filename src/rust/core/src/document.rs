@@ -84,7 +84,13 @@ impl Document {
         let response = session.get(&client, url, None, &mut remaining).await?;
         let url = response.url;
         let body = response.body;
-        let mut tree = tokio::task::spawn_blocking(move || parse(&body)).await??;
+        // Avoid scheduling a separate blocking task for a tiny document.
+        // Keep larger parses off the single Profile I/O worker.
+        let mut tree = if body.len() <= 1024 {
+            parse(&body)?
+        } else {
+            tokio::task::spawn_blocking(move || parse(&body)).await??
+        };
         tree.url = url.to_string();
         let mut base = None;
         let mut scripts = Vec::new();

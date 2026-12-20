@@ -23,6 +23,15 @@ int main(int argc, char** argv) {
     pyv8c::Bindings bindings(engine,bytes);
     pyv8c::Realm a(agent,bindings.installer()), b(agent,bindings.installer());
     Check(a,"1+1","2");
+    Check(a,R"JS((() => {
+      const base = HTMLElement;
+      globalThis.HTMLElement = null;
+      const ctor = Object.getOwnPropertyDescriptor(globalThis, 'HTMLDivElement').value;
+      ctor.prototype.marker = 1;
+      return ctor === HTMLDivElement && Object.getPrototypeOf(ctor) === base &&
+        Object.getPrototypeOf(ctor.prototype) === base.prototype;
+    })())JS");
+    Check(b,"typeof HTMLElement === 'function' && HTMLDivElement.prototype.marker === undefined");
     Check(a,"window","[object Window]");
     Check(a,"window === globalThis && self === frames && window instanceof Window");
     Check(a,"Object.getPrototypeOf(DOMRect) === DOMRectReadOnly && !Object.getOwnPropertyDescriptor(DOMPoint,'prototype').writable");

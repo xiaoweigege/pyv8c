@@ -26,7 +26,7 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 1 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 2 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
@@ -72,6 +72,7 @@ std::uint64_t State::Unwrap(v8::Local<v8::Object> object) {
 v8::Local<v8::Object> State::Wrap(v8::Local<v8::Context> ctx, Id type, std::uint64_t id) {
   if (auto existing = Lookup(id); !existing.IsEmpty()) return existing;
   if (type >= view.count) throw std::logic_error("invalid interface id");
+  if (!EnsureBrand(ctx, type)) { bindings_release(session, id); return {}; }
   auto brand = ctx->GetEmbedderDataV2(kBrands + type);
   v8::Local<v8::Object> object;
   if (!brand->IsObjectTemplate() || !brand.As<v8::ObjectTemplate>()->NewInstance(ctx).ToLocal(&object)) {

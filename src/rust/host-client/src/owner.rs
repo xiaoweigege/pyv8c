@@ -222,7 +222,7 @@ impl Owner {
                 };
                 #[cfg(feature = "navigation")]
                 if let Err(error) = session
-                    .commit(&Document::blank().snapshot())
+                    .commit(blank_snapshot())
                     .and_then(|_| session.ready(2))
                 {
                     let _ = ready.send(Err(error));
@@ -267,9 +267,7 @@ impl Owner {
                             ),
                             #[cfg(feature = "navigation")]
                             Work::Replace => {
-                                session
-                                    .commit(&Document::blank().snapshot())
-                                    .map_err(Error::Failed)?;
+                                session.commit(blank_snapshot()).map_err(Error::Failed)?;
                                 let old = shared.lock().unwrap().cancel_navigation();
                                 if let Some(old) = old {
                                     old.slot.complete(Err(Error::Closed));
@@ -543,4 +541,10 @@ impl Drop for Owner {
             let _ = self.close();
         }
     }
+}
+
+#[cfg(feature = "navigation")]
+fn blank_snapshot() -> &'static [u8] {
+    static BLANK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BLANK.get_or_init(|| Document::blank().snapshot())
 }

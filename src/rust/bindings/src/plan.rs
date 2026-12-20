@@ -96,6 +96,24 @@ pub(super) fn link(package: &IdlPackage) -> Result<Plan> {
         }
     }
     builder.plan.window = ids["Window"];
+    // Capture mutable JS intrinsics at bootstrap. Native producers and Window
+    // must also remain usable independently of global property access.
+    let plan = &mut builder.plan;
+    for row in &mut plan.interfaces {
+        let members = &plan.members[row.first as usize..][..row.count as usize];
+        row.deferred = u32::from(
+            row.shape == 0
+                && !members.iter().any(|m| {
+                    m.kind == Install::ArrayIntrinsic as u32
+                        || m.kind == Install::ObjectIntrinsic as u32
+                }),
+        );
+    }
+    for slot in &plan.slots {
+        if slot.kind >= GLOBAL_THIS {
+            plan.interfaces[slot.owner as usize].deferred = 0;
+        }
+    }
     builder.plan.classes = ids
         .into_iter()
         .map(|(name, id)| (name.to_owned(), id))

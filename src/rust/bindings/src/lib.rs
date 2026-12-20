@@ -18,6 +18,7 @@ struct Interface {
     length: u32,
     prototype_flags: u32,
     shape: u32,
+    deferred: u32,
 }
 #[repr(C)]
 #[derive(Default)]

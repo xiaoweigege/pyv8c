@@ -35,7 +35,11 @@ async def worker(port):
     def mem():
         return proc.memory_info().private / 1048576
 
+    def resources():
+        return dict(handles=proc.num_handles(), threads=proc.num_threads(), private_mib=mem())
+
     data = dict(
+        initial=resources(),
         gil=sys._is_gil_enabled(),
         version=sys.version,
         extension=_pyv8c.__file__,
@@ -81,16 +85,24 @@ async def worker(port):
                     p95=sorted(lat)[243],
                     memory=mem(),
                     lat=lat,
+                    resources=resources(),
                 )
             )
     data["closed"] = mem()
-    for k in ("rate", "cpu", "p95", "memory"):
-        data[k] = statistics.median(r[k] for r in data["rounds"])
+    data["on_close"] = resources()
+    await asyncio.sleep(0.25)
+    data["settled"] = resources()
+    rounds = data["rounds"]
+    data["rate"] = 1280 / sum(256 / r["rate"] for r in rounds)
+    data["cpu"] = statistics.mean(r["cpu"] for r in rounds)
+    data["p95"] = sorted(x for r in rounds for x in r["lat"])[1215]
+    data["memory"] = statistics.median(r["memory"] for r in rounds)
     print(json.dumps(data))
 
 
 async def main():
     out.mkdir(parents=True, exist_ok=True)
+    samples = {}
     seen = Counter()
 
     async def serve(reader, writer):
@@ -157,6 +169,7 @@ async def main():
                 )
                 row = json.loads(raw)
                 assert row["gil"] == (abi == "315")
+                samples.setdefault(abi + kind, []).append(row)
                 row.update(requests=seen.total(), abi=abi, kind=kind)
                 (out / f"{abi}-{idx}-{kind}.json").write_bytes(json.dumps(row).encode())
                 print(
@@ -168,6 +181,15 @@ async def main():
                     ],
                     flush=True,
                 )
+
+    summary = {
+        key: {
+            metric: round(statistics.mean(row[metric] for row in rows), 2)
+            for metric in ("create", "rate", "cpu", "p95", "memory", "closed")
+        }
+        for key, rows in samples.items()
+    }
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
 
 
 asyncio.run(main() if len(sys.argv) == 1 else worker(sys.argv[1]))

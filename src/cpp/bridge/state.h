@@ -3,6 +3,7 @@
 #include "bridge/bindings.h"
 #include <v8.h>
 #include <span>
+#include <vector>
 #include <memory>
 #include <unordered_map>
 
@@ -13,6 +14,8 @@ struct State {
   ~State();
   v8::Isolate* const vm;
   View view{};
+  // Isolate-local templates only. Contexts own all JS constructors and prototypes.
+  std::vector<v8::Global<v8::FunctionTemplate>> templates;
   Session* session;
   static constexpr int kState = 1, kBrands = 2;
   v8::Local<v8::Context> Install(v8::MicrotaskQueue*);
@@ -25,6 +28,7 @@ struct State {
   }
   static void Call(const Info&);
   void Invoke(Id, const Info&);
+  bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
   struct Override {
     std::string fixed;

@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string_view>
-#include <vector>
 
 namespace pyv8c::bridge {
 namespace {
@@ -15,8 +14,8 @@ struct Installation {
   Isolate* vm;
   const View& view;
   Local<Context> ctx;
-  std::vector<TemplateFn> templates;
-  std::vector<Local<Function>> constructors;
+
+  int ConstructorKey(Id i) const { return State::kBrands + view.count + 4 + i; }
 
   Local<String> Text(Id offset) { return state.Text(offset); }
   Local<Name> Key(Id offset) {
@@ -54,7 +53,7 @@ struct Installation {
       fn->ReadOnlyPrototype();
     fn->SetClassName(Text(row.name));
     fn->SetLength(row.length);
-    if (row.parent != absent) fn->Inherit(templates[row.parent]);
+    if (row.parent != absent) fn->Inherit(state.templates[row.parent].Get(vm));
     auto instance = fn->InstanceTemplate();
     instance->SetInternalFieldCount(1);
     for (const auto& m : state.Members(row)) {
@@ -111,7 +110,7 @@ struct Installation {
           value = Constant(m);
           break;
         case Kind::Constructor:
-          value = constructors[i];
+          value = ctx->GetEmbedderData(ConstructorKey(i));
           break;
         case Kind::ToStringTag:
           value = Text(row.name);
@@ -151,49 +150,96 @@ struct Installation {
     }
     return true;
   }
-  Local<Context> Create(MicrotaskQueue* queue) {
-    templates.resize(view.count);
-    constructors.resize(view.count);
-    for (Id i = 0; i < view.count; ++i) {
-      if (view.interfaces[i].shape != Shape::Namespace) templates[i] = MakeTemplate(i);
+  // Keep the canonical constructor in the Realm. A script may delete or
+  // shadow its global property before accessing a derived type or wrapper.
+  Local<Function> Materialize(Id i) {
+    auto cached = ctx->GetEmbedderData(ConstructorKey(i));
+    if (cached->IsFunction()) return cached.As<Function>();
+    const auto& row = view.interfaces[i];
+    if (row.parent != absent && Materialize(row.parent).IsEmpty()) return {};
+    auto templ = ctx->GetEmbedderDataV2(State::kBrands + i).As<FunctionTemplate>();
+    Local<Function> fn;
+    if (!templ->GetFunction(ctx).ToLocal(&fn)) return {};
+    auto parent = row.parent;
+    while (parent != absent && view.interfaces[parent].shape == Shape::Prototype)
+      parent = view.interfaces[parent].parent;
+    if (parent != absent &&
+        !fn->SetPrototype(ctx, ctx->GetEmbedderData(ConstructorKey(parent))).FromMaybe(false)) return {};
+    ctx->SetEmbedderData(ConstructorKey(i), fn);
+    if (row.shape != Shape::Callback) {
+      Local<Value> prototype;
+      if (!fn->Get(ctx, String::NewFromUtf8Literal(vm, "prototype")).ToLocal(&prototype) ||
+          !prototype->IsObject() || !InstallSite(i, Site::Prototype, prototype.As<Object>())) return {};
     }
-    ctx = Context::New(vm, nullptr, templates[view.window]->InstanceTemplate(), {}, {}, queue);
+    if (!InstallSite(i, Site::Interface, fn)) return {};
+    ctx->SetEmbedderDataV2(State::kBrands + i, templ->InstanceTemplate());
+    return fn;
+  }
+
+  static void Resolve(Local<Name>, const PropertyCallbackInfo<Value>& info) {
+    auto* vm = info.GetIsolate();
+    try {
+      auto ctx = info.Holder()->GetCreationContextChecked(vm);
+      Context::Scope scope(ctx);
+      auto data = ctx->GetEmbedderData(State::kState).As<External>();
+      auto* state = static_cast<State*>(data->Value(kExternalPointerTypeTagDefault));
+      Installation install{*state, vm, state->view, ctx};
+      auto fn = install.Materialize(info.Data().As<Uint32>()->Value());
+      if (!fn.IsEmpty()) info.GetReturnValue().Set(fn);
+    } catch (...) {
+      if (!vm->IsExecutionTerminating())
+        vm->ThrowException(Exception::Error(String::NewFromUtf8Literal(vm, "constructor installation failed")));
+    }
+  }
+
+  Local<Context> Create(MicrotaskQueue* queue) {
+    auto& templates = state.templates;
+    if (templates.size() != view.count) {
+      templates.clear();
+      templates.reserve(view.count);
+      for (Id i = 0; i < view.count; ++i) {
+        templates.emplace_back();
+        if (view.interfaces[i].shape != Shape::Namespace)
+          templates.back().Reset(vm, MakeTemplate(i));
+      }
+    }
+    ctx = Context::New(vm, nullptr, templates[view.window].Get(vm)->InstanceTemplate(), {}, {}, queue);
     if (ctx.IsEmpty()) return {};
     Context::Scope scope(ctx);
     ctx->SetEmbedderData(State::kState, External::New(vm, &state, kExternalPointerTypeTagDefault));
-    ctx->SetEmbedderData(State::kBrands + view.count + 3, Undefined(vm));
+    ctx->SetEmbedderData(ConstructorKey(view.count - 1), Undefined(vm));
     for (Id i = 0; i < view.count; ++i) {
       const auto& row = view.interfaces[i];
-      Local<Object> object;
-      if (row.shape == Shape::Namespace)
-        object = Object::New(vm);
-      else {
-        auto& fn = constructors[i];
-        if (!templates[i]->GetFunction(ctx).ToLocal(&fn)) return {};
-        ctx->SetEmbedderDataV2(State::kBrands + i, templates[i]->InstanceTemplate());
-        auto parent = row.parent;
-        while (parent != absent && view.interfaces[parent].shape == Shape::Prototype)
-          parent = view.interfaces[parent].parent;
-        if (parent != absent && !fn->SetPrototype(ctx, constructors[parent]).FromMaybe(false)) return {};
-        if (row.shape != Shape::Callback) {
-          Local<Value> prototype;
-          if (!fn->Get(ctx, String::NewFromUtf8Literal(vm, "prototype")).ToLocal(&prototype) ||
-              !prototype->IsObject() || !InstallSite(i, Site::Prototype, prototype.As<Object>()))
-            return {};
-        }
-        if (row.shape == Shape::Prototype) continue;
-        object = fn;
+      if (!templates[i].IsEmpty())
+        ctx->SetEmbedderDataV2(State::kBrands + i, templates[i].Get(vm));
+      auto flags = static_cast<Attr>(row.flags);
+      auto name = Text(row.name);
+      if (row.deferred) {
+        if (!ctx->Global()->SetLazyDataProperty(ctx, name, Resolve,
+                Integer::NewFromUnsigned(vm, i), flags).FromMaybe(false)) return {};
+        continue;
       }
-      if (!InstallSite(i, Site::Interface, object) ||
-          !ctx->Global()
-               ->DefineOwnProperty(ctx, Text(row.name), object, static_cast<Attr>(row.flags))
-               .FromMaybe(false))
-        throw std::runtime_error(std::string("unable to install ") + (view.strings + row.name));
+      Local<Object> object;
+      if (row.shape == Shape::Namespace) {
+        object = Object::New(vm);
+        if (!InstallSite(i, Site::Interface, object)) return {};
+      } else {
+        object = Materialize(i);
+        if (object.IsEmpty()) return {};
+        if (row.shape == Shape::Prototype) continue;
+      }
+      if (!ctx->Global()->DefineOwnProperty(ctx, name, object, flags).FromMaybe(false)) return {};
     }
     return ctx;
   }
 };
 }  // namespace
+bool State::EnsureBrand(v8::Local<v8::Context> ctx, Id type) {
+  if (!ctx->GetEmbedderDataV2(kBrands + type)->IsFunctionTemplate()) return true;
+  Installation installer{*this, vm, view, ctx};
+  return !installer.Materialize(type).IsEmpty();
+}
+
 v8::Local<v8::Context> State::Install(v8::MicrotaskQueue* queue) {
   v8::TryCatch catcher(vm);
   Installation installer{*this, vm, view};

@@ -24,6 +24,7 @@ enum class Shape : Id { Constructor, Callback, Namespace, Prototype };
 struct Interface {
   Id name, parent, first, count, slot, flags, length, prototype_flags;
   Shape shape;
+  Id deferred;
 };
 struct Member {
   Id name;
@@ -61,7 +62,7 @@ struct Reply {
   const Field* fields;
   std::size_t count;
 };
-static_assert(sizeof(View) == 56 && sizeof(Interface) == 36 && sizeof(Member) == 36 && sizeof(Slot) == 20);
+static_assert(sizeof(View) == 56 && sizeof(Interface) == 40 && sizeof(Member) == 36 && sizeof(Slot) == 20);
 static_assert(sizeof(Reply) == 40 && sizeof(Arg) == 16 && sizeof(Field) == 24);
 struct Session;
 extern "C" {

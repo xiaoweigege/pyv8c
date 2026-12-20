@@ -9,7 +9,7 @@ pyv8c 有公开 SDK ABI 和仅供 Engine 内部使用的桥接 ABI。ABI 是跨 
 | Python/Rust Host SDK | [host_abi.h](../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
 | 资源提交视图 | [resource_abi.h](../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
 | Engine 内部 C ABI | [host.h](../src/abi/host.h) | V8 Engine create/eval/interrupt/destroy 等边界；不能从 Python 或外部 SDK 直接依赖。 |
-| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 只读接口/成员/route 计划以及类型化结果，不定义每个 Web API 的 ABI opcode。 |
+| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 2，接口行包含 Rust 确定的延迟安装资格。只读接口/成员/route 计划以及类型化结果，不定义每个 Web API 的 ABI opcode。 |
 | V8 effects | [effects.h](../src/abi/effects.h) | Rust 选择 effect/action；C++ 把动作映射为 V8 执行。 |
 
 Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等对应组件。tools/check_layout.py 审查正式源码边界和独立 crate 的依赖图；跨语言结构的 size、alignment 与关键 offset 由 C++ static_assert 和对应 Rust/ABI 编译测试锁定。
