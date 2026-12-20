@@ -20,7 +20,7 @@
 | `src/values/` | 2 | 跨界的值、错误映射、句柄注册 | `convert.h` `convert_to_python.cpp` `convert_to_javascript.cpp` `error_family.*` `serialization.h` `js_exception.*` `jsvalue.*` `jsnull.*` `jsundefined.*` `handle_resource.h` |
 | `src/handles/` | 3 | 代表 JavaScript 值的 Python 类型 | `jsobject.*` `jsfunction.*` `jspromise.*` `jstypedarray.*` `script.*` `serialization.cpp` |
 | `src/tools/` | 3 | 跟踪 —— 接口层将其入口点包裹其中的钩子 —— 与 devtools 桥接 | `trace.h` `debugger.*` |
-| `src/interfaces/` | 4 | 从声明到模板再到回调 | `idl_spec.*` `pyclass.*` `pyclass_handlers.*` `pyclass_interceptors.cpp` `pyclass_cross_origin_handlers.*` `v8tools.*` `pyclass_callbacks.cpp` `pyfunction.*` |
+| `src/interfaces/` | 4 | 从声明到模板再到回调 | `idl_spec.*` `pyclass.*` `pyclass_handlers.*` `pyclass_interceptors.cpp` `pyclass_cross_origin_handlers.*` `v8tools.*` `pyclass_callbacks.cpp` `pyfunction.*` `native_members.*` |
 
 检查器报告当前的数量，并校验构建的 include 根目录。
 

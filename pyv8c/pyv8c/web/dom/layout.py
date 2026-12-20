@@ -11,6 +11,7 @@ from .character_data import Text
 from .element import Element
 from .flat_tree import flat_children
 from .font_measurement import _cached_face_path, _environment_for, _face_chain, _families
+from .utils import _viewport_width
 
 
 #: The default object size a replaced element falls back to when its content has no
@@ -56,20 +57,6 @@ class _LayoutSnapshot:
     version: tuple
     boxes: Mapping
     styles: dict
-
-
-def _viewport_width(element):
-    try:
-        window = element._services.document_services.window
-    except AttributeError:
-        window = None
-    if window is not None:
-        return window._viewport_size()
-    realm = getattr(getattr(element, "_services", None), "realm_services", None)
-    viewport = getattr(getattr(realm, "environment", None), "viewport", None)
-    width = getattr(viewport, "width", None) or 1280
-    height = getattr(viewport, "height", None) or 720
-    return float(width), float(height)
 
 
 def _child_elements(element):

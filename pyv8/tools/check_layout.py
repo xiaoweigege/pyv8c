@@ -100,6 +100,7 @@ COMPOSITION_EDGES = {
         'handles/jstypedarray.h',
         'handles/script.h',
         'interfaces/idl_spec.h',
+        'interfaces/native_members.h',
         'interfaces/pyclass.h',
         'interfaces/pyfunction.h',
         'isolate/context.h',

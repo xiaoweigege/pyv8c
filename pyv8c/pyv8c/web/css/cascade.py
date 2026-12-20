@@ -11,7 +11,7 @@ from ...foundation.font_sizes import (font_size_px as _font_size_px,
 from ...foundation.system_fonts import normalize
 from ..page_errors import PageSyntaxError
 from ..dom.flat_tree import element_parent, in_flat_tree
-from ..dom.utils import MATHML_NAMESPACE, XHTML_NAMESPACE
+from ..dom.utils import MATHML_NAMESPACE, XHTML_NAMESPACE, _viewport_width
 from .computed_defaults import COMPUTED_NAMES
 from .cssom import CSSStyleDeclaration
 from .properties import INHERITED_PROPERTIES, TAG_INHERITED_DEFAULTS, initial_values_for
@@ -843,7 +843,6 @@ def _resolved_view(element, computed, box, property_name):
 
 def _viewport_length(value, element):
     """One viewport-relative length as computed pixels for this element's window."""
-    from ..dom.layout import _viewport_width
     match = re.fullmatch(r'([+-]?(?:\d+(?:\.\d*)?|\.\d+))(vh|vw|vmin|vmax)', str(value), re.I)
     if match is None:
         return value

@@ -54,6 +54,21 @@ OBJECT_PROTOTYPE_NAMES = frozenset((
 NAMED_PROPERTY_ATTRIBUTES = V8Attribute.ReadOnly | V8Attribute.DontEnum
 
 
+
+def _viewport_width(element):
+    """The viewport size percentages and viewport units resolve against."""
+    try:
+        window = element._services.document_services.window
+    except AttributeError:
+        window = None
+    if window is not None:
+        return window._viewport_size()
+    realm = getattr(getattr(element, "_services", None), "realm_services", None)
+    viewport = getattr(getattr(realm, "environment", None), "viewport", None)
+    width = getattr(viewport, "width", None) or 1280
+    height = getattr(viewport, "height", None) or 720
+    return float(width), float(height)
+
 def dash_name(name):
     """``fooBar`` -> ``foo-bar``; serves both CSS names and the ``data-*`` attribute.
     A name already starting with ``--`` is its own dashed spelling."""
