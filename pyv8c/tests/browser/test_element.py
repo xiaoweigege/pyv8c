@@ -205,4 +205,51 @@ async def test_html_element_reflected_title_and_hidden(page):
     )
     assert result == [["tt", "tt", True, True], False, False]
 
-
+async def test_selector_syntax_errors_are_dom_exceptions(page):
+    assert page.evaluate("""(() => {
+        const element = document.getElementById('root');
+        const fragment = document.createDocumentFragment();
+        const shadow = document.createElement('div').attachShadow({mode: 'open'});
+        const failed = run => {
+            try { run(); return 'no-throw'; }
+            catch (error) {
+                return [error instanceof DOMException, error.name, error.code, error.message];
+            }
+        };
+        const bad = '[';
+        return [
+            failed(() => element.matches(bad)),
+            failed(() => element.querySelector(bad)),
+            failed(() => element.querySelectorAll(bad)),
+            failed(() => element.closest(bad)),
+            failed(() => document.querySelector(bad)),
+            failed(() => document.querySelectorAll(bad)),
+            failed(() => fragment.querySelector(bad)),
+            failed(() => shadow.querySelector(bad)),
+            failed(() => element.insertAdjacentHTML('bad', '<b>')),
+            failed(() => element.insertAdjacentElement('bad', document.createElement('b'))),
+        ];
+    })()""") == [
+        [True, "SyntaxError", 12,
+         "Failed to execute 'matches' on 'Element': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelector' on 'Element': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelectorAll' on 'Element': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'closest' on 'Element': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelector' on 'Document': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelectorAll' on 'Document': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelector' on 'DocumentFragment': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'querySelector' on 'DocumentFragment': '[' is not a valid selector."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'insertAdjacentHTML' on 'Element': The value provided ('bad')"
+         " is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'insertAdjacentElement' on 'Element': The value provided ('bad')"
+         " is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'."],
+    ]

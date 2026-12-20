@@ -1119,3 +1119,82 @@ async def test_stylesheet_cache_follows_runtime_changes(style_page):
         })()
     """)
     assert color() == "rgb(0, 0, 255)"
+
+async def test_mutation_observer_infers_old_value_options_and_keeps_requested_values(page):
+    """Options that only ask for old values still turn observation on."""
+    assert page.evaluate("""(() => {
+        const root = document.createElement('div');
+        const branch = document.createElement('div');
+        const leaf = document.createElement('span');
+        const text = document.createTextNode('before');
+        root.appendChild(branch);
+        branch.appendChild(leaf);
+        leaf.appendChild(text);
+        leaf.setAttribute('data-token', '1');
+        const observer = new MutationObserver(() => {});
+        observer.observe(branch, {subtree: true, attributeOldValue: true,
+                                  characterDataOldValue: true, childList: true});
+        leaf.setAttribute('data-token', '2');
+        text.appendData('-observer');
+        branch.appendChild(leaf);
+        const shown = value => value === null ? 'null' : value;
+        const records = observer.takeRecords().map(record => [
+            record.type, record.target.nodeName, shown(record.attributeName),
+            record.addedNodes.length, record.removedNodes.length, shown(record.oldValue)]);
+        const after = observer.takeRecords().length;
+        const plain = new MutationObserver(() => {});
+        plain.observe(leaf, {subtree: true, attributes: true, characterData: true});
+        leaf.setAttribute('data-token', '3');
+        text.appendData('!');
+        const unasked = plain.takeRecords().map(record => shown(record.oldValue));
+        const filtered = new MutationObserver(() => {});
+        filtered.observe(branch, {subtree: true, attributeFilter: ['data-token']});
+        leaf.setAttribute('data-other', 'x');
+        leaf.setAttribute('data-token', '4');
+        const names = filtered.takeRecords().map(record => record.attributeName);
+        return [records, after, unasked, names];
+    })()""") == [
+        [["attributes", "SPAN", "data-token", 0, 0, "1"],
+         ["characterData", "#text", "null", 0, 0, "before"],
+         ["childList", "DIV", "null", 0, 1, "null"],
+         ["childList", "DIV", "null", 1, 0, "null"]],
+        0, ["null", "null"], ["data-token"],
+    ]
+
+
+async def test_mutation_observer_observe_validation_matches_the_dictionary_rules(page):
+    assert page.evaluate("""(() => {
+        const element = document.createElement('div');
+        const outcome = options => {
+            try {
+                new MutationObserver(() => {}).observe(element, options);
+                return 'accepted';
+            } catch (error) {
+                return [error.constructor.name, error instanceof TypeError, error.message];
+            }
+        };
+        const prefix = "Failed to execute 'observe' on 'MutationObserver': ";
+        return [
+            outcome({}),
+            outcome({subtree: true}),
+            outcome({attributes: false, attributeOldValue: true}),
+            outcome({attributes: false, attributeFilter: ['x']}),
+            outcome({characterData: false, characterDataOldValue: true}),
+            outcome({attributeOldValue: false}),
+            outcome({attributeFilter: ['x']}),
+            outcome({childList: true}),
+        ];
+    })()""") == [
+        ["TypeError", True, "Failed to execute 'observe' on 'MutationObserver': The options"
+         " object must set at least one of 'attributes', 'characterData', or 'childList' to true."],
+        ["TypeError", True, "Failed to execute 'observe' on 'MutationObserver': The options"
+         " object must set at least one of 'attributes', 'characterData', or 'childList' to true."],
+        ["TypeError", True, "Failed to execute 'observe' on 'MutationObserver': The options"
+         " object may only set 'attributeOldValue' to true when 'attributes' is true or not present."],
+        ["TypeError", True, "Failed to execute 'observe' on 'MutationObserver': The options"
+         " object may only set 'attributeFilter' when 'attributes' is true or not present."],
+        ["TypeError", True, "Failed to execute 'observe' on 'MutationObserver': The options"
+         " object may only set 'characterDataOldValue' to true when 'characterData' is true"
+         " or not present."],
+        "accepted", "accepted", "accepted",
+    ]

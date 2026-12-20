@@ -13,8 +13,8 @@ from ...foundation.arguments import (
 from ...foundation.error_policy import control_exceptions
 from ...foundation.host_errors import RequestTimeout
 from ..page_errors import (InvalidStateError, InvalidAccessError, NetworkError,
-                          NotSupportedError, SecurityError, PageSyntaxError, PageTypeError,
-                          TimeoutError as PageTimeoutError)
+                          NotSupportedError, SecurityError, PageTypeError,
+                          TimeoutError as PageTimeoutError, dom_exception)
 from ..dom.events import Event, EventTarget
 from ..fileapi.blob import Blob
 from .events import ProgressEvent
@@ -156,19 +156,27 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
             async_value = True
         async_value = boolean(async_value)
         if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", method):
-            raise PageSyntaxError("Invalid HTTP method")
+            raise dom_exception(
+                "SyntaxError",
+                f"Failed to execute 'open' on 'XMLHttpRequest': '{method}' is not a"
+                " valid HTTP method.")
         if method.upper() in ("CONNECT", "TRACE", "TRACK"):
-            raise SecurityError("Forbidden HTTP method")
+            raise dom_exception(
+                "SecurityError",
+                f"Failed to execute 'open' on 'XMLHttpRequest': '{method}' HTTP method"
+                " is unsupported.")
         base = self._services.realm_services.url if self._services else "about:blank"
-        resolved = urljoin(base, url)
         try:
+            resolved = urljoin(base, url)
             parts = urlsplit(resolved)
             if not parts.scheme:
                 raise ValueError("missing scheme")
             # Reading the port is what rejects a URL whose port cannot be one.
             _ = parts.port
         except ValueError as exc:
-            raise PageSyntaxError("Invalid URL") from exc
+            raise dom_exception(
+                "SyntaxError",
+                "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL") from exc
         if not async_value:
             resources = getattr(self._services, 'resource_services', None)
             if not callable(getattr(resources, 'load_resource', None)):

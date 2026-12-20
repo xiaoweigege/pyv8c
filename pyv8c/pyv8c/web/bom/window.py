@@ -860,7 +860,7 @@ class Window(_SchedulingMixin, WindowProperties):
         return computed_style_object(element, layout_snapshot=layout_snapshot)
 
     def _post_message(self, source, message, target_origin="/", transfer=()):
-        from ..page_errors import PageSyntaxError
+        from ..page_errors import dom_exception
         from ..clone import structured_clone, TransferPlan
         from ..fetch.events import MessageEvent
 
@@ -880,7 +880,10 @@ class Window(_SchedulingMixin, WindowProperties):
         else:
             expected_origin = origin_tuple(target_origin)
             if expected_origin[0] == "opaque":
-                raise PageSyntaxError("Invalid target origin in postMessage")
+                raise dom_exception(
+                    "SyntaxError",
+                    "Failed to execute 'postMessage' on 'Window': Invalid target origin"
+                    f" '{target_origin}' in a call to 'postMessage'.")
         # A transfer happens at the call, as Chrome does it: a port whose target
         # refuses the message is moved out of this realm all the same.
         #: The message is cloned before the list is applied, so a buffer the list is

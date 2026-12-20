@@ -4,7 +4,7 @@ from functools import lru_cache
 
 from pyv8c._native import dom
 
-from ..page_errors import PageSyntaxError
+from ..page_errors import PageSyntaxError, dom_exception
 from ..dom.element import Element, _AttributeMap
 from ..dom.events import EventTarget, EVENT_TARGET_SETATTR
 from ..dom.nodes import Node, ShadowRoot
@@ -356,6 +356,34 @@ def _match_at(current, compounds, relations, index):
 
 
 def matches(node, selector): return any(matches_group(node, group) for group in parse(selector))
+
+
+def selector_error(operation, interface, selector):
+    """The DOMException a Web API raises for a selector it cannot parse."""
+    return dom_exception(
+        "SyntaxError",
+        f"Failed to execute '{operation}' on '{interface}': '{selector}' is not a valid selector.")
+
+
+def parse_for_page(selector, operation, interface):
+    try:
+        return parse(selector)
+    except PageSyntaxError:
+        raise selector_error(operation, interface, selector) from None
+
+
+def matches_for_page(node, selector, operation, interface):
+    try:
+        return matches(node, selector)
+    except PageSyntaxError:
+        raise selector_error(operation, interface, selector) from None
+
+
+def select_for_page(root, selector, operation, interface, *, first=False):
+    try:
+        return select(root, selector, first=first)
+    except PageSyntaxError:
+        raise selector_error(operation, interface, selector) from None
 
 
 class _AttributeProjection:

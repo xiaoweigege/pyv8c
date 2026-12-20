@@ -7,6 +7,6 @@ async def test_cached_stylesheet_parse_keeps_matching_live_and_query_errors_stri
         element.className='';element.style.width='23px';const second=element.offsetWidth;
         element.className='selected';element.style.width='';const third=element.offsetWidth;
         let strict=false;try{document.querySelector('.selected:unsupported-pseudo')}
-        catch(error){strict=error instanceof SyntaxError}
+        catch(error){strict=error instanceof DOMException&&error.name==='SyntaxError'}
         return [first,second,third,strict];
     })()''') == [37,23,37,True]

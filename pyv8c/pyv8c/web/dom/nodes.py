@@ -737,14 +737,16 @@ class DocumentFragment(_ParentNodeMixin, Node):
         if selector is MISSING:
             raise missing_error('DocumentFragment', 'querySelector', 1, 0, constructor=False)
         selector = dom_string(selector)
-        document = self._document()
-        return document.query_selector(selector, self) if document is not None else pyv8.Null
+        from ..css.selectors import select_for_page
+        return select_for_page(
+            self, selector, 'querySelector', 'DocumentFragment', first=True) or pyv8.Null
     def fn_querySelectorAll(self, selector=MISSING, *_extra):
         if selector is MISSING:
             raise missing_error('DocumentFragment', 'querySelectorAll', 1, 0, constructor=False)
         selector = dom_string(selector)
-        from ..css.selectors import select
-        return NodeList(values=select(self, selector))
+        from ..css.selectors import select_for_page
+        return NodeList(values=select_for_page(
+            self, selector, 'querySelectorAll', 'DocumentFragment'))
     def _clone_shallow(self): return DocumentFragment(services=self._services)
 
 

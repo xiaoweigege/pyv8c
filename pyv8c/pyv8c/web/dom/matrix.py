@@ -10,7 +10,7 @@ from pyv8c import pyv8
 from ...idl import interface
 from ...foundation.arguments import MISSING, dictionary, is_nullish, missing_error, sequence
 from ..page_errors import PageError
-from ..page_errors import InvalidStateError, PageSyntaxError, PageTypeError
+from ..page_errors import InvalidStateError, PageTypeError, dom_exception
 from .point import DOMPoint, double, point_init
 
 
@@ -249,7 +249,8 @@ class DOMMatrixReadOnly:
         text = _parse_text(init)
         parsed = _parse(text)
         if parsed is None:
-            raise PageSyntaxError(f"Failed to construct 'DOMMatrix': Failed to parse '{text}'.")
+            raise dom_exception("SyntaxError",
+                                 f"Failed to construct 'DOMMatrix': Failed to parse '{text}'.")
         self._matrix, self._is_2d = parsed
 
     # -- storage ---------------------------------------------------------------
@@ -492,7 +493,8 @@ class DOMMatrix(DOMMatrixReadOnly):
         written = _parse_text(text)
         parsed = _parse(written)
         if parsed is None:
-            raise PageSyntaxError(f"Failed to execute 'setMatrixValue' on 'DOMMatrix':"
+            raise dom_exception("SyntaxError",
+                                f"Failed to execute 'setMatrixValue' on 'DOMMatrix':"
                                 f" Failed to parse '{written}'.")
         self._store(*parsed)
         return self

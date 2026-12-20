@@ -16,7 +16,7 @@ from ..foundation.arguments import (
     sequence,
     usv_string,
 )
-from .page_errors import InvalidStateError, PageSyntaxError, dom_exception
+from .page_errors import InvalidStateError, dom_exception
 from ..foundation.logging import logger
 from ..foundation.tasks import TaskSource
 from .dom.events import Event, EventTarget
@@ -32,6 +32,7 @@ class WebSocket(EventTarget):
         if url is MISSING:
             raise missing_error('WebSocket', 'constructor', 1, 0, constructor=True)
         url = usv_string(url)
+        written_url = url
         if protocols is pyv8.Undefined or protocols is None:
             protocols = []
         elif isinstance(protocols, pyv8.JSObject):
@@ -55,11 +56,20 @@ class WebSocket(EventTarget):
             _ = parts.port
             url = urlunsplit((scheme, parts.netloc, parts.path or "/", parts.query, ""))
         except ValueError as exc:
-            raise PageSyntaxError("Failed to construct 'WebSocket': The URL is invalid.") from exc
-        if len(set(protocols)) != len(protocols) or any(
-            not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", protocol) for protocol in protocols
-        ):
-            raise PageSyntaxError("Failed to construct 'WebSocket': Invalid or duplicate subprotocol.")
+            raise dom_exception(
+                "SyntaxError",
+                f"Failed to construct 'WebSocket': The URL '{written_url}' is invalid.") from exc
+        seen = set()
+        for protocol in protocols:
+            if protocol in seen:
+                raise dom_exception(
+                    "SyntaxError",
+                    f"Failed to construct 'WebSocket': The subprotocol '{protocol}' is duplicated.")
+            seen.add(protocol)
+            if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", protocol):
+                raise dom_exception(
+                    "SyntaxError",
+                    f"Failed to construct 'WebSocket': The subprotocol '{protocol}' is invalid.")
         super().__init__(services=services, **kw)
         self._services, self._url = services, str(url)
         self._protocol = self._extensions = ""
@@ -143,7 +153,10 @@ class WebSocket(EventTarget):
         if code != 1000 and not 3000 <= code <= 4999:
             raise dom_exception("InvalidAccessError", "The code must be either 1000, or between 3000 and 4999.")
         if len(reason.encode("utf-8")) > 123:
-            raise PageSyntaxError("The close reason must not be greater than 123 UTF-8 bytes.")
+            raise dom_exception(
+                "SyntaxError",
+                "Failed to execute 'close' on 'WebSocket': The close reason must not be"
+                " greater than 123 UTF-8 bytes.")
         if self._state_value in (self.CLOSING, self.CLOSED):
             return
         self._state_value = self.CLOSING

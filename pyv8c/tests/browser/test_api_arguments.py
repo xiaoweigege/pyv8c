@@ -317,3 +317,38 @@ async def test_idb_compound_key_path_and_transaction_scope(argument_page):
     """)
     (await argument_page.run_until_idle(timeout=1))
     assert argument_page.evaluate("idbArgumentResult") == 1
+
+
+async def test_web_api_syntax_errors_are_dom_exceptions(argument_page):
+    assert argument_page.evaluate("""(() => {
+        const results = [];
+        const capture = run => {
+            try { run(); results.push('no-throw'); }
+            catch (error) {
+                results.push([error instanceof DOMException, error.name, error.code, error.message]);
+            }
+        };
+        capture(() => new DOMMatrix('bad'));
+        capture(() => new DOMMatrix().setMatrixValue('bad'));
+        capture(() => new WebSocket('ws://example.test/', ['a', 'a']));
+        capture(() => new WebSocket('ws://example.test/', ['bad prot']));
+        capture(() => new XMLHttpRequest().open('GE T', '/'));
+        capture(() => new XMLHttpRequest().open('GET', 'http://[bad'));
+        capture(() => postMessage('x', 'bad origin'));
+        return results;
+    })()""") == [
+        [True, "SyntaxError", 12, "Failed to construct 'DOMMatrix': Failed to parse 'bad'."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'setMatrixValue' on 'DOMMatrix': Failed to parse 'bad'."],
+        [True, "SyntaxError", 12,
+         "Failed to construct 'WebSocket': The subprotocol 'a' is duplicated."],
+        [True, "SyntaxError", 12,
+         "Failed to construct 'WebSocket': The subprotocol 'bad prot' is invalid."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'open' on 'XMLHttpRequest': 'GE T' is not a valid HTTP method."],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL"],
+        [True, "SyntaxError", 12,
+         "Failed to execute 'postMessage' on 'Window': Invalid target origin 'bad origin'"
+         " in a call to 'postMessage'."],
+    ]

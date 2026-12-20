@@ -536,12 +536,14 @@ class Document(_ParentNodeMixin, Node):
         if selector is MISSING:
             raise missing_error('Document', 'querySelector', 1, 0, constructor=False)
         selector = dom_string(selector)
-        return self.query_selector(selector, self)
+        from ..css.selectors import select_for_page
+        return select_for_page(self, selector, 'querySelector', 'Document', first=True) or pyv8.Null
     def fn_querySelectorAll(self, selector=MISSING, *_extra):
         if selector is MISSING:
             raise missing_error('Document', 'querySelectorAll', 1, 0, constructor=False)
         selector = dom_string(selector)
-        return NodeList(values=self.query_selector_all(selector, self))
+        from ..css.selectors import select_for_page
+        return NodeList(values=select_for_page(self, selector, 'querySelectorAll', 'Document'))
     def fn_write(self, *markup):
         return self._write_markup("".join(dom_string(item) for item in markup))
     def fn_writeln(self, *markup):
@@ -657,15 +659,6 @@ class Document(_ParentNodeMixin, Node):
         does not declare -- an SVG name Chrome has no element for."""
         realm = getattr(getattr(self, "_services", None), "realm_services", None)
         return None if realm is None else realm.interface_class(name)
-    def query_selector(self, selector, root):
-        from ..css.selectors import select
-        return select(root, selector, first=True) or pyv8.Null
-    def query_selector_all(self, selector, root):
-        from ..css.selectors import select
-        return list(select(root, selector))
-    def matches(self, node, selector):
-        from ..css.selectors import matches
-        return matches(node, selector)
     def _parse_fragment(self, html, parent):
         from ..html.parser import parse_fragment
         parse_fragment(html, self._services, parent)

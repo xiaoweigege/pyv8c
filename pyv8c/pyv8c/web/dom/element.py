@@ -5,7 +5,9 @@ from pyv8c import pyv8
 
 from ...idl import interface
 from ...foundation.arguments import MISSING, boolean, dictionary, dom_string, interface_value, is_nullish, missing_error
-from ..page_errors import InvalidCharacterError, NotFoundError, NotSupportedError, PageSyntaxError, PageTypeError
+from ..page_errors import (
+    InvalidCharacterError, NotFoundError, NotSupportedError, PageTypeError, dom_exception,
+)
 from .character_data import Text
 from .collections import (
     DOMTokenList,
@@ -557,13 +559,17 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         ])
     def fn_getElementsByTagNameNS(self, namespace=MISSING, local_name=MISSING, *_extra):
         return tag_name_ns_collection(self, 'Element', namespace, local_name)
+    def _adjacent_position(self, operation, where):
+        lowered = str(where).lower()
+        if lowered not in _ADJACENT_POSITIONS:
+            raise dom_exception(
+                "SyntaxError",
+                f"Failed to execute '{operation}' on 'Element': The value provided "
+                f"('{where}') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', "
+                "or 'afterEnd'.")
+        return lowered
+
     def _insert_adjacent(self, where, nodes):
-        where = str(where).lower()
-        if where not in _ADJACENT_POSITIONS:
-            raise PageSyntaxError(
-                f"The value provided ('{where}') is not one of "
-                + ", ".join(f"'{p}'" for p in _ADJACENT_POSITIONS) + "."
-            )
         if where in ("afterbegin", "beforeend"):
             for offset, node in enumerate(nodes):
                 self._adopt_child(node, offset if where == "afterbegin" else None)
@@ -580,7 +586,7 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
             raise missing_error('Element', 'insertAdjacentElement', 2, 0, constructor=False)
         if element is MISSING:
             raise missing_error('Element', 'insertAdjacentElement', 2, 1, constructor=False)
-        where = dom_string(where)
+        where = self._adjacent_position('insertAdjacentElement', dom_string(where))
         element = interface_value(element, 'Element', 'Element', 'insertAdjacentElement', 2, nullable=False)
         if not isinstance(element, Element):
             raise PageTypeError("parameter 2 is not of type 'Element'")
@@ -591,7 +597,7 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
             raise missing_error('Element', 'insertAdjacentText', 2, 0, constructor=False)
         if data is MISSING:
             raise missing_error('Element', 'insertAdjacentText', 2, 1, constructor=False)
-        where = dom_string(where)
+        where = self._adjacent_position('insertAdjacentText', dom_string(where))
         data = dom_string(data)
         self._insert_adjacent(where, [Text(str(data), services=self._services)])
     def fn_insertAdjacentHTML(self, position=MISSING, html=MISSING, *_extra):
@@ -601,20 +607,21 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
             raise missing_error('Element', 'insertAdjacentHTML', 2, 1, constructor=False)
         position = dom_string(position)
         html = dom_string(html)
+        where = self._adjacent_position('insertAdjacentHTML', position)
         document = self._services.document_services.document
         fragment = DocumentFragment(services=self._services)
         document._parse_fragment(str(html), fragment)
-        self._insert_adjacent(position, list(fragment._children))
+        self._insert_adjacent(where, list(fragment._children))
     def fn_webkitMatchesSelector(self, selector=MISSING, *_extra):
-        if selector is MISSING:
-            raise missing_error('Element', 'webkitMatchesSelector', 1, 0, constructor=False)
-        selector = dom_string(selector)
-        return self.fn_matches(selector)
+        return self._matches(selector, 'webkitMatchesSelector')
     def fn_querySelector(self, selector=MISSING, *_extra):
         if selector is MISSING:
             raise missing_error('Element', 'querySelector', 1, 0, constructor=False)
         selector = dom_string(selector)
-        return self._services.document_services.document.query_selector(selector, self) if self._services else pyv8.Null
+        if self._services is None:
+            return pyv8.Null
+        from ..css.selectors import select_for_page
+        return select_for_page(self, selector, 'querySelector', 'Element', first=True) or pyv8.Null
 
     def fn_computedStyleMap(self, *_extra):
         from ..css.typed import StylePropertyMapReadOnly
@@ -626,20 +633,27 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         if selector is MISSING:
             raise missing_error('Element', 'querySelectorAll', 1, 0, constructor=False)
         selector = dom_string(selector)
-        from ..css.selectors import select
-        return NodeList(values=select(self, selector))
+        from ..css.selectors import select_for_page
+        return NodeList(values=select_for_page(self, selector, 'querySelectorAll', 'Element'))
     def fn_matches(self, selector=MISSING, *_extra):
+        return self._matches(selector, 'matches')
+    def _matches(self, selector, operation):
         if selector is MISSING:
-            raise missing_error('Element', 'matches', 1, 0, constructor=False)
+            raise missing_error('Element', operation, 1, 0, constructor=False)
         selector = dom_string(selector)
-        return self._services.document_services.document.matches(self, selector) if self._services else False
+        if not self._services:
+            return False
+        from ..css.selectors import matches_for_page
+        return matches_for_page(self, selector, operation, 'Element')
     def fn_closest(self, selector=MISSING, *_extra):
         if selector is MISSING:
             raise missing_error('Element', 'closest', 1, 0, constructor=False)
         selector = dom_string(selector)
+        from ..css.selectors import matches, parse_for_page
+        parse_for_page(selector, 'closest', 'Element')
         n = self
         while isinstance(n, Element):
-            if n.fn_matches(selector): return n
+            if matches(n, selector): return n
             n = n.parentElement
         return pyv8.Null
     @property
