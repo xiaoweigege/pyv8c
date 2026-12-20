@@ -10,11 +10,11 @@ from ...foundation.host_errors import LoadFailure
 from ...foundation.load_handle import LoadHandle
 from ...foundation.realm import WorkerSource
 from ...foundation.tasks import TaskSource
-from ...foundation.urls import origin_tuple, serialize_origin
+from ...foundation.urls import absolute_url, origin_tuple, serialize_origin
 from ...network.models import NetworkRequest
 from ...web.bom.utils import page_base_url
 from .callbacks import CallbackRunner
-from .request_headers import same_site
+from .request_headers import request_destination, same_site
 from .response import web_response
 from .session import ResourceRequest, ResourceRequestSession
 
@@ -67,7 +67,13 @@ class ResourceFetchController:
         if (options or {}).get('initiator_url') and urlsplit(initiator).scheme in ('http', 'https', 'blob'):
             origin = tuple(page.profile._blob_origins.get(initiator, origin_tuple(initiator)))
         top = page.top_page
-        site, parent = serialize_origin(origin), page.parent_page
+        target = absolute_url(url, page_base_url(page))
+        site = (serialize_origin(origin_tuple(target))
+                if urlsplit(target).scheme in ('http', 'https') else serialize_origin(origin))
+        if (request_destination(options or {}) == 'iframe'
+                and not same_site(site, serialize_origin(page.origin))):
+            site = 'null'
+        parent = page.parent_page
         while parent is not None:
             if not same_site(site, serialize_origin(parent.origin)):
                 site = 'null'

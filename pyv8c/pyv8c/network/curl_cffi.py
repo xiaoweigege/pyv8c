@@ -135,20 +135,35 @@ class CurlCffiTransport(AsyncTransport):
         return {key: values if key == "set-cookie" else ", ".join(values)
                 for key, values in collected.items()}
 
+    @staticmethod
+    def _protocol(raw):
+        """The ALPN protocol name Chrome prints for libcurl's HTTP version enum."""
+        version = getattr(raw, "http_version", 0)
+        return {1: "http/1.0", 2: "http/1.1", 3: "h2", 4: "h2", 5: "h2",
+                30: "h3", 31: "h3"}.get(int(version or 0), "")
+
     @classmethod
     def _response(cls, raw, url, fallback_elapsed):
         elapsed = getattr(raw, "elapsed", None)
         total_seconds = getattr(elapsed, "total_seconds", None)
         body = getattr(raw, "content", None)
+        content = getattr(raw, "text", "") if body is None else body
+        download = int(getattr(raw, "download_size", 0) or 0)
+        header = int(getattr(raw, "header_size", 0) or 0)
+        response_size = int(getattr(raw, "response_size", 0) or 0) or (download + header)
         return NetworkResponse(
             str(getattr(raw, "url", None) or url),
             int(getattr(raw, "status_code", 200)),
             str(getattr(raw, "reason", "") or ""),
             cls._headers(raw),
-            getattr(raw, "text", "") if body is None else body,
+            content,
             bool(getattr(raw, "history", ())),
             "basic",
             float(total_seconds()) if callable(total_seconds) else float(fallback_elapsed),
+            download_size=download,
+            header_size=header,
+            response_size=response_size,
+            http_version=cls._protocol(raw),
         )
 
 

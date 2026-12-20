@@ -43,6 +43,14 @@ class EXTDisjointTimerQuery(_Extension):
         return isinstance(query, WebGLTimerQueryEXT)
 
 
+@interface('WebGLCompressedTextureASTC', None)
+class WebGLCompressedTextureASTC(_Extension):
+    """ASTC profiles this ANGLE Metal backend accepts."""
+
+    def fn_getSupportedProfiles(self, *_):
+        return ["ldr", "hdr"]
+
+
 @interface('WebGLLoseContext', None)
 class WebGLLoseContext(_Extension):
     """The extension a page uses to lose and restore its context on purpose."""
@@ -67,8 +75,10 @@ def _extension_interfaces():
     """Every extension interface a context can hand out, by interface name."""
     composed = {cls.__idl_spec__.name: cls for cls in (
         WebGLDebugRendererInfo, OESVertexArrayObject, EXTDisjointTimerQuery, WebGLLoseContext,
+        WebGLCompressedTextureASTC,
     )}
-    for _gl_name, interface_name in (*WEBGL1_EXTENSIONS, *WEBGL2_EXTENSIONS):
+    for _gl_name, interface_name in (*WEBGL1_EXTENSIONS, *WEBGL2_EXTENSIONS,
+                                     ("OVR_multiview2", "OVRMultiview2")):
         if interface_name not in composed:
             composed[interface_name] = _shape_only_extension(interface_name)
     return composed

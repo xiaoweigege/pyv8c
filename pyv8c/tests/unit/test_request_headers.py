@@ -37,9 +37,10 @@ RESOURCE_ORDER = (
     "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language",
 )
 MEDIA_ORDER = (
-    "Connection", "sec-ch-ua-platform", "Accept-Encoding", "User-Agent",
-    "sec-ch-ua", "sec-ch-ua-mobile", "Accept", "Origin", "Sec-Fetch-Site",
-    "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer", "Accept-Language", "Range",
+    "Connection", "sec-ch-ua-platform", "User-Agent", "sec-ch-ua",
+    "sec-ch-ua-mobile", "Accept", "Origin", "Sec-Fetch-Site",
+    "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer", "Accept-Encoding",
+    "Accept-Language", "Range",
 )
 
 CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
@@ -50,7 +51,7 @@ CHROME_HINTS = {
 }
 SCRIPT_ACCEPT = "*/*"
 STYLE_ACCEPT = "text/css,*/*;q=0.1"
-IMAGE_ACCEPT = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+IMAGE_ACCEPT = "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
 
 
 def environment():
@@ -143,7 +144,7 @@ def test_media_asks_for_its_bytes_by_range_and_uncompressed():
     for destination in ("audio", "video"):
         sent = headers(destination=destination)
         assert order_of(sent) == expected(MEDIA_ORDER, dropped=("Origin",)), destination
-        assert sent["Accept-Encoding"] == "identity;q=1, *;q=0", destination
+        assert sent["Accept-Encoding"] == "identity", destination
         assert sent["Range"] == "bytes=0-", destination
         assert sent["Accept"] == SCRIPT_ACCEPT, destination
         assert sent["Sec-Fetch-Mode"] == "no-cors", destination

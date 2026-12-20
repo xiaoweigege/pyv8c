@@ -301,6 +301,19 @@ void destroy_compiled_wasm_module(PyObject* capsule) {
 }
 }
 
+// A Python-backed wrapper (Blob, MessagePort, DOMException). Plain script objects
+// have no magic field, so a clone can walk them without entering Python.
+bool is_embedder_host(v8::Isolate* isolate, v8::Local<v8::Object> object)
+{
+    if (object->InternalFieldCount() != OBJECT_INTERNAL_FIELDS)
+        return false;
+    IsolateState* state = runtime_manager.find_isolate(isolate);
+    if (state == nullptr)
+        return false;
+    return object->GetInternalField(PYTHON_MAGIC_FIELD) ==
+           state->v8_string(V8StringId::PythonObjectMagic);
+}
+
 //: The Python callbacks one call carries.  A failure is never swallowed: a Python exception
 //: stays set for the caller of ``serialize``/``deserialize``, and V8's own failure is
 //: propagated by the caller through ``PY_PROPAGATE_JS``.
@@ -328,6 +341,7 @@ public:
 
     v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate* isolate,
                                                  v8::Local<v8::WasmModuleObject> module) override {
+        GILAcquireScope gil;
         if (!wasm_modules_) {
             ThrowDataCloneError(v8::String::NewFromUtf8Literal(isolate, "WebAssembly.Module could not be cloned."));
             return v8::Nothing<uint32_t>();
@@ -357,15 +371,22 @@ public:
     //: to write its properties itself, so the answer is what makes a Blob or a DOMException
     //: reach the callbacks at all -- Blink's V8ScriptValueSerializer::IsHostObject answers the
     //: same question about its wrappables.
-    bool HasCustomHostObject(v8::Isolate* isolate) override { return host_check_ != nullptr; }
+    bool HasCustomHostObject(v8::Isolate* isolate) override
+    {
+        return host_check_ != nullptr || host_writer_ != nullptr;
+    }
 
     v8::Maybe<bool> IsHostObject(v8::Isolate* isolate, v8::Local<v8::Object> object) override
     {
         // V8 forbids JavaScript while traversing its wire format. Host callbacks
         // are embedder code and may legitimately call back into their realm.
         v8::Isolate::AllowJavascriptExecutionScope callbacks(isolate);
+        // postMessage passes only a writer. A plain object is not a host object;
+        // answering that here keeps the clone off the GIL. A custom check can
+        // still claim any object, and that call takes the GIL back.
         if (host_check_ == nullptr)
-            return v8::Just(false);
+            return v8::Just(host_writer_ != nullptr && is_embedder_host(isolate, object));
+        GILAcquireScope gil;
         js_object* wrapper = js_object_new(object, context_);
         if (wrapper == nullptr)
             return v8::Nothing<bool>();
@@ -383,6 +404,8 @@ public:
 
     v8::Maybe<bool> WriteHostObject(v8::Isolate* isolate, v8::Local<v8::Object> object) override
     {
+        // The clone itself runs without the GIL. This callback is the Python writer.
+        GILAcquireScope gil;
         // V8 forbids JavaScript while traversing its wire format. Host callbacks
         // are embedder code and may legitimately call back into their realm.
         v8::Isolate::AllowJavascriptExecutionScope callbacks(isolate);
@@ -447,6 +470,7 @@ public:
     void set_deserializer(v8::ValueDeserializer* deserializer) { deserializer_ = deserializer; }
 
     v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate* isolate, uint32_t id) override {
+        GILAcquireScope gil;
         if (!wasm_modules_ || id >= static_cast<uint64_t>(PyList_Size(wasm_modules_))) {
             isolate->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8Literal(isolate, "Unable to deserialize cloned data.")));
             return {};
@@ -459,6 +483,7 @@ public:
 
     v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate* isolate) override
     {
+        GILAcquireScope gil;
         // V8 forbids JavaScript while traversing its wire format. Host callbacks
         // are embedder code and may legitimately call back into their realm.
         v8::Isolate::AllowJavascriptExecutionScope callbacks(isolate);
@@ -572,7 +597,12 @@ PyObject* js_serializer_serialize(js_serializer* self, PyObject* args, PyObject*
     serializer.WriteHeader();
     //: A delegate that refuses mid-write leaves its own exception behind even when V8 reports
     //: the write as done, so the caught exception is asked for as well.
-    v8::Maybe<bool> written = serializer.WriteValue(context, value);
+    //: Plain objects are walked here with the GIL released. A host object (Blob, port)
+    //: takes it back inside the delegate. Not the lazy window: that one would keep the
+    //: GIL for a clone that never calls back into Python.
+    v8::Maybe<bool> written = without_gil_blocking([&] {
+        return serializer.WriteValue(context, value);
+    });
     if (PyErr_Occurred())
         return nullptr;
     if (!tc.HasCaught() && (written.IsNothing() || !written.FromJust()))
@@ -666,7 +696,19 @@ PyObject* js_serializer_deserialize(js_serializer* self, PyObject* args, PyObjec
         }
     }
 
-    v8::Maybe<bool> header = deserializer.ReadHeader(context);
+    struct Read {
+        v8::Maybe<bool> header = v8::Nothing<bool>();
+        v8::MaybeLocal<v8::Value> value;
+    };
+    // Same split as WriteValue: the wire is V8's, host objects re-enter Python.
+    Read decoded = without_gil_blocking([&] {
+        Read out;
+        out.header = deserializer.ReadHeader(context);
+        if (!out.header.IsNothing() && out.header.FromJust())
+            out.value = deserializer.ReadValue(context);
+        return out;
+    });
+    v8::Maybe<bool> header = decoded.header;
     if (header.IsNothing() || !header.FromJust())
     {
         PyBuffer_Release(&view);
@@ -676,7 +718,7 @@ PyObject* js_serializer_deserialize(js_serializer* self, PyObject* args, PyObjec
         PyErr_SetString(PyExc_ValueError, "the serialized stream could not be read");
         return nullptr;
     }
-    v8::MaybeLocal<v8::Value> read = deserializer.ReadValue(context);
+    v8::MaybeLocal<v8::Value> read = decoded.value;
     PyBuffer_Release(&view);
     if (PyErr_Occurred())
         return nullptr;

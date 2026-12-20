@@ -37,3 +37,4 @@ class ArrayType:
     Float64Array: int
     Float32Array: int
     Uint8ClampedArray: int
+    Float16Array: int

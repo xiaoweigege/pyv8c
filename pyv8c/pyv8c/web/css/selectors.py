@@ -26,6 +26,7 @@ class Simple:
     classes: tuple = ()
     attrs: tuple = ()
     pseudos: tuple = ()
+    pseudo: str = ""
 
 
 _CSS_SPACE = ' \t\r\n\f'
@@ -120,6 +121,17 @@ def _groups(text):
     result.append(_trim_selector(text[start:])); return result
 
 
+_LEGACY_PSEUDO_ELEMENTS = frozenset(("before", "after", "first-line", "first-letter"))
+_PSEUDO_ELEMENTS = frozenset((
+    "before", "after", "first-line", "first-letter", "selection", "placeholder",
+    "marker", "backdrop", "file-selector-button", "cue", "cue-region", "part",
+    "slotted", "grammar-error", "spelling-error", "target-text", "highlight",
+    "view-transition", "view-transition-group", "view-transition-image-pair",
+    "view-transition-old", "view-transition-new", "details-content", "picker-icon",
+    "checkmark", "scroll-marker", "scroll-marker-group", "scroll-button",
+))
+
+
 def _simple(text):
     if not text: raise SyntaxError("Expected compound selector")
     i = 0; tag = "*"
@@ -127,7 +139,7 @@ def _simple(text):
         i = 1
     elif text[0].isalpha() or text[0] in '_-\\' or ord(text[0]) >= 0x80:
         tag, i = _selector_name(text, 0); tag = tag.lower()
-    ids, classes, attrs, pseudos = [], [], [], []
+    ids, classes, attrs, pseudos, pseudo = [], [], [], [], ""
     while i < len(text):
         kind = text[i]
         if kind in "#.":
@@ -143,14 +155,19 @@ def _simple(text):
                           for _, unit in _selector_units(val or ''))
             attrs.append((m.group(1).lower(), m.group(2), val)); continue
         if kind == ":":
-            name, i = _selector_name(text, i + 1)
+            double = text.startswith("::", i)
+            name, i = _selector_name(text, i + (2 if double else 1))
             name = name.lower(); arg = None
             if i < len(text) and text[i] == "(": arg, i = _balanced(text, i)
+            if double or name in _LEGACY_PSEUDO_ELEMENTS:
+                if name not in _PSEUDO_ELEMENTS or arg is not None:
+                    raise SyntaxError("Unsupported pseudo-element: " + name)
+                pseudo = name; continue
             if name not in {"first-child", "last-child", "nth-child", "first-of-type", "last-of-type", "nth-of-type", "only-child", "only-of-type", "not", "is", "where", "empty", "root", "checked", "enabled", "disabled"}: raise SyntaxError("Unsupported pseudo-class: " + name)
             if name in {"checked", "enabled", "disabled"} and arg is not None: raise SyntaxError(f":{name} does not accept an argument")
             pseudos.append((name, arg)); continue
         raise SyntaxError("Invalid selector token")
-    return Simple(tag, tuple(ids), tuple(classes), tuple(attrs), tuple(pseudos))
+    return Simple(tag, tuple(ids), tuple(classes), tuple(attrs), tuple(pseudos), pseudo)
 
 
 def _parse_group(text):
@@ -290,7 +307,7 @@ def _class_set(node, attributes):
 
 
 def _simple_match(node, simple):
-    if not isinstance(node, Element) or (simple.tag != "*" and node.localName != simple.tag): return False
+    if simple.pseudo or not isinstance(node, Element) or (simple.tag != "*" and node.localName != simple.tag): return False
     attributes = node.attributes
     for value in simple.ids:
         if attributes.get("id", "") != value: return False
@@ -473,7 +490,7 @@ def select(root, selector, *, first=False):
         group = ast[0]
         simple = group[0][-1]
         if (first and len(group[0]) == 1 and simple.tag == '*' and len(simple.ids) == 1
-                and not (simple.classes or simple.attrs or simple.pseudos)):
+                and not (simple.classes or simple.attrs or simple.pseudos or simple.pseudo)):
             return root._find_element_by_id(simple.ids[0])
         if simple.ids:
             candidates = root._id_candidates(simple.ids[0], finish=not first)
@@ -484,7 +501,7 @@ def select(root, selector, *, first=False):
         if candidates is None:
             candidates = root._descendants() if first else root._descendant_snapshot()
         if len(group[0]) == 1:
-            if (not first and simple.tag != "*" and not (simple.ids or simple.classes or simple.pseudos)
+            if (not first and simple.tag != "*" and not (simple.ids or simple.classes or simple.pseudos or simple.pseudo)
                     and 2 <= len(simple.attrs) <= 16 and len(candidates) >= 256
                     and all(op != "~=" for _name, op, _wanted in simple.attrs)):
                 projected = _match_attribute_projection(root, candidates, simple)

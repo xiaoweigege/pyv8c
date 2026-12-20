@@ -6,7 +6,9 @@ pytest.importorskip("pyv8c.pyv8")
 
 from pyv8c._native import audio as native_audio
 from pyv8c.web.bom import audio
-from pyv8c.web.bom.audio import OscillatorNode, _OSCILLATOR_X86, _constant_oscillator_batch
+from pyv8c.web.bom.audio import (
+    OscillatorNode, _OSCILLATOR_ARM, _OSCILLATOR_SIMD, _constant_oscillator_batch,
+)
 
 
 @pytest.mark.parametrize('name,minimum,maximum', [
@@ -53,10 +55,11 @@ def test_generated_tables_match_reference_bands():
         assert actual == pytest.approx(reference, abs=2e-6)
 
 
-@pytest.mark.skipif(not _OSCILLATOR_X86, reason='batch follows the x86 oscillator path')
+@pytest.mark.skipif(not _OSCILLATOR_SIMD, reason='batch follows the vector oscillator path')
 @pytest.mark.parametrize('kind', ['sine', 'square', 'sawtooth', 'triangle'])
 @pytest.mark.parametrize('rate,frequency,length', [(44100, 440, 129), (48000, 5000, 257),
-                                                    (44100, 10000, 5000)])
+                                                    (44100, 10000, 5000), (48000, 3.2, 300),
+                                                    (48000, 1234.5678, 300)])
 def test_oscillator_batch_matches_every_sample_and_final_state(kind, rate, frequency, length):
     class Context:
         def get_sampleRate(self): return rate
@@ -95,7 +98,7 @@ def test_scalar_phase_wraps_for_positive_and_negative_frequency(increment):
         assert lanes is None and lane == 0 and previous is None
 
 
-@pytest.mark.skipif(not _OSCILLATOR_X86, reason='batch follows the x86 oscillator path')
+@pytest.mark.skipif(not _OSCILLATOR_SIMD, reason='batch follows the vector oscillator path')
 def test_offline_graph_batch_matches_general_renderer(monkeypatch):
     def render():
         context = audio.OfflineAudioContext(1, 5000, 44100)
@@ -116,7 +119,7 @@ def test_offline_graph_batch_matches_general_renderer(monkeypatch):
     assert accelerated == render()
 
 
-@pytest.mark.skipif(not _OSCILLATOR_X86, reason='batch follows the x86 oscillator path')
+@pytest.mark.skipif(not _OSCILLATOR_SIMD, reason='batch follows the vector oscillator path')
 @pytest.mark.parametrize('length', [1, 32, 33, 5000])
 def test_direct_compressor_batch_matches_single_samples_with_automation(monkeypatch, length):
     def render():
@@ -136,3 +139,30 @@ def test_direct_compressor_batch_matches_single_samples_with_automation(monkeypa
     accelerated = render()
     monkeypatch.setattr(audio, '_constant_oscillator_batch', lambda *_: None)
     assert accelerated == render()
+
+def test_oscillator_bands_follow_the_architecture_vector_math():
+    scalar = native_audio.oscillator_bands(1234.5678, 48000, False)
+    vector = native_audio.oscillator_bands(1234.5678, 48000, True)
+    assert scalar == pytest.approx((21, 22, 0.15713119506835938))
+    expected = 0.15712928771972656 if _OSCILLATOR_ARM else 0.15713119506835938
+    assert vector[0:2] == pytest.approx((21, 22))
+    assert vector[2] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('increment', [0.1, 0.2])
+def test_low_increment_scalar_waveform_uses_lagrange_interpolation(increment):
+    scalar = native_audio.oscillator_waveform(1, 0.12345, 10, 11, 0.3, True, increment)
+    vector = native_audio.oscillator_waveform(1, 0.12345, 10, 11, 0.3, False, increment)
+    expected = 0.8456776142120361 if increment == 0.2 else 0.8456816673278809
+    assert scalar == pytest.approx(expected)
+    assert scalar != vector
+
+
+def test_oscillator_block_batches_arate_and_krate_paths():
+    scalar = native_audio.oscillator_bands(1234.5678, 48000, False)
+    arate = native_audio.oscillator_bands(1234.5678, 48000, True)
+    increment = 1234.5678 / 48000
+    arate_block = native_audio.oscillator_block(1, 260, increment, *scalar, arate, False)
+    krate_block = native_audio.oscillator_block(1, 260, increment, *scalar, None, True)
+    assert arate_block[0] != krate_block[0]
+    assert arate_block[0][:128] != krate_block[0][:128]

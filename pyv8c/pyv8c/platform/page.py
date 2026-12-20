@@ -22,6 +22,7 @@ from ..foundation.close_timing import close_phase
 from ..foundation.tasks import TaskQueue
 from ..foundation.urls import origin_tuple
 from ..web.bom.window import Window
+from ..web.bom.utils import page_base_url
 from ..web.dom.document import HTMLDocument
 from ..web.dom.nodes import Node
 from ..web.fetch.response import Response
@@ -159,6 +160,7 @@ class Page:
         self.closed = False
         self._retiring = False
         self._discarded = False
+        self._threaded = bool(profile.browser.threaded_pages)
         self._resource_scope = ResourceScope()
         self._background = BackgroundWork()
         self._child_pages = set()
@@ -184,7 +186,11 @@ class Page:
             self._resource_scope, self._background,
         )
         self.services._origin = self.origin
-        self.document = HTMLDocument(services=self.services, url=url, ready_state="complete")
+        self.document = HTMLDocument(services=self.services, url=url, ready_state="complete",
+                                     base_url=page_base_url(self, url) or str(url))
+        if parent is not None and str(url) == "about:blank":
+            # A frame's initial document reports the creator's address as its referrer.
+            self.document._referrer = parent.document.get_URL()
         self.resource_loader = profile.browser.resource_loader
         self.cache_enabled = profile.browser.cache_enabled
         self.window = Window(
@@ -238,7 +244,8 @@ class Page:
         return self._trace
 
     def _create_execution_group(self):
-        return self._runtime.create_execution_group(self.profile.browser.frame_rate)
+        return self._runtime.create_execution_group(
+            self.profile.browser.frame_rate, threaded=self._threaded)
 
 
     @trace.setter
@@ -464,12 +471,22 @@ class Page:
         except TimeoutError:
             if not scope.expired():
                 raise
-            self.executor.call(self.navigation.cancel, operation, observer_cancelled=True)
+            self._cancel_goto(operation)
             raise HostStateError(operation.navigation_operation.diagnostics) from None
         except asyncio.CancelledError:
-            self.executor.call(self.navigation.cancel, operation, observer_cancelled=True)
+            self._cancel_goto(operation)
             raise
 
+    def _cancel_goto(self, operation):
+        if not self._threaded:
+            self.executor.call(self.navigation.cancel, operation, observer_cancelled=True)
+            return
+        # The load handle is thread-safe. Stop delivery now, then retire the
+        # navigation on its own lane without waiting behind a running script.
+        handle = operation.navigation_operation.handle
+        if handle is not None:
+            handle.cancel()
+        self.executor.post(self.navigation.cancel, operation, observer_cancelled=True)
 
     def _goto(self, url, timeout, wait_until):
         """The navigation itself, named so a timeout says which call it was."""
@@ -548,6 +565,29 @@ class Page:
             finally:
                 self.executor.after_callback()
         return _snapshot_data(value, {})
+
+    async def evaluate_async(self,
+                             script: str,
+                             filename: str | None = None, *, timeout: float | None = 30) -> object:
+        """:meth:`evaluate`, awaited instead of blocking the event loop.
+
+        Same script, same result, same errors. With ``threaded_pages`` the script
+        runs on the page's thread and the loop keeps serving other tasks. Without
+        it the page already runs on the loop's thread, so this is :meth:`evaluate`.
+        """
+        if not self._threaded:
+            return self.evaluate(script, filename, timeout=timeout)
+        return await self._call_async(self._evaluate_data, script, filename,
+                                      timeout=timeout, _owns_checkpoint=True)
+
+    async def _call_async(self, callback, *args, timeout=30, _owns_checkpoint=False):
+        """Run *callback* on the page's thread and await it without blocking the loop."""
+        self._check_wait()
+        if not self._threaded:
+            return self.realm.executor.call(callback, *args, timeout=timeout,
+                                            _owns_checkpoint=_owns_checkpoint)
+        return await self.realm.executor.call_async(
+            callback, *args, timeout=timeout, _owns_checkpoint=_owns_checkpoint)
 
     def evaluate_handle(self,
                         script: str,
@@ -898,7 +938,11 @@ class Page:
         closed page refuses further work: its realm executor raises
         ``RuntimeError``.
         """
-        if threading.get_ident() != self._runtime.owner:
+        # The page's own driver counts as well as the Browser's thread: a navigation
+        # retires the frames of the document it replaces, and for a threaded page
+        # that runs on the driver, not on the loop.
+        if (threading.get_ident() != self._runtime.owner
+                and not self.execution_group.executor.is_owner_thread()):
             raise HostStateError("Page APIs belong to the Browser owner thread")
         if self.closed:
             return
@@ -916,6 +960,10 @@ class Page:
             self._closing = True
         try:
             with close_phase(self, "retire-owner"):
+                # Teardown cannot queue behind a runaway timer on the page driver.
+                # Only a top-level close owns the entire frame tree.
+                if self._threaded and self.parent_page is None and not self.executor.is_owner_thread():
+                    self.execution_group.request_stop()
                 return self.realm.executor.close_page(self._close_owner)
         finally:
             with self._close_lock:
@@ -1069,7 +1117,12 @@ class Page:
         self._resource_scope.close()
 
     def _check(self):
-        self._runtime.check_owner()
+        # A threaded page's synchronous calls hop through the executor, which is
+        # safe from any thread. Awaited calls still verify the loop in _check_wait.
+        if self._threaded:
+            self._runtime.check_state()
+        else:
+            self._runtime.check_owner()
         if self._retiring:
             raise HostStateError("Page is closed or closing")
 

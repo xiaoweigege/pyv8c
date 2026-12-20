@@ -8,6 +8,8 @@ standard's own: the canonical name ``encoding`` reports, and the labels that ali
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 from pyv8c import pyv8
 
 from ..idl import interface
@@ -133,6 +135,24 @@ def _code_units(character):
     return 2 if ord(character) > 0xFFFF else 1
 
 
+@lru_cache(maxsize=None)
+def _windows_table(codec):
+    """The 256 characters of a Windows single-byte codec, as the standard defines them.
+
+    Python's ``cp1252`` leaves five bytes undefined (``0x81``, ``0x8D``, ``0x8F``, ``0x90``,
+    ``0x9D``) and its ``replace`` handler turns them into U+FFFD; the encoding standard maps
+    them to the C1 controls of the same value, which a decode of canvas pixels sees when a
+    byte falls in that range (measured against Chrome, 2026-12-19).
+    """
+    characters = []
+    for byte in range(256):
+        try:
+            characters.append(bytes([byte]).decode(codec))
+        except UnicodeDecodeError:
+            characters.append(chr(byte))
+    return "".join(characters)
+
+
 @interface('TextEncoder', None)
 class TextEncoder:
     def __init__(self, *_extra, **_):
@@ -144,6 +164,8 @@ class TextEncoder:
     def fn_encode(self, source=pyv8.Undefined, *_extra):
         text = "" if source is pyv8.Undefined else usv_string(source)
         return pyv8.JSTypeArray(list(text.encode("utf-8")), pyv8.ArrayType.Uint8Array)
+
+    fn_encode.__v8_native__ = "text_encode"
 
     def fn_encodeInto(self, source=MISSING, destination=MISSING, *_extra):
         if source is MISSING:
@@ -204,6 +226,9 @@ class TextDecoder:
                 data = data[len(_BOM):]
             elif self._name.startswith("utf-16") and data[:2] in (b"\xff\xfe", b"\xfe\xff"):
                 data = data[2:]
+        if self._codec.startswith("cp"):
+            table = _windows_table(self._codec)
+            return "".join(table[byte] for byte in data)
         try:
             return data.decode(self._codec, "strict" if self._fatal else "replace")
         except (UnicodeDecodeError, LookupError) as error:

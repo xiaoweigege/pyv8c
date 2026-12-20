@@ -142,6 +142,10 @@ public:
     v8::Local<v8::External> shared_callback_data(PyObject* target);
     PyObject* shared_interface(PyObject* cls);
     void remember_shared_interface(PyObject* cls, PyObject* templ);
+    // Borrowed py_class for a native NewInstance (CSSStyleDeclaration / DOMRect).
+    void remember_native_class(const char* name, PyObject* templ);
+    PyObject* native_class(const char* name) const;
+    void clear_native_classes();
     bool shared_templates_enabled() const;
     void invalidate_callbacks(context_c* context);
     static PyObject* callback_target(v8::Local<v8::Value> data);
@@ -156,6 +160,8 @@ public:
 private:
     std::unordered_map<PyObject*, PyObject*> shared_interfaces_;
     std::unordered_map<PyObject*, PythonObjectOwner*> shared_wrappers_;
+    PyObject* css_style_declaration_templ_obj_ = nullptr;
+    PyObject* dom_rect_templ_obj_ = nullptr;
     static PythonObjectOwner* find_python_owner(context_c* context, PyObject* py_object);
 
     // The existing maximum unwind allowance, as an absolute multiple of V8's

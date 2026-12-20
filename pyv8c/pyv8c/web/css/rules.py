@@ -16,6 +16,8 @@ from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string, integer, missing_error
 from ..page_errors import IndexSizeError, dom_exception
 from .cssom import CSSStyleDeclaration
+from .parser import parse_declarations, _serialize_declarations
+from .serialization import serialize_selector
 from ..dom.mixins import ReadOnlyIndexedPropertyMixin
 
 
@@ -61,12 +63,17 @@ def parse_rules(text):
     return rules
 
 
-def _rule_class(kind, prelude):
+def _rule_class(kind, prelude, parent=None):
+    if isinstance(parent, CSSKeyframesRule):
+        return CSSKeyframeRule
     if kind != "grouping":
         return CSSStyleRule
-    if _prelude_name(prelude)[0] == "font-face":
+    name = _prelude_name(prelude)[0]
+    if name == "font-face":
         return CSSFontFaceRule
-    return CSSMediaRule if _prelude_name(prelude)[0] == "media" else CSSGroupingRule
+    if name in ("keyframes", "-webkit-keyframes"):
+        return CSSKeyframesRule
+    return CSSMediaRule if name == "media" else CSSGroupingRule
 
 
 def _build(kind, prelude, block, sheet, parent):
@@ -75,7 +82,7 @@ def _build(kind, prelude, block, sheet, parent):
     A rule is an interface no page may construct, so the object is made directly and
     then given what was parsed.
     """
-    cls = _rule_class(kind, prelude)
+    cls = _rule_class(kind, prelude, parent)
     rule = cls.__new__(cls)
     rule._init_rule(prelude, block, sheet, parent)
     return rule
@@ -126,7 +133,12 @@ class CSSRule:
             rule = getattr(rule, "_parent_rule", None)
         return None
     def _serialise(self, indent=0):
-        return " " * indent + "%s { %s }" % (self._prelude, self._block.strip())
+        if issubclass(type(self), _DeclarationRule):
+            return _DeclarationRule._serialise(self, indent)
+        prelude = self._prelude
+        name = prelude.split(None, 1)[0].lower() if prelude.startswith("@") else ""
+        body = _serialize_declarations(parse_declarations(self._block))
+        return " " * indent + "%s { %s }" % (serialize_selector(prelude), body)
 
 
 class _DeclarationRule(CSSRule):
@@ -137,9 +149,8 @@ class _DeclarationRule(CSSRule):
 
     def get_style(self): return self._style
     def _serialise(self, indent=0):
-        body = " ".join("%s: %s%s;" % (name, value, " !important" if priority else "")
-                        for name, value, priority in self._style._declarations())
-        return " " * indent + "%s { %s }" % (self._prelude, body)
+        body = _serialize_declarations(self._style._declarations())
+        return " " * indent + "%s { %s }" % (serialize_selector(self._prelude), body)
 
 
 @interface('CSSStyleRule', 'CSSRule')
@@ -172,7 +183,12 @@ class CSSGroupingRule(CSSRule):
     def _serialise(self, indent=0):
         children = "\n".join(rule._serialise(indent + 2)
                              for rule in self.get_cssRules()._rules)
-        return " " * indent + "%s {\n%s\n%s}" % (self._prelude, children, " " * indent)
+        name = self._prelude.split(None, 1)[0].lower() if self._prelude.startswith("@") else ""
+        if name in ("@keyframes", "@-webkit-keyframes"):
+            opening = "%s { \n" % self._prelude
+        else:
+            opening = "%s {\n" % serialize_selector(self._prelude)
+        return " " * indent + "%s%s\n%s}" % (opening, children, " " * indent)
 
     def fn_insertRule(self, rule=MISSING, index=0, *_extra):
         if rule is MISSING:
@@ -205,6 +221,54 @@ class CSSMediaRule(CSSConditionRule):
     RULE_TYPE = 4
 
     def get_media(self): return MediaList(_prelude_name(self._prelude)[1])
+
+
+@interface('CSSKeyframeRule', 'CSSRule')
+class CSSKeyframeRule(_DeclarationRule):
+    """One keyframe stop: the selector text and its declarations."""
+    RULE_TYPE = 8
+
+    def get_keyText(self): return self._prelude
+    def set_keyText(self, value): self._prelude = str(dom_string(value))
+
+
+@interface('CSSKeyframesRule', 'CSSRule')
+class CSSKeyframesRule(CSSGroupingRule):
+    """A ``@keyframes`` rule: its name and the ordered keyframe stops."""
+    RULE_TYPE = 7
+
+    def get_name(self): return _prelude_name(self._prelude)[1]
+    def set_name(self, value): self._prelude = "@keyframes " + str(dom_string(value))
+    def get_length(self): return len(self.get_cssRules()._rules)
+
+    def fn_appendRule(self, rule=MISSING, *_extra):
+        if rule is MISSING:
+            raise missing_error('CSSKeyframesRule', 'appendRule', 1, 0, constructor=False)
+        parsed = parse_rules(str(dom_string(rule)))
+        if parsed:
+            kind, prelude, block = parsed[0]
+            self.get_cssRules()._rules.append(
+                _build(kind, prelude, block, self._owner_sheet(), self))
+
+    def fn_deleteRule(self, key=MISSING, *_extra):
+        if key is MISSING:
+            raise missing_error('CSSKeyframesRule', 'deleteRule', 1, 0, constructor=False)
+        name = str(dom_string(key))
+        rules = self.get_cssRules()._rules
+        for index, rule in enumerate(rules):
+            if rule.get_keyText() == name:
+                del rules[index]
+                return None
+        return None
+
+    def fn_findRule(self, key=MISSING, *_extra):
+        if key is MISSING:
+            raise missing_error('CSSKeyframesRule', 'findRule', 1, 0, constructor=False)
+        name = str(dom_string(key))
+        for rule in self.get_cssRules()._rules:
+            if rule.get_keyText() == name:
+                return rule
+        return pyv8.Null
 
 
 @interface('MediaList', None)
@@ -241,5 +305,5 @@ class CSSRuleList(ReadOnlyIndexedPropertyMixin):
         return self._rules[position] if 0 <= position < len(self._rules) else pyv8.Null
 
 __all__ = ["CSSGroupingRule", "CSSConditionRule", "CSSMediaRule", "CSSFontFaceRule", "CSSRule",
-           "CSSRuleList", "CSSStyleRule", "MediaList", "build_rules", "insert_rule",
-           "parse_rules"]
+           "CSSRuleList", "CSSStyleRule", "CSSKeyframeRule", "CSSKeyframesRule", "MediaList",
+           "build_rules", "insert_rule", "parse_rules"]

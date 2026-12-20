@@ -151,6 +151,27 @@ struct TreeBuilder {
     }
 
     bool text(PyObject* value) const {
+        PyObject* borrowed = PyList_GetItem(stack, PyList_Size(stack) - 1);
+        if (!borrowed) return false;
+        Ref parent(Py_NewRef(borrowed));
+        Ref children(PyObject_GetAttr(parent.get(), state->keys[Children]));
+        if (!children) return false;
+        if (PyList_Check(children.get()) && PyList_Size(children.get()) > 0) {
+            PyObject* last = PyList_GetItem(children.get(), PyList_Size(children.get()) - 1);
+            if (!last) return false;
+            const int merge = PyObject_IsInstance(last, text_type);
+            if (merge < 0) return false;
+            if (merge) {
+                Ref previous(PyObject_GetAttr(last, state->keys[Value]));
+                if (!previous) return false;
+                Ref joined(PyUnicode_Concat(previous.get(), value));
+                if (!joined) return false;
+                if (PyObject_SetAttr(last, state->keys[Value], joined.get()) < 0) return false;
+                PyObject* invalidate_args[] = {parent.get()};
+                Ref result(PyObject_VectorcallMethod(state->keys[Invalidate], invalidate_args, 1, nullptr));
+                return static_cast<bool>(result);
+            }
+        }
         PyObject* args[] = {value, services};
         Ref node(PyObject_Vectorcall(text_type, args, 1, state->text_keywords));
         return node && append(state, stack, node.get(), methods);

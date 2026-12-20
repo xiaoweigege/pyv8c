@@ -2,7 +2,8 @@
 import re
 from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string
-from .properties import supported
+from .parser import valid_color
+from .properties import _canonical, supported
 
 
 _IDENT = r"-?[A-Za-z_][A-Za-z0-9_-]*"
@@ -346,6 +347,282 @@ def _consume_feature(stream):
     return False
 
 
+#: Keywords every property accepts as a whole value.
+_CSS_WIDE_KEYWORDS = frozenset(("inherit", "initial", "unset", "revert", "revert-layer"))
+
+#: Properties whose value is a fixed set of keywords.
+_SINGLE_KEYWORDS = {
+    "position": frozenset(("static", "relative", "absolute", "fixed", "sticky",
+                           "-webkit-sticky")),
+    "visibility": frozenset(("visible", "hidden", "collapse")),
+    "float": frozenset(("none", "left", "right", "inline-start", "inline-end")),
+    "clear": frozenset(("none", "left", "right", "both", "inline-start", "inline-end")),
+    "box-sizing": frozenset(("content-box", "border-box")),
+    "direction": frozenset(("ltr", "rtl")),
+    "text-transform": frozenset(("none", "capitalize", "uppercase", "lowercase",
+                                 "full-width", "full-size-kana", "math-auto")),
+    "pointer-events": frozenset(("auto", "none", "visiblePainted", "visibleFill",
+                                 "visibleStroke", "visible", "painted", "fill",
+                                 "stroke", "bounding-box", "all")),
+    "user-select": frozenset(("auto", "text", "none", "contain", "all")),
+    "resize": frozenset(("none", "both", "horizontal", "vertical", "block", "inline")),
+    "object-fit": frozenset(("fill", "contain", "cover", "none", "scale-down")),
+    "flex-direction": frozenset(("row", "row-reverse", "column", "column-reverse")),
+    "flex-wrap": frozenset(("nowrap", "wrap", "wrap-reverse")),
+    "justify-content": frozenset(("normal", "stretch", "center", "start", "end",
+                                  "flex-start", "flex-end", "self-start", "self-end",
+                                  "left", "right", "space-between", "space-around",
+                                  "space-evenly", "baseline", "safe", "unsafe",
+                                  "anchor-center")),
+    "align-items": frozenset(("normal", "stretch", "center", "start", "end",
+                              "flex-start", "flex-end", "self-start", "self-end",
+                              "baseline", "first", "last", "safe", "unsafe",
+                              "anchor-center")),
+    "align-self": frozenset(("auto", "normal", "stretch", "center", "start", "end",
+                             "flex-start", "flex-end", "self-start", "self-end",
+                             "baseline", "first", "last", "safe", "unsafe",
+                             "anchor-center")),
+    "align-content": frozenset(("normal", "stretch", "center", "start", "end",
+                                "flex-start", "flex-end", "baseline", "space-between",
+                                "space-around", "space-evenly", "safe", "unsafe",
+                                "anchor-center")),
+    "border-collapse": frozenset(("collapse", "separate")),
+    "table-layout": frozenset(("auto", "fixed")),
+    "list-style-position": frozenset(("inside", "outside")),
+    "border-top-style": frozenset(("none", "hidden", "dotted", "dashed", "solid",
+                                   "double", "groove", "ridge", "inset", "outset")),
+    "font-style": frozenset(("normal", "italic", "oblique")),
+    "white-space": frozenset(("normal", "nowrap", "pre", "pre-wrap", "pre-line",
+                              "break-spaces", "collapse", "preserve", "preserve nowrap",
+                              "preserve wrap", "preserve-breaks", "wrap")),
+    "text-align": frozenset(("start", "end", "left", "right", "center", "justify",
+                             "match-parent", "justify-all", "-webkit-left",
+                             "-webkit-right", "-webkit-center", "-webkit-match-parent")),
+    "background-attachment": frozenset(("scroll", "fixed", "local")),
+    "background-clip": frozenset(("border-box", "padding-box", "content-box", "text")),
+    "background-origin": frozenset(("border-box", "padding-box", "content-box")),
+    "isolation": frozenset(("auto", "isolate")),
+    "overflow-wrap": frozenset(("normal", "break-word", "anywhere")),
+    "word-break": frozenset(("normal", "break-all", "keep-all", "auto-phrase")),
+}
+for _side in ("top", "right", "bottom", "left", "block-start", "block-end",
+              "inline-start", "inline-end"):
+    _SINGLE_KEYWORDS["border-%s-style" % _side] = _SINGLE_KEYWORDS["border-top-style"]
+_SINGLE_KEYWORDS["outline-style"] = _SINGLE_KEYWORDS["border-top-style"] | {"auto"}
+
+_COLOR_PROPERTIES = frozenset((
+    "color", "background-color", "caret-color", "accent-color", "outline-color",
+    "text-decoration-color", "text-emphasis-color", "column-rule-color", "fill",
+    "stroke", "flood-color", "lighting-color", "stop-color",
+    "-webkit-text-fill-color", "-webkit-text-stroke-color",
+))
+
+_OVERFLOW_VALUES = frozenset(("visible", "hidden", "clip", "scroll", "auto", "overlay"))
+
+_LENGTH_PROPERTIES = frozenset((
+    "width", "height", "min-width", "min-height", "max-width", "max-height",
+    "inline-size", "block-size", "min-inline-size", "min-block-size",
+    "max-inline-size", "max-block-size", "margin-top", "margin-right",
+    "margin-bottom", "margin-left", "margin-block-start", "margin-block-end",
+    "margin-inline-start", "margin-inline-end", "margin-block", "margin-inline",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "padding-block-start", "padding-block-end", "padding-inline-start",
+    "padding-inline-end", "padding-block", "padding-inline", "top", "right",
+    "bottom", "left", "inset-block-start", "inset-block-end", "inset-inline-start",
+    "inset-inline-end", "row-gap", "column-gap", "gap", "border-spacing",
+    "letter-spacing", "word-spacing", "text-indent", "outline-offset",
+))
+_SHORTHAND_LENGTH_PROPERTIES = frozenset(("margin", "padding", "inset", "margin-block",
+                                          "margin-inline", "padding-block",
+                                          "padding-inline", "inset-block", "inset-inline"))
+
+_DISPLAY_KEYWORDS = frozenset((
+    "none", "contents", "block", "inline", "inline-block", "flex", "inline-flex",
+    "grid", "inline-grid", "flow-root", "table", "inline-table", "table-row-group",
+    "table-header-group", "table-footer-group", "table-row", "table-cell",
+    "table-column-group", "table-column", "table-caption", "list-item", "ruby",
+    "ruby-base", "ruby-text", "ruby-base-container", "ruby-text-container",
+    "inline-list-item", "flow", "run-in", "-webkit-box", "-webkit-inline-box",
+))
+_DISPLAY_OUTSIDE = frozenset(("block", "inline", "run-in"))
+_DISPLAY_INSIDE = frozenset(("flow", "flow-root", "table", "flex", "grid", "ruby"))
+
+_LENGTH_TOKEN = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|%|em|rem|ex|ch|cap|ic|lh|rlh|vw|vh|vi|vb|"
+    r"vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|cqw|cqh|cqi|cqb|cqmin|cqmax|in|cm|mm|q|pt|pc)?$")
+_NUMBER_TOKEN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$")
+
+
+def _value_tokens(text):
+    """Split a value at top-level whitespace, keeping functions and strings whole."""
+    tokens, current, depth, quote = [], [], 0, None
+    for char in text:
+        if quote is not None:
+            current.append(char)
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            current.append(char)
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            current.append(char)
+        elif depth == 0 and char.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(char)
+    if current:
+        tokens.append("".join(current))
+    return None if quote is not None or depth != 0 else tokens
+
+
+def _wrapped_function(token):
+    """Whether a token is a var()/env()/attr() substitution or math function."""
+    lowered = token.lower()
+    if not lowered.endswith(")"):
+        return False
+    name, paren, _rest = lowered.partition("(")
+    return paren == "(" and name in (
+        "var", "env", "attr", "calc", "min", "max", "clamp", "fit-content",
+        "anchor", "anchor-size")
+
+
+def _length_token(token, *, auto=False, negative=True):
+    lowered = token.lower()
+    if lowered in _CSS_WIDE_KEYWORDS:
+        return True
+    if auto and lowered in ("auto", "none", "normal", "min-content", "max-content",
+                            "fit-content", "stretch", "content"):
+        return True
+    if _wrapped_function(lowered) and lowered.split("(", 1)[0] in (
+            "calc", "min", "max", "clamp", "var", "env", "fit-content", "anchor-size"):
+        return True
+    if not _LENGTH_TOKEN.match(lowered):
+        return False
+    if not negative and lowered.startswith("-"):
+        return False
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", lowered):
+        return float(lowered) == 0
+    return True
+
+
+def _valid_display(tokens):
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        return tokens[0] in _DISPLAY_KEYWORDS or _wrapped_function(tokens[0])
+    if any(token not in _DISPLAY_OUTSIDE and token not in _DISPLAY_INSIDE
+           and token not in ("list-item", "flow-root") and not _wrapped_function(token)
+           for token in tokens):
+        return False
+    outside = [token for token in tokens if token in _DISPLAY_OUTSIDE]
+    inside = [token for token in tokens if token in _DISPLAY_INSIDE]
+    return len(outside) <= 1 and len(inside) <= 1 and len(tokens) <= 3
+
+
+def _valid_value(name, value):
+    """Whether *value* reads as a declaration for *name* in Blink's parser.
+
+    The property tables cover the values the challenge and ordinary CSS.supports
+    calls ask about; a property with no table keeps the permissive presence check.
+    """
+    value = str(value).strip()
+    if not value:
+        return False
+    if name.startswith("--"):
+        return True
+    lowered = value.lower()
+    if lowered in _CSS_WIDE_KEYWORDS:
+        return True
+    name = _canonical(name)
+    tokens = _value_tokens(value)
+    if tokens is None:
+        return False
+    if name == "display":
+        return _valid_display(tokens)
+    if name in _SINGLE_KEYWORDS:
+        allowed = _SINGLE_KEYWORDS[name]
+        return (len(tokens) == 1 and (tokens[0] in allowed or _wrapped_function(tokens[0])))             or (name == "white-space" and lowered in allowed)
+    if name in _COLOR_PROPERTIES or (name.startswith("border-") and name.endswith("-color")):
+        return len(tokens) == 1 and valid_color(tokens[0])
+    if name in ("overflow", "overflow-x", "overflow-y", "overflow-block", "overflow-inline"):
+        limit = 2 if name == "overflow" else 1
+        return 1 <= len(tokens) <= limit and all(
+            token in _OVERFLOW_VALUES or _wrapped_function(token) for token in tokens)
+    if name == "text-decoration-line":
+        allowed = frozenset(("none", "underline", "overline", "line-through", "blink",
+                             "spelling-error", "grammar-error"))
+        return len(tokens) >= 1 and all(token in allowed or _wrapped_function(token)
+                                        for token in tokens)
+    if name == "background-repeat":
+        allowed = frozenset(("repeat", "repeat-x", "repeat-y", "no-repeat", "space", "round"))
+        return 1 <= len(tokens) <= 2 and all(token in allowed or _wrapped_function(token)
+                                             for token in tokens)
+    if name in ("width", "height", "min-width", "min-height", "max-width", "max-height",
+                "inline-size", "block-size", "min-inline-size", "min-block-size",
+                "max-inline-size", "max-block-size"):
+        return len(tokens) == 1 and _length_token(tokens[0], auto=True, negative=False)
+    if name in ("top", "right", "bottom", "left", "inset-block-start", "inset-block-end",
+                "inset-inline-start", "inset-inline-end", "margin-top", "margin-right",
+                "margin-bottom", "margin-left", "margin-block-start", "margin-block-end",
+                "margin-inline-start", "margin-inline-end"):
+        return len(tokens) == 1 and _length_token(tokens[0], auto=True)
+    if name in ("padding-top", "padding-right", "padding-bottom", "padding-left",
+                "padding-block-start", "padding-block-end", "padding-inline-start",
+                "padding-inline-end", "gap", "row-gap", "column-gap"):
+        return 1 <= len(tokens) <= (2 if name == "gap" else 1) and all(
+            _length_token(token, negative=False) for token in tokens)
+    if name in ("margin", "padding", "inset", "margin-block", "margin-inline",
+                "padding-block", "padding-inline", "inset-block", "inset-inline"):
+        allow_auto = name in ("margin", "inset", "margin-block", "margin-inline",
+                              "inset-block", "inset-inline")
+        negative = not name.startswith("padding")
+        return 1 <= len(tokens) <= (2 if name in ("margin-block", "margin-inline",
+                                                  "padding-block", "padding-inline",
+                                                  "inset-block", "inset-inline") else 4) \
+            and all(_length_token(token, auto=allow_auto, negative=negative)
+                    for token in tokens)
+    if name in ("border-spacing", "letter-spacing", "word-spacing", "text-indent"):
+        return 1 <= len(tokens) <= (2 if name == "border-spacing" else 1) and all(
+            _length_token(token, auto=name in ("letter-spacing", "word-spacing"),
+                          negative=name != "border-spacing") for token in tokens)
+    if name.startswith("border-") and name.endswith("-width"):
+        return len(tokens) == 1 and (
+            tokens[0] in ("thin", "medium", "thick") or _length_token(tokens[0], negative=False))
+    if name == "border-radius":
+        return 1 <= len(tokens) <= 4 and all(
+            _length_token(token, negative=False) or token == "/" for token in tokens)
+    if name in ("opacity", "zoom"):
+        return len(tokens) == 1 and (
+            bool(_NUMBER_TOKEN.match(tokens[0])) or _length_token(tokens[0], negative=False))
+    if name == "z-index":
+        return len(tokens) == 1 and (tokens[0] == "auto"
+                                     or bool(re.fullmatch(r"[+-]?\d+", tokens[0])))
+    if name == "line-height":
+        return len(tokens) == 1 and (
+            tokens[0] == "normal" or bool(_NUMBER_TOKEN.match(tokens[0]))
+            or _length_token(tokens[0], negative=False))
+    if name == "font-weight":
+        return len(tokens) == 1 and (
+            tokens[0] in ("normal", "bold", "bolder", "lighter")
+            or bool(re.fullmatch(r"(?:[1-9]\d{0,2}|1000)(?:\.\d+)?", tokens[0])))
+    if name == "font-size":
+        return len(tokens) == 1 and (
+            tokens[0] in ("xx-small", "x-small", "small", "medium", "large", "x-large",
+                          "xx-large", "xxx-large", "larger", "smaller")
+            or _length_token(tokens[0], negative=False))
+    if name == "font-family":
+        return bool(value.strip())
+    return True
+
+
 def _consume_declaration(stream):
     stream.skip()
     match = _DECLARATION_NAME.match(stream.text[stream.index:])
@@ -373,7 +650,7 @@ def _consume_declaration(stream):
             depth -= 1
         stream.index += 1
     value = stream.text[start:stream.index].strip()
-    return bool(value) and (name.startswith("--") or supported(name))
+    return bool(value) and (name.startswith("--") or supported(name)) and _valid_value(name, value)
 
 
 def _consume_general_enclosed(stream):
@@ -416,7 +693,8 @@ class CSS:
         """
         if value is MISSING:
             return _supports_condition(_text(property))
-        return supported(_text(property)) and bool(_text(value).strip())
+        name = _text(property)
+        return supported(name) and _valid_value(name, _text(value))
 
 
 def _text(value):

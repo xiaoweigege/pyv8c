@@ -22,7 +22,7 @@ LOGIN = 'https://api.checkinpax.com/api/login'
 EXPECTED_MESSAGE = 'Invalid email or password.'
 SITE_KEY = re.compile(r'''["'`](6L[A-Za-z0-9_-]{38})["'`]''')
 SDK_HOSTS = {'www.google.com', 'www.gstatic.com', 'fonts.gstatic.com'}
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 
 
 def trim_resources(url, request):
@@ -85,7 +85,7 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=90):
           ''' % (escape(key, quote=True), json.dumps(key)), url=HOME)
         await page.wait_for("typeof grecaptcha==='object' && typeof grecaptcha.execute==='function'",
                             timeout=timeout)
-        await page.sleep(12)  # 沿用原案例的 SDK 初始化等待。
+        # await page.sleep(12)  # 沿用原案例的 SDK 初始化等待。
         await page.click('#submit', force=True, delay=.06)
         await page.wait_for('result.token !== null || result.error !== null', timeout=timeout)
         result = json.loads(page.evaluate('JSON.stringify(result)'))

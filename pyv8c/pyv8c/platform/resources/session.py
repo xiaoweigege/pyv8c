@@ -61,6 +61,18 @@ class ResourceRequestSession:
     referrer_policy: str = 'strict-origin-when-cross-origin'
 
     def prepare_headers(self, options, url, initiator, mode, destination):
+        third_party = self.site_for_cookies == 'null'
+        accepted = () if third_party else self.profile.accepted_client_hints(url)
+        extra = dict(options['headers'])
+        present = {name.lower() for name in extra}
+        cache = str(options.get('cache', 'default'))
+        if cache == 'no-cache' and 'cache-control' not in present:
+            extra['Cache-Control'] = 'max-age=0'
+        elif cache in ('reload', 'no-store'):
+            if 'pragma' not in present:
+                extra['Pragma'] = 'no-cache'
+            if 'cache-control' not in present:
+                extra['Cache-Control'] = 'no-cache'
         return {**options, 'headers': browser_headers(
             self.environment, destination=destination, mode=mode,
             method=str(options.get('method', 'GET')).upper(), url=url, current_url=initiator,
@@ -70,7 +82,7 @@ class ResourceRequestSession:
             user_activated=bool(options.get('user_activated')),
             content_type=options.get('content_type'),
             http_version=2 if urlsplit(url).scheme == 'https' else 1,
-            extra=options['headers'], accepted_hints=self.profile.accepted_client_hints(url),
+            extra=extra, accepted_hints=accepted, third_party=third_party,
         )}
 
     def prepare(self, url, options, *, initiator_url=None):
@@ -80,12 +92,15 @@ class ResourceRequestSession:
         headers = getattr(headers, '_data', headers)
         options['headers'] = {str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}
         initiator = str(options.get('initiator_url') or initiator_url or self.base_url)
+        # referrer_url changes only the Referer. initiator_url would also replace the
+        # session origin, and a CSS font must keep the document's Origin.
+        header_source = str(options.get('referrer_url') or initiator)
         target = absolute_url(url, self.base_url)
         dest = request_destination(options)
         mode = resource_mode(dest, options)
         extension_path = validate_source_scheme(self.environment, initiator, target, mode=mode,
                                                 browser_initiated=options.get('browser_initiated'))
-        prepared = self.prepare_headers(options, target, initiator, mode, dest)
+        prepared = self.prepare_headers(options, target, header_source, mode, dest)
         key = self.profile.resource_cache.key(
             target, {**prepared, 'mode': mode}, enabled=self.cache_enabled,
             origin=serialize_origin(self.origin))
@@ -94,7 +109,7 @@ class ResourceRequestSession:
                 str(options.get('method', 'GET')).upper(), options['headers'],
                 options.get('content_type') if options.get('body') is not None else None) is not None:
             key = None
-        return ResourceRequest(target, initiator, options, prepared, mode, dest, extension_path, key, remaining)
+        return ResourceRequest(target, header_source, options, prepared, mode, dest, extension_path, key, remaining)
 
     def local_response(self, load):
         return resolve_local_response(self.profile, load.target, self.origin, load.mode, load.extension_path)

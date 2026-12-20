@@ -33,6 +33,7 @@ struct Run {
     positions: Vec<Point>,
     clusters: Vec<u32>,
     advances: Vec<(usize, f32)>,
+    detail: Vec<(GlyphId, usize, f32)>,
 }
 
 impl RunHandler for Run {
@@ -53,10 +54,65 @@ impl RunHandler for Run {
                 .positions
                 .get(index + 1)
                 .map_or(info.advance.x, |point| point.x);
-            self.advances.push((cluster as usize, next - position.x));
+            let advance = next - position.x;
+            self.advances.push((cluster as usize, advance));
+            self.detail.push((self.glyphs[index], cluster as usize, advance));
         }
     }
     fn commit_line(&mut self) {}
+}
+
+fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Skia's CoreText font manager loads only face 0 of a collection. Pull one
+/// face out into a standalone font so every TTC index resolves to its own face.
+fn collection_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
+    if bytes.get(0..4)? != b"ttcf" {
+        return None;
+    }
+    let count = be_u32(bytes, 8)? as usize;
+    let index = index as usize;
+    if index >= count {
+        return None;
+    }
+    let face = be_u32(bytes, 12 + index * 4)? as usize;
+    let num_tables = be_u16(bytes, face + 4)? as usize;
+    if num_tables == 0 {
+        return None;
+    }
+    let directory = face.checked_add(12)?;
+    let dir_end = directory.checked_add(num_tables.checked_mul(16)?)?;
+    if dir_end > bytes.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes.get(face..face + 12)?);
+    out.resize(12 + num_tables * 16, 0);
+    let mut cursor = (12 + num_tables * 16 + 3) & !3;
+    for i in 0..num_tables {
+        let record = directory + i * 16;
+        let offset = be_u32(bytes, record + 8)? as usize;
+        let length = be_u32(bytes, record + 12)? as usize;
+        let data = bytes.get(offset..offset.checked_add(length)?)?;
+        let target = 12 + i * 16;
+        out[target..target + 4].copy_from_slice(bytes.get(record..record + 4)?);
+        out[target + 4..target + 8].copy_from_slice(bytes.get(record + 4..record + 8)?);
+        out[target + 8..target + 12].copy_from_slice(&u32::try_from(cursor).ok()?.to_be_bytes());
+        out[target + 12..target + 16].copy_from_slice(&u32::try_from(length).ok()?.to_be_bytes());
+        if out.len() < cursor {
+            out.resize(cursor, 0);
+        }
+        out.extend_from_slice(data);
+        cursor += (length + 3) & !3;
+    }
+    out.resize(cursor, 0);
+    Some(out)
 }
 
 #[derive(Default)]
@@ -147,7 +203,7 @@ impl Measured {
         }
         Metrics {
             size: Size {
-                width: (widest.max(line - trailing) * 64.0).ceil() / 64.0,
+                width: (widest.max(line - trailing) * 128.0).ceil() / 128.0,
                 height: self.height * lines as f32,
             },
             baseline: self.baseline,
@@ -181,7 +237,7 @@ impl TextCache {
                 }
                 let spacing =
                     letter * part.chars().count() as f32 + word * part.matches(' ').count() as f32;
-                ((width + spacing) * 64.0).ceil() / 64.0
+                ((width + spacing) * 128.0).ceil() / 128.0
             })
             .collect()
     }
@@ -193,7 +249,11 @@ impl TextCache {
         }
         let loaded = (|| {
             let data = std::fs::read(&face.0).ok()?;
-            FontMgr::new().new_from_data(Data::new_copy(&data), face.1)
+            if face.1 == 0 {
+                return FontMgr::new().new_from_data(Data::new_copy(&data), 0);
+            }
+            let extracted = collection_face(&data, face.1)?;
+            FontMgr::new().new_from_data(Data::new_copy(&extracted), 0)
         })();
         let mut cache = cache.lock().unwrap();
         if cache.len() == 64 {
@@ -222,12 +282,20 @@ impl TextCache {
         }
 
         let mut fonts = Vec::new();
+        let mut system_fonts = Vec::new();
         for face in faces {
+            let system = is_system_face(face);
             if let Some(typeface) = Self::typeface(face) {
-                let coordinates = [Coordinate {
+                let mut coordinates = vec![Coordinate {
                     axis: Coordinate::wght,
                     value: weight,
                 }];
+                if system {
+                    coordinates.push(Coordinate {
+                        axis: Coordinate::opsz,
+                        value: font_size.clamp(17.0, 96.0),
+                    });
+                }
                 let args =
                     FontArguments::default().set_variation_design_position(VariationPosition {
                         coordinates: &coordinates,
@@ -236,6 +304,9 @@ impl TextCache {
                 let mut font = Font::new(varied, font_size);
                 font.set_subpixel(true).set_linear_metrics(true);
                 fonts.push(font);
+                system_fonts.push(system);
+            } else {
+                system_fonts.push(false);
             }
         }
         let mut shaped = Shaped {
@@ -287,8 +358,26 @@ impl TextCache {
                     (shaped.ascent, shaped.descent, shaped.gap) = (ascent, descent, gap);
                 }
                 if let Some(shaper) = &shaper {
+                    let system = system_fonts.get(face.unwrap_or(0)).copied().unwrap_or(false);
                     let mut run = Run::default();
                     shaper.shape(slice, font, !rtl, f32::MAX, &mut run);
+                    if system {
+                        let glyphs: Vec<GlyphId> = run.detail.iter().map(|item| item.0).collect();
+                        let mut raw = vec![0.0f32; glyphs.len()];
+                        font.get_widths(&glyphs, &mut raw);
+                        let advances = system_advances(font_size, weight, &glyphs);
+                        if let Some(advances) = advances {
+                            let upem = font.typeface().units_per_em().unwrap_or(2048) as f32;
+                            let unit = font_size / upem;
+                            shaped.advances.extend(run.detail.iter().zip(raw).zip(advances).map(
+                                |(((_, cluster, measured), base), ct)| {
+                                    let rounded = (base / unit).round() * unit;
+                                    (start + cluster, ct + (rounded - base) + (measured - base))
+                                },
+                            ));
+                            continue;
+                        }
+                    }
                     shaped.advances.extend(
                         run.advances
                             .into_iter()
@@ -366,7 +455,13 @@ impl TextCache {
             })
             .filter(|value| *value > 0.0)
             .unwrap_or(shaped.ascent + shaped.descent + shaped.gap);
-        let baseline = shaped.ascent + (height - shaped.ascent - shaped.descent - shaped.gap) / 2.0;
+        // Blink stores the line box height in LayoutUnits of 1/64 px, truncated.
+        let height = (height * 64.0).trunc() / 64.0;
+        // Blink snaps the baseline up to a half pixel after centering the font box; the
+        // leftover leading (including any line gap) falls below the baseline.
+        let baseline =
+            ((shaped.ascent + (height - shaped.ascent - shaped.descent) / 2.0) * 2.0).floor()
+                / 2.0;
         let letter = pixels(get(style, "letter-spacing"), size, root).unwrap_or(0.0);
         let word = pixels(get(style, "word-spacing"), size, root).unwrap_or(0.0);
         let wraps = !matches!(whitespace, "nowrap" | "pre");
@@ -472,6 +567,12 @@ impl TextCache {
                 .sum::<f32>()
         };
         let (width, height) = match kind {
+            "select" => {
+                let measured = self.measure(value, style, faces, root);
+                let text = measured.layout(AvailableSpace::MaxContent).size.width;
+                (((text + 20.0) * 2.0).ceil() / 2.0, 17.0)
+            }
+            "progress" => (size * 10.0, size),
             "button" | "submit" | "reset" => {
                 let measured = self.measure(value, style, faces, root);
                 let run = measured.layout(AvailableSpace::MaxContent);
@@ -560,6 +661,102 @@ impl TextCache {
     }
 }
 
+fn is_system_face(face: &(String, u32)) -> bool {
+    cfg!(target_os = "macos") && face.0.ends_with("SFNS.ttf")
+}
+
+#[cfg(target_os = "macos")]
+mod ct {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        pub fn CTFontCreateUIFontForLanguage(
+            ui_type: u32,
+            size: f64,
+            language: *const c_void,
+        ) -> *mut c_void;
+        pub fn CTFontCreateCopyWithSymbolicTraits(
+            font: *mut c_void,
+            size: f64,
+            matrix: *const c_void,
+            sym_traits: u32,
+            mask: u32,
+        ) -> *mut c_void;
+        pub fn CTFontGetAdvancesForGlyphs(
+            font: *mut c_void,
+            orientation: u32,
+            glyphs: *const u16,
+            advances: *mut CGSize,
+            count: usize,
+        ) -> f64;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        pub fn CFRelease(cf: *mut c_void);
+    }
+}
+
+fn system_advances(font_size: f32, weight: f32, glyphs: &[GlyphId]) -> Option<Vec<f32>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+        if glyphs.is_empty() {
+            return Some(Vec::new());
+        }
+        let base = unsafe { ct::CTFontCreateUIFontForLanguage(2, f64::from(font_size), std::ptr::null()) };
+        if base.is_null() {
+            return None;
+        }
+        let mut font = base;
+        if weight >= 600.0 {
+            let bold = unsafe {
+                ct::CTFontCreateCopyWithSymbolicTraits(
+                    base,
+                    f64::from(font_size),
+                    std::ptr::null(),
+                    2,
+                    2,
+                )
+            };
+            if !bold.is_null() {
+                unsafe { ct::CFRelease(base) };
+                font = bold;
+            }
+        }
+        let ids: Vec<u16> = glyphs.iter().copied().collect();
+        let mut advances = vec![ct::CGSize::default(); ids.len()];
+        unsafe {
+            ct::CTFontGetAdvancesForGlyphs(
+                font,
+                0,
+                ids.as_ptr(),
+                advances.as_mut_ptr(),
+                ids.len(),
+            );
+            ct::CFRelease(font);
+        }
+        let _ = std::marker::PhantomData::<*mut c_void>;
+        Some(advances.into_iter().map(|size| size.width as f32).collect())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (font_size, weight, glyphs);
+        None
+    }
+}
+
 fn font_size(style: &Properties, root: f32) -> f32 {
     let value = get(style, "font-size");
     value
@@ -603,18 +800,20 @@ fn font_extents(font: &Font, size: f32) -> (f32, f32, f32) {
         if let Some((ascent, desc)) = signed(table, 4).zip(signed(table, 6)) {
             let (a, d) = metrics.unwrap_or((ascent, -desc));
             let gap = (ascent - desc + signed(table, 8).unwrap_or(0.0) - a - d).max(0.0);
+            let half = |value: f32| (value * 2.0).round() / 2.0;
             return (
-                (a.max(0.0) * scale).round(),
-                (d.max(0.0) * scale).round(),
-                (gap * scale).round(),
+                half(a.max(0.0) * scale),
+                half(d.max(0.0) * scale),
+                half(gap * scale),
             );
         }
     }
     let (_, metrics) = font.metrics();
+    let half = |value: f32| (value * 2.0).round() / 2.0;
     (
-        (-metrics.ascent).round(),
-        metrics.descent.round(),
-        metrics.leading.max(0.0).round(),
+        half(-metrics.ascent),
+        half(metrics.descent),
+        half(metrics.leading.max(0.0)),
     )
 }
 

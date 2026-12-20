@@ -51,13 +51,23 @@ def _css_float(value):
 
 def _computed_absolute_length(name, value):
     pixels = absolute_length_px(value)
-    if pixels is None and str(value).strip().lower().startswith('calc(') and '%' not in value:
+    lowered = str(value).strip().lower()
+    math_function = lowered.startswith(('calc(', 'min(', 'max(', 'clamp('))
+    if pixels is None and math_function and '%' not in value:
         pixels = length_math(value)
-    if pixels is None or str(value).strip().lower().endswith('px'):
+    if pixels is None:
+        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', lowered) and float(lowered) == 0:
+            return '0px'
+        return value
+    if name.startswith('border-') and name.endswith('-width'):
+        if pixels <= 0:
+            return '0px'
+        pixels = max(0.5, math.floor(pixels * 2) / 2)
+        return f"{format(pixels, '.15g')}px"
+    if lowered.endswith('px'):
         return value
     if name in ('width', 'height'):
-        pixels = _layout_px(_css_float(pixels) if str(value).strip().lower().startswith('calc(')
-                            else pixels)
+        pixels = _layout_px(_css_float(pixels) if math_function else pixels)
     return f'{pixels}px'
 
 
@@ -271,7 +281,17 @@ def numeric_calcs(text):
 
 
 def numeric_color(text):
-    match = re.fullmatch(r'(rgb|rgba)\(([^()]*)\)', text.strip(), re.I)
+    stripped = text.strip()
+    if re.fullmatch(r'#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8}', stripped):
+        digits = stripped[1:]
+        if len(digits) in (3, 4):
+            digits = ''.join(ch * 2 for ch in digits)
+        red, green, blue = (int(digits[i:i + 2], 16) for i in (0, 2, 4))
+        if len(digits) == 8:
+            alpha = int(digits[6:8], 16) / 255.0
+            return f'rgba({red}, {green}, {blue}, {format(alpha, ".6g")})'
+        return f'rgb({red}, {green}, {blue})'
+    match = re.fullmatch(r'(rgb|rgba)\(([^()]*)\)', stripped, re.I)
     if match is None:
         return text
     arguments = _parts(match[2])
@@ -355,7 +375,49 @@ def transform(text):
     three_d |= not _is_2d(result)
     numbers = result if three_d else [result[index] for index in _TWO_D]
     return ('matrix3d(' if three_d else 'matrix(') + ', '.join(
-        format(0 if abs(value) < 1e-12 else value, '.6g') for value in numbers) + ')'
+        format(0 if abs(value) < 1e-12 else value, '.17g') for value in numbers) + ')'
+
+
+def resolve_transform_origin(value, width=None, height=None):
+    tokens = [] if value in (None, "") else str(value).split()
+    if not tokens:
+        tokens = ["50%", "50%"]
+    elif len(tokens) == 1:
+        tokens = [tokens[0], "center"]
+    x, y = tokens[0], tokens[1]
+    if x.lower() in ("top", "bottom") or y.lower() in ("left", "right"):
+        x, y = y, x
+
+    def axis(token, extent):
+        lowered = token.lower()
+        if lowered == "center":
+            return extent / 2.0 if extent is not None else "50%"
+        if lowered in ("left", "top"):
+            return 0.0 if extent is not None else "0%"
+        if lowered in ("right", "bottom"):
+            return extent if extent is not None else "100%"
+        if token.endswith("%"):
+            try:
+                ratio = float(token[:-1])
+            except ValueError:
+                return token
+            return ratio / 100.0 * extent if extent is not None else f"{format(ratio, '.6g')}%"
+        pixels = absolute_length_px(token)
+        if pixels is not None:
+            return pixels if extent is not None else f"{format(pixels, '.6g')}px"
+        return token
+
+    def render(component):
+        if isinstance(component, str):
+            return component
+        return f"{format(0 if abs(component) < 1e-12 else component, '.6g')}px"
+
+    parts = [render(axis(x, width)), render(axis(y, height))]
+    if len(tokens) >= 3:
+        z = absolute_length_px(tokens[2])
+        if z is not None and z != 0:
+            parts.append(render(z))
+    return " ".join(parts)
 
 
 def resolve(values, properties=None):

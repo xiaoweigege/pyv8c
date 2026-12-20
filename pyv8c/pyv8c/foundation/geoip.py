@@ -343,4 +343,8 @@ def apply_geoip(environment, geoip, *, geoip_db=None, proxy=None, caller_keys=()
     if geoip is True:
         ip = public_ip(proxy)
     place = lookup(ip, path)
-    return environment.overlay(_without_caller(place_overlay(place), caller_keys))
+    overlay = _without_caller(place_overlay(place), caller_keys)
+    ui_language = getattr(environment, "ui_language", None)
+    if ui_language is not None and "ui_language" not in caller_keys:
+        overlay["ui_language"] = ui_language
+    return environment.overlay(overlay)

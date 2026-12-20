@@ -248,10 +248,19 @@ _STATED: dict = {}
 
 
 def _declarations(idl):
-    found = _DECLARATIONS.get(idl)
+    # Kept on the collection when it allows an attribute. A global weak-keyed table
+    # made every lookup allocate a weak reference under a lock.
+    found = getattr(idl, "_idl_declarations", None)
     if found is None:
         found = _Declarations()
-        _DECLARATIONS[idl] = found
+        try:
+            idl._idl_declarations = found
+        except AttributeError:
+            cached = _DECLARATIONS.get(idl)
+            if cached is None:
+                _DECLARATIONS[idl] = found
+            else:
+                found = cached
     return found
 
 

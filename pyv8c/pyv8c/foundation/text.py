@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import struct
+import sys
 import threading
 from dataclasses import dataclass
 
@@ -18,7 +19,8 @@ from uniseg.linebreak import line_break_units
 from .logging import logger
 
 __all__ = ["BreakPoint", "FontMetrics", "LineSpan", "ShapedRun", "breaks", "estimate",
-           "graphemes", "metrics", "next_line", "shape", "shape_selection", "wrap"]
+           "graphemes", "hanging_baseline", "metrics", "next_line", "outline_x_bounds",
+           "shape", "shape_selection", "wrap"]
 
 #: Entries kept per cache; the oldest is dropped when a page reads more strings than this.
 _CACHE_LIMIT = 512
@@ -30,7 +32,11 @@ _METRICS: dict[tuple, "FontMetrics"] = {}
 _BREAKS: dict[str, tuple["BreakPoint", ...]] = {}
 _GRAPHEMES: dict[str, tuple[int, ...]] = {}
 _COVERAGE: dict[tuple, bool] = {}
+_AXES: dict[tuple[str, int], dict] = {}
+_OUTLINES: dict[tuple, tuple[float, float]] = {}
 _LOCK = threading.Lock()
+# HarfBuzz faces are shared. Its lazy tables are not safe to fill from two threads.
+_HB = threading.RLock()
 
 #: ``hhea`` and ``OS/2`` field offsets, and the ``fsSelection`` bit asking for typo metrics.
 _HHEA_ASCENDER, _HHEA_DESCENDER, _HHEA_LINE_GAP = 4, 6, 8
@@ -46,6 +52,7 @@ class FontMetrics:
     ascent: float
     descent: float
     line_gap: float = 0.0
+    ideographic_baseline: float | None = None
 
     @property
     def height(self) -> float:
@@ -66,6 +73,7 @@ class ShapedRun:
     prefix: tuple[float, ...] = (0.0,)
     faces: tuple[tuple[str, int], ...] = ()
     face_spans: tuple[tuple[int, int, tuple[str, int]], ...] = ()
+    bitmap: bool = False
 
     def advance_between(self, start: int, end: int) -> float:
         """The width of the characters ``[start, end)``, in one subtraction."""
@@ -120,53 +128,110 @@ def _face(path, index=0):
     return face
 
 
-def _font(path, index, size, weight=None, layout_units=False):
+def _font_axes(path, index) -> dict:
+    """The face's variation axes, as tag -> (low, default, high) in user units."""
+    key = (str(path), int(index))
+    known = _AXES.get(key)
+    if known is None:
+        face = _face(path, index)
+        fvar = _table(face, "fvar") if face is not None else b""
+        axes = {}
+        if len(fvar) >= 16:
+            axes_offset = struct.unpack_from(">H", fvar, 4)[0]
+            axis_count, axis_size = struct.unpack_from(">HH", fvar, 8)
+            for axis in range(axis_count):
+                offset = axes_offset + axis * axis_size
+                if offset + 20 > len(fvar):
+                    break
+                tag = fvar[offset:offset + 4].decode("latin-1")
+                low, default, high = struct.unpack_from(">iii", fvar, offset + 4)
+                axes[tag] = (low / 65536.0, default / 65536.0, high / 65536.0)
+        _AXES[key] = axes
+        known = axes
+    return known
+
+
+def _has_css_weight_axis(path, index) -> bool:
+    """Whether a face has a ``wght`` axis on the CSS 1..1000 scale."""
+    axis = _font_axes(path, index).get("wght")
+    return axis is not None and max(abs(value) for value in axis) > 9.0
+
+
+def _font(path, index, size, weight=None, layout_units=False, svg_units=False):
     """An ``hb.Font`` at one size whose positions come back in pixels.
 
     Canvas uses font units for its floating-point measurements. Inline layout
-    may request 26.6 coordinates to match the browser's LayoutUnit grid.
+    may request 26.6 coordinates to match the browser's LayoutUnit grid, while
+    SVG geometry asks for Skia's 16.16 pixel advances.
     """
     face = _face(path, index)
     if face is None:
         return None
-    key = (str(path), int(index), round(float(size), 4), weight, layout_units)
+    key = (str(path), int(index), round(float(size), 4), weight, layout_units, svg_units)
     font = _FONTS.get(key)
     if font is None:
         font = hb.Font(face)
         hb.ot_font_set_funcs(font)
-        font.scale = ((round(float(size) * 64),) * 2 if layout_units
+        font.scale = ((round(float(size) * 65536),) * 2 if svg_units
+                      else (round(float(size) * 64),) * 2 if layout_units
                       else (face.upem, face.upem))
-        if weight is not None:
+        variations = {}
+        if weight is not None and _has_css_weight_axis(path, index):
             # A variable font's default axis can be Thin even when CSS requests
-            # normal text. Static faces simply ignore an unknown axis.
-            font.set_variations({'wght': float(weight)})
+            # normal text. Static faces simply ignore an unknown axis, and a
+            # legacy axis range (Skia's 0.48..3.2) is not a CSS weight.
+            variations['wght'] = float(weight)
+        optical = _font_axes(path, index).get('opsz')
+        if optical is not None:
+            # font-optical-sizing: auto maps opsz to the font size in pixels.
+            low, _default, high = optical
+            variations['opsz'] = min(max(float(size), low), high)
+        if variations:
+            font.set_variations(variations)
         _remember(_FONTS, key, font)
     return font
 
 
 def shape(text, path, index=0, size=16.0, *, features=None, weight=None,
-          layout_units=False) -> ShapedRun:
+          layout_units=False, svg_units=False) -> ShapedRun:
     """``text`` as positioned glyphs in the face at *path*, or an empty run without one."""
     text = "" if text is None else str(text)
     key = (text, str(path), int(index), round(float(size), 4), weight, layout_units,
-           None if not features else tuple(sorted(features.items())))
+           svg_units, None if not features else tuple(sorted(features.items())))
     run = _RUNS.get(key)
     if run is not None:
         return run
-    font = _font(path, index, size, weight, layout_units)
+    font = _font(path, index, size, weight, layout_units, svg_units)
     face = _face(path, index)
     if font is None or face is None:
         return ShapedRun(text, 0.0, (), (), (), ())
+    with _HB:
+        return _shape_locked(text, key, path, index, size, features, layout_units,
+                             font, face, svg_units)
+
+
+def _shape_locked(text, key, path, index, size, features, layout_units, font, face,
+                  svg_units=False):
     buffer = hb.Buffer()
     buffer.add_str(text)
     buffer.guess_segment_properties()
     hb.shape(font, buffer, features)
-    scale = 1 / 64 if layout_units else float(size) / face.upem
+    scale = 1 / 65536 if svg_units else 1 / 64 if layout_units else float(size) / face.upem
+    bitmap_face = bool(_table(face, "sbix"))
+    bitmap_advance = (float(round(metrics(path, index, size).ascent))
+                      if bitmap_face and not svg_units else None)
     glyphs, clusters, advances, offsets, extents = [], [], [], [], []
     for info, position in zip(buffer.glyph_infos, buffer.glyph_positions):
         glyphs.append(int(info.codepoint))
         clusters.append(int(info.cluster))
         advance = position.x_advance * scale
+        if bitmap_advance is not None and int(info.codepoint):
+            # Color bitmap faces (Apple Color Emoji) advance by their rounded ascent.
+            advance = bitmap_advance
+        elif bitmap_face and svg_units and int(info.codepoint):
+            # SVG text snaps color bitmap advances to half a pixel and keeps the
+            # transform on the layout rather than on the font size.
+            advance = round(advance * 2) / 2
         if os.name == "nt" and str(path).lower().endswith("cambria.ttc") and index == 1:
             # DirectWrite exposes Cambria Math's hinted advances at whole pixels.
             advance = float(round(advance))
@@ -178,7 +243,8 @@ def shape(text, path, index=0, size=16.0, *, features=None, weight=None,
     run = ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
                     tuple(offsets), tuple(extents),
                     _prefix_widths(clusters, advances, len(text)),
-                    ((str(path), int(index)),))
+                    ((str(path), int(index)),), (),
+                    bitmap_face and bool(glyphs))
     return _remember(_RUNS, key, run)
 
 
@@ -191,7 +257,8 @@ def _has_glyph(face_key, char) -> bool:
         covered = False
         if font is not None:
             try:
-                covered = bool(font.get_nominal_glyph(ord(char)))
+                with _HB:
+                    covered = bool(font.get_nominal_glyph(ord(char)))
             except Exception:  # noqa: BLE001 - a character no face can look up is not covered
                 covered = False
         known = _remember(_COVERAGE, key, covered)
@@ -199,7 +266,8 @@ def _has_glyph(face_key, char) -> bool:
 
 
 def shape_selection(text, faces, size=16.0, *, features=None, weight=None,
-                    layout_units=False, text_presentation_faces=None) -> ShapedRun:
+                    layout_units=False, svg_units=False,
+                    text_presentation_faces=None) -> ShapedRun:
     """*text* drawn by the first of *faces* that has each character, runs shaped together.
 
     Consecutive characters resolving to one face are shaped as one piece, so kerning and
@@ -216,21 +284,22 @@ def shape_selection(text, faces, size=16.0, *, features=None, weight=None,
     variation = '\ufe0e' in text or '\ufe0f' in text
     if len(candidates) == 1 or (not variation and _has_every_glyph(candidates[0], text)):
         return shape(text, candidates[0][0], candidates[0][1], size,
-                     features=features, weight=weight, layout_units=layout_units)
-    key = (text, tuple(candidates), tuple(text_candidates), round(float(size), 4), weight, layout_units,
-           None if not features else tuple(sorted(features.items())))
+                     features=features, weight=weight, layout_units=layout_units,
+                     svg_units=svg_units)
+    key = (text, tuple(candidates), tuple(text_candidates), round(float(size), 4), weight,
+           layout_units, svg_units, None if not features else tuple(sorted(features.items())))
     known = _RUNS.get(key)
     if known is not None:
         return known
     groups: list[list] = []
-    units = ((position, char) for position, char in enumerate(text))
-    if variation:
-        def clusters():
-            position = 0
-            for cluster in grapheme_clusters(text):
-                yield position, cluster
-                position += len(cluster)
-        units = clusters()
+
+    def clusters():
+        position = 0
+        for cluster in grapheme_clusters(text):
+            yield position, cluster
+            position += len(cluster)
+
+    units = clusters()
     for position, char in units:
         chosen = candidates[0]
         base = next((value for value in char if value not in ('\ufe0e', '\ufe0f', '\u200d')), char[0])
@@ -258,22 +327,33 @@ def shape_selection(text, faces, size=16.0, *, features=None, weight=None,
     extents: list[tuple[float, float, float, float]] = []
     used: list[tuple[str, int]] = []
     face_spans = []
+    bitmap = False
     for index, (start, candidate) in enumerate(groups):
         end = groups[index + 1][0] if index + 1 < len(groups) else len(text)
         piece = shape(text[start:end], candidate[0], candidate[1], size,
-                      features=features, weight=weight, layout_units=layout_units)
+                      features=features, weight=weight, layout_units=layout_units,
+                      svg_units=svg_units)
+        bitmap = bitmap or piece.bitmap
         if candidate not in used:
             used.append(candidate)
         if piece.glyphs:
             face_spans.append((len(glyphs), len(glyphs) + len(piece.glyphs), candidate))
+        piece_advances = piece.advances
+        segment = text[start:end]
+        if ('\u200d' in segment and len(piece_advances) > 1
+                and len(list(grapheme_clusters(segment))) == 1):
+            # A ZWJ emoji sequence is one cell even when its font shapes it
+            # into several glyphs (Apple Color Emoji's couple sequence).
+            piece_advances = (piece_advances[0],) + (0.0,) * (len(piece_advances) - 1)
         glyphs.extend(piece.glyphs)
         clusters.extend(start + cluster for cluster in piece.clusters)
-        advances.extend(piece.advances)
+        advances.extend(piece_advances)
         offsets.extend(piece.offsets)
         extents.extend(piece.extents)
     run = ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
                     tuple(offsets), tuple(extents),
-                    _prefix_widths(clusters, advances, len(text)), tuple(used), tuple(face_spans))
+                    _prefix_widths(clusters, advances, len(text)), tuple(used), tuple(face_spans),
+                    bitmap)
     return _remember(_RUNS, key, run)
 
 
@@ -285,13 +365,82 @@ def _has_every_glyph(face_key, text) -> bool:
 def _extent(font, glyph, scale):
     """One glyph's ink box in pixels, as ``(x, y, width, height)`` from the origin."""
     try:
-        box = font.get_glyph_extents(glyph)
+        with _HB:
+            box = font.get_glyph_extents(glyph)
     except Exception:  # noqa: BLE001 - a glyph without outlines has no ink to report
         return (0.0, 0.0, 0.0, 0.0)
     if box is None:
         return (0.0, 0.0, 0.0, 0.0)
     return (box.x_bearing * scale, box.y_bearing * scale,
             box.width * scale, box.height * scale)
+
+
+class _OutlinePen:
+    """Collects the coordinate pairs of a glyph outline from HarfBuzz."""
+
+    __slots__ = ("points",)
+
+    def __init__(self):
+        self.points = []
+
+    def _add(self, *args):
+        numbers = []
+
+        def flatten(value):
+            if isinstance(value, (tuple, list)):
+                for item in value:
+                    flatten(item)
+            else:
+                numbers.append(float(value))
+
+        for argument in args:
+            flatten(argument)
+        self.points.extend(zip(numbers[0::2], numbers[1::2]))
+
+    def moveTo(self, *args): self._add(*args)
+    def lineTo(self, *args): self._add(*args)
+    def curveTo(self, *args): self._add(*args)
+    def qCurveTo(self, *args): self._add(*args)
+    def closePath(self, *_args): pass
+    def endPath(self, *_args): pass
+
+
+def outline_x_bounds(path, index, glyph, size, skew=0.0):
+    """``(left, right)`` of a glyph's outline after a horizontal shear, in pixels.
+
+    Chrome draws a synthetic oblique by shearing the outline (``x + 0.25 y``)
+    when the requested slant has no face of its own.
+    """
+    key = (str(path), int(index), int(glyph), round(float(skew), 6))
+    units = _OUTLINES.get(key)
+    if units is None:
+        font = _font(path, index, 1.0)
+        face = _face(path, index)
+        if font is None or face is None:
+            return (0.0, 0.0)
+        points = None
+        try:
+            with _HB:
+                pen = _OutlinePen()
+                font.draw_glyph_with_pen(int(glyph), pen)
+                points = pen.points
+        except Exception:  # noqa: BLE001 - a shaper without pens keeps the extent
+            points = None
+        if points:
+            values = [x + skew * y for x, y in points]
+            units = (min(values), max(values))
+        else:
+            box = font.get_glyph_extents(int(glyph))
+            if box is None:
+                units = (0.0, 0.0)
+            else:
+                xs = (box.x_bearing, box.x_bearing + box.width)
+                ys = (box.y_bearing, box.y_bearing + box.height)
+                corners = [x + skew * y for x in xs for y in ys]
+                units = (min(corners), max(corners))
+        units = _remember(_OUTLINES, key, units)
+    factor = float(size) / float(_face(path, index).upem or 1000)
+    return units[0] * factor, units[1] * factor
 
 
 def _table(face, name):
@@ -318,7 +467,8 @@ def bitmap_strike_applies(path, index, size, chars):
     if len(table) < 8:
         return False
     count = struct.unpack_from('>I', table, 4)[0]
-    glyphs = [font.get_nominal_glyph(ord(char)) for char in chars]
+    with _HB:
+        glyphs = [font.get_nominal_glyph(ord(char)) for char in chars]
     if not glyphs or any(glyph is None for glyph in glyphs):
         return False
     ppem = math.floor(float(size) + 0.5)
@@ -349,7 +499,162 @@ def text_control_width(path, index=0, size=16.0, columns=20):
     return math.ceil(average * max(1, int(columns)) + max(0.0, maximum - average))
 
 
-def metrics(path, index=0, size=16.0) -> FontMetrics:
+def _f32(value) -> float:
+    """One IEEE single, the width Blink's Canvas text metrics compute them in."""
+    return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def hanging_baseline(ascent) -> float:
+    """Blink reads the hanging baseline as 0.8 of the rounded ascent, in single precision."""
+    return _f32(float(ascent) * 0.8)
+
+
+def _fixed_16_16(value) -> float:
+    """Skia stores a BASE-table baseline as a 16.16 fixed number, not a double."""
+    scaled = float(value) * 65536.0
+    rounded = math.floor(scaled + 0.5) if scaled >= 0 else math.ceil(scaled - 0.5)
+    return rounded / 65536.0
+
+
+def _ideographic_baseline(face, scale):
+    """The face's ``ideo`` baseline in pixels, or ``None`` when its BASE table lacks one."""
+    try:
+        font = hb.Font(face)
+        hb.ot_font_set_funcs(font)
+        font.scale = (face.upem, face.upem)
+        with _HB:
+            units = font.get_layout_baseline("ideo", "ltr", "hani", "dflt")
+    except Exception:  # noqa: BLE001 - a face without BASE falls back to its descent
+        return None
+    return None if units is None else _fixed_16_16(units * scale)
+
+
+_FONT_NAMES: dict[tuple[str, int, int], str] = {}
+
+
+def _font_name(path, index, name_id, fallback_id=4):
+    """One spelling from the face's name table, cached by ``(face, name id)``."""
+    key = (str(path), int(index), int(name_id))
+    if key in _FONT_NAMES:
+        return _FONT_NAMES[key]
+    name = ""
+    try:
+        from . import system_fonts
+        with open(path, "rb") as handle:
+            for offset, face_index in system_fonts._faces(handle):
+                if face_index == int(index):
+                    names = system_fonts._names(handle, offset)
+                    name = names.get(name_id) or names.get(fallback_id) or ""
+                    break
+    except Exception:  # noqa: BLE001 - a face we cannot name still measures by its tables
+        name = ""
+    _FONT_NAMES[key] = name
+    return name
+
+
+def _postscript_name(path, index):
+    """The PostScript name of one face, for creating the same face through CoreText."""
+    return _font_name(path, index, 6)
+
+
+# Blink widens the ascent of three legacy macOS faces by 15% of their total height.
+_HACKED_FAMILIES = frozenset(("Times", "Helvetica", "Courier"))
+
+
+def _coretext_font(path, index, size):
+    """``(ct, cf, font)`` for a face, or ``None`` when CoreText cannot open it."""
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+    try:
+        ct = ctypes.CDLL("/System/Library/Frameworks/CoreText.framework/CoreText")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        ct.CTFontCreateWithName.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p]
+        ct.CTFontCreateWithName.restype = ctypes.c_void_p
+        name = _postscript_name(path, index)
+        if not name:
+            return None
+        string = cf.CFStringCreateWithCString(None, name.encode("utf-8"), 0x08000100)
+        font = ct.CTFontCreateWithName(string, float(size), None)
+        cf.CFRelease(string)
+        return (ct, cf, font) if font else None
+    except Exception:  # noqa: BLE001 - a missing framework leaves the font's own tables
+        return None
+
+
+def _coretext_metrics(path, index, size):
+    """CoreText's ascent, descent and leading in pixels, or ``None`` off macOS."""
+    opened = _coretext_font(path, index, size)
+    if opened is None:
+        return None
+    ct, cf, font = opened
+    import ctypes
+    try:
+        for name in ("CTFontGetAscent", "CTFontGetDescent", "CTFontGetLeading"):
+            function = getattr(ct, name)
+            function.argtypes = [ctypes.c_void_p]
+            function.restype = ctypes.c_double
+        return (ct.CTFontGetAscent(font), ct.CTFontGetDescent(font), ct.CTFontGetLeading(font))
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        cf.CFRelease(font)
+
+
+def bitmap_glyph_extent(path, index, size, glyph, advance):
+    """Chrome's measured ink box of a color bitmap glyph, or ``None`` for other faces.
+
+    Skia measures Apple Color Emoji from its bitmap strike, whose raster is padded a
+    pixel beyond the glyph; the box is the CoreText glyph bounds expanded by one pixel.
+    """
+    face = _face(path, index)
+    if face is None or not _table(face, "sbix"):
+        return None
+    key = (str(path), int(index), round(float(size), 4), int(glyph), round(float(advance), 4))
+    known = _BITMAP_EXTENTS.get(key)
+    if known is not None:
+        return known
+    opened = _coretext_font(path, index, size)
+    if opened is None:
+        return None
+    import ctypes
+    ct, cf, font = opened
+    try:
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class CGSize(ctypes.Structure):
+            _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+        class CGRect(ctypes.Structure):
+            _fields_ = [("origin", CGPoint), ("size", CGSize)]
+
+        ct.CTFontGetBoundingRectsForGlyphs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(CGRect), ctypes.c_long]
+        ct.CTFontGetBoundingRectsForGlyphs.restype = CGRect
+        box = ctypes.c_uint16(int(glyph))
+        rect = CGRect()
+        ct.CTFontGetBoundingRectsForGlyphs(font, 0, ctypes.byref(box), ctypes.byref(rect), 1)
+        top = _rounded(rect.origin.y + rect.size.height) + 1.0
+        bottom = _rounded(max(0.0, -rect.origin.y)) + 1.0
+        extent = (-1.0, top, float(advance) + 2.0, -(top + bottom))
+    except Exception:  # noqa: BLE001 - a face without CoreText bounds keeps its glyph box
+        extent = None
+    finally:
+        cf.CFRelease(font)
+    if extent is not None:
+        _BITMAP_EXTENTS[key] = extent
+    return extent
+
+
+_BITMAP_EXTENTS: dict = {}
+
+
+def metrics(path, index=0, size=16.0, *, half_pixels=False) -> FontMetrics:
     """A face's extents at one size, as the platform's font stack hands them out.
 
     The ascent and descent are the face's typographic pair when ``OS/2`` asks for it
@@ -357,7 +662,7 @@ def metrics(path, index=0, size=16.0) -> FontMetrics:
     spacing has left over that pair.  Each is then rounded to whole pixels: at 16px Arial is
     14 + 3 + 1 = 18 and Consolas 15 + 4 + 0 = 19, which is what a real Chrome reports.
     """
-    key = (str(path), int(index), round(float(size), 4))
+    key = (str(path), int(index), round(float(size), 4), bool(half_pixels))
     known = _METRICS.get(key)
     if known is not None:
         return known
@@ -368,6 +673,7 @@ def metrics(path, index=0, size=16.0) -> FontMetrics:
     os2 = _table(face, "OS/2")
     hhea = _table(face, "hhea")
     ascent = descent = 0
+    win_metrics = False
     typographic = (len(os2) >= _OS2_SELECTION + 2
                    and struct.unpack_from(">H", os2, _OS2_SELECTION)[0] & _USE_TYPO_METRICS)
     if typographic and len(os2) >= _OS2_TYPO_LINE_GAP + 2:
@@ -376,6 +682,7 @@ def metrics(path, index=0, size=16.0) -> FontMetrics:
     elif len(os2) >= _OS2_WIN_DESCENT + 2:
         ascent = struct.unpack_from(">H", os2, _OS2_WIN_ASCENT)[0]
         descent = struct.unpack_from(">H", os2, _OS2_WIN_DESCENT)[0]
+        win_metrics = bool(ascent or descent)
     hhea_ascent = hhea_descent = hhea_gap = 0
     if len(hhea) >= _HHEA_LINE_GAP + 2:
         hhea_ascent = struct.unpack_from(">h", hhea, _HHEA_ASCENDER)[0]
@@ -384,8 +691,27 @@ def metrics(path, index=0, size=16.0) -> FontMetrics:
     if not ascent and hhea_ascent:
         ascent, descent = hhea_ascent, hhea_descent
     gap = max(0, (hhea_ascent + hhea_descent + hhea_gap) - (ascent + descent))
+    if sys.platform == "darwin":
+        # CoreText is the font stack Chrome measures with on macOS: its ascent and descent
+        # (and the optical metrics of sbix emoji) are what fontBoundingBoxAscent reports.
+        coretext = _coretext_metrics(path, index, size)
+        if coretext is not None:
+            ascent, descent, gap = coretext
+            rounder = _rounded_half if half_pixels else _rounded
+            rounded_ascent = rounder(max(0, ascent))
+            rounded_descent = rounder(max(0, descent))
+            if not half_pixels and _font_name(path, index, 1) in _HACKED_FAMILIES:
+                # Chromium's FontMetrics::AscentDescentWithHacks adds
+                # floorf((ascent + descent) * 0.15f + 0.5f) on macOS for these families.
+                total = _f32(float(rounded_ascent + rounded_descent))
+                rounded_ascent += math.floor(_f32(_f32(total * _f32(0.15)) + 0.5))
+            found = FontMetrics(rounded_ascent, rounded_descent,
+                                rounder(max(0, gap)), _ideographic_baseline(face, scale))
+            if not found.height:
+                return FontMetrics(0.0, 0.0)
+            return _remember(_METRICS, key, found)
     found = FontMetrics(_rounded(max(0, ascent) * scale), _rounded(max(0, descent) * scale),
-                        _rounded(max(0, gap) * scale))
+                        _rounded(max(0, gap) * scale), _ideographic_baseline(face, scale))
     if not found.height:
         return FontMetrics(0.0, 0.0)
     return _remember(_METRICS, key, found)
@@ -394,6 +720,11 @@ def metrics(path, index=0, size=16.0) -> FontMetrics:
 def _rounded(value) -> float:
     """A metric in whole pixels, half away from zero, the way the font stack rounds it."""
     return float(math.floor(value + 0.5))
+
+
+def _rounded_half(value) -> float:
+    """SVG text metrics snap to the nearest half pixel."""
+    return math.floor(value * 2 + 0.5) / 2
 
 
 def breaks(text) -> tuple[BreakPoint, ...]:

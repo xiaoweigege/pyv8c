@@ -1,4 +1,4 @@
-"""Dedicated-thread driver for Worker runtimes."""
+"""Dedicated-thread driver for Worker runtimes and for threaded pages."""
 
 from __future__ import annotations
 
@@ -13,8 +13,13 @@ from .logging import logger
 class RealmExecutor(state.ExecutionState):
     """Advance shared execution state on one dedicated owner thread."""
 
-    def __init__(self, name="pyv8c-realm", *, auto_pump=True, default_timeout=state._UNSET):
+    def __init__(self, name="pyv8c-realm", *, auto_pump=True, default_timeout=state._UNSET,
+                 on_closed=None, on_failed=None):
         super().__init__(auto_pump=auto_pump, default_timeout=default_timeout)
+        # Set when the pump itself raised. Callers then fail fast.
+        self.failed = False
+        self._on_closed = on_closed
+        self._on_failed = on_failed
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
@@ -58,7 +63,20 @@ class RealmExecutor(state.ExecutionState):
 
     def _drive(self):
         while not self._closed.is_set():
-            self._pump()
+            try:
+                self._pump()
+            except BaseException:
+                with self._submit_lock:
+                    self.failed = True
+                failed, self._on_failed = self._on_failed, None
+                if failed is not None:
+                    failed(self)
+                raise
+
+    def _check_admission(self):
+        if self.failed:
+            raise RuntimeError("realm executor failed")
+        super()._check_admission()
 
     def close(self, timeout=5):
         self._close_commands()
@@ -67,6 +85,10 @@ class RealmExecutor(state.ExecutionState):
             if self._thread.is_alive():
                 # A leaked owner thread keeps the isolate alive; say so.
                 logger.warning(f"{self._thread.name} did not exit within {timeout}s")
+        callback, self._on_closed = self._on_closed, None
+        self._on_failed = None
+        if callback is not None:
+            callback(self)
 
 
 __all__ = ["RealmExecutor"]

@@ -151,7 +151,7 @@ WEBGL2_PARAMETERS = (
     ("READ_BUFFER", 3074, 1029),
     ("TRANSFORM_FEEDBACK_ACTIVE", 36388, False),
     ("TRANSFORM_FEEDBACK_PAUSED", 36387, False),
-    ("UNIFORM_BUFFER_OFFSET_ALIGNMENT", 35380, 256),
+    ("UNIFORM_BUFFER_OFFSET_ALIGNMENT", 35380, 16),
     ("UNPACK_IMAGE_HEIGHT", 32878, 0),
     ("UNPACK_ROW_LENGTH", 3314, 0),
     ("UNPACK_SKIP_IMAGES", 32877, 0),
@@ -199,6 +199,10 @@ WEBGL1_EXTENSIONS = (
     ("OES_vertex_array_object", "OESVertexArrayObject"),
     ("WEBGL_blend_func_extended", "WebGLBlendFuncExtended"),
     ("WEBGL_color_buffer_float", "WebGLColorBufferFloat"),
+    ("WEBGL_compressed_texture_astc", "WebGLCompressedTextureASTC"),
+    ("WEBGL_compressed_texture_etc", "WebGLCompressedTextureETC"),
+    ("WEBGL_compressed_texture_etc1", "WebGLCompressedTextureETC1"),
+    ("WEBGL_compressed_texture_pvrtc", "WebGLCompressedTexturePVRTC"),
     ("WEBGL_compressed_texture_s3tc", "WebGLCompressedTextureS3TC"),
     ("WEBGL_compressed_texture_s3tc_srgb", "WebGLCompressedTextureS3TCsRGB"),
     ("WEBGL_debug_renderer_info", "WebGLDebugRendererInfo"),
@@ -232,9 +236,12 @@ WEBGL2_EXTENSIONS = (
     ("OES_sample_variables", "OESSampleVariables"),
     ("OES_shader_multisample_interpolation", "OESShaderMultisampleInterpolation"),
     ("OES_texture_float_linear", "OESTextureFloatLinear"),
-    ("OVR_multiview2", "OVRMultiview2"),
     ("WEBGL_blend_func_extended", "WebGLBlendFuncExtended"),
     ("WEBGL_clip_cull_distance", "WebGLClipCullDistance"),
+    ("WEBGL_compressed_texture_astc", "WebGLCompressedTextureASTC"),
+    ("WEBGL_compressed_texture_etc", "WebGLCompressedTextureETC"),
+    ("WEBGL_compressed_texture_etc1", "WebGLCompressedTextureETC1"),
+    ("WEBGL_compressed_texture_pvrtc", "WebGLCompressedTexturePVRTC"),
     ("WEBGL_compressed_texture_s3tc", "WebGLCompressedTextureS3TC"),
     ("WEBGL_compressed_texture_s3tc_srgb", "WebGLCompressedTextureS3TCsRGB"),
     ("WEBGL_debug_renderer_info", "WebGLDebugRendererInfo"),
@@ -243,6 +250,8 @@ WEBGL2_EXTENSIONS = (
     ("WEBGL_multi_draw", "WebGLMultiDraw"),
     ("WEBGL_polygon_mode", "WebGLPolygonMode"),
     ("WEBGL_provoking_vertex", "WebGLProvokingVertex"),
+    ("WEBGL_render_shared_exponent", "WebGLRenderSharedExponent"),
+    ("WEBGL_shader_pixel_local_storage", "WebGLShaderPixelLocalStorage"),
     ("WEBGL_stencil_texturing", "WebGLStencilTexturing"),
 )
 
@@ -321,12 +330,18 @@ BOUND_PARAMETERS = {
 
 
 ENUMS = (
-    ("INVALID_ENUM", 1280), ("NO_ERROR", 0), ("COMPILE_STATUS", 35713),
+    ("INVALID_ENUM", 1280), ("INVALID_VALUE", 1281), ("INVALID_OPERATION", 1282),
+    ("NO_ERROR", 0), ("COMPILE_STATUS", 35713),
     ("LINK_STATUS", 35714), ("VALIDATE_STATUS", 35715), ("DELETE_STATUS", 35712),
     ("SHADER_TYPE", 35663), ("ACTIVE_ATTRIBUTES", 35721), ("ACTIVE_UNIFORMS", 35718),
     ("ATTACHED_SHADERS", 35717), ("BUFFER_SIZE", 34660), ("BUFFER_USAGE", 34661),
     ("FRAMEBUFFER_COMPLETE", 36053), ("FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT", 36055),
     ("COLOR_WRITEMASK", 3107),
+    ("VERTEX_ATTRIB_ARRAY_ENABLED", 34338), ("VERTEX_ATTRIB_ARRAY_SIZE", 34339),
+    ("VERTEX_ATTRIB_ARRAY_STRIDE", 34340), ("VERTEX_ATTRIB_ARRAY_TYPE", 34341),
+    ("CURRENT_VERTEX_ATTRIB", 34342), ("VERTEX_ATTRIB_ARRAY_POINTER", 34373),
+    ("VERTEX_ATTRIB_ARRAY_NORMALIZED", 34922),
+    ("VERTEX_ATTRIB_ARRAY_BUFFER_BINDING", 34975),
 )
 
 

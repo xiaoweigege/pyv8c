@@ -22,15 +22,15 @@ enum FlagConstructor {
 // to the call as a key-name tuple rather than as a dictionary.
 static PyObject* constructor_window_keyword()
 {
-    static PyObject* cached = nullptr;
-    if (cached == nullptr)
-    {
+    // A function-local static is initialised once, so two threads cannot both create it.
+    static PyObject* const cached = [] {
         PyObject* name = PyUnicode_InternFromString("win");
         if (name == nullptr)
-            return nullptr;
-        cached = PyTuple_Pack(1, name);
+            return (PyObject*)nullptr;
+        PyObject* keyword = PyTuple_Pack(1, name);
         Py_DECREF((PyObject*)name);
-    }
+        return keyword;
+    }();
     return cached;
 }
 
@@ -47,12 +47,20 @@ static PyObject* resolve_receiver(const FunctionCallbackInfo<Value>& info)
     if (js_self->InternalFieldCount() != OBJECT_INTERNAL_FIELDS)
         return Py_None;
     IsolateState* isolate_state = runtime_manager.find_isolate(info.GetIsolate());
-    if (isolate_state == nullptr ||
-        js_self->GetInternalField(PYTHON_MAGIC_FIELD) !=
-            isolate_state->v8_string(V8StringId::PythonObjectMagic))
+    if (isolate_state == nullptr)
         return Py_None;
+    if (js_self->GetInternalField(PYTHON_MAGIC_FIELD) !=
+            isolate_state->v8_string(V8StringId::PythonObjectMagic)) {
+        if (!native_attach_host_facade(js_self, receiver_context))
+            return Py_None;
+        if (js_self->GetInternalField(PYTHON_MAGIC_FIELD) !=
+                isolate_state->v8_string(V8StringId::PythonObjectMagic))
+            return Py_None;
+    }
     return IsolateState::python_object(js_self);
 }
+
+PyObject* py_class_receiver(const FunctionCallbackInfo<Value>& info) { return resolve_receiver(info); }
 
 // An object read through this receiver belongs to the receiver's realm.
 static Local<Context> receiver_realm(const FunctionCallbackInfo<Value>& info,

@@ -1,18 +1,22 @@
 """Canvas context2d implementation."""
 
 import math
+import struct
 import re
 
 from pyv8c import pyv8
 from pyv8c._native import RasterCanvas
 
 from ....idl import interface
-from ....foundation.arguments import (MISSING, IdlArgumentError, boolean, dom_string,
-                                      is_nullish, missing_error, number, sequence)
+from ....foundation.arguments import (MISSING, IdlArgumentError, boolean, dictionary,
+                                      dom_string, is_nullish, missing_error, number, sequence)
 from ...page_errors import IndexSizeError, PageTypeError
-from .bitmap import ImageData, bitmap_source_image, raster_size_supported, signature_error
-from .colors import canvas_color, number_text, parse_color, serialize_color
+from .bitmap import (ImageData, bitmap_source_image, cpu_backed_image_source,
+                     raster_size_supported, signature_error)
+from .colors import (canvas_color, canvas_color_float, convert_rgba_space, number_text,
+                     parse_color, serialize_color)
 from .contexts import enum_error
+from .float_surface import Float16Surface
 from .gradient import CanvasGradient
 from .text import TextMetrics
 from ..path import Path as _CanvasPath
@@ -109,14 +113,48 @@ def _is_canvas_image_source(value):
 
 
 
+def _float32(value):
+    """Round to the float Skia and Blink keep glyph boxes in."""
+    return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def _next_float32(value):
+    bits = struct.unpack("I", struct.pack("f", value))[0]
+    bits += 1 if value >= 0 else -1
+    return struct.unpack("f", struct.pack("I", bits))[0]
+
+
+def _glyph_rect(left, top, right, bottom):
+    """Blink's ``gfx::BoundingRect`` for one glyph's path bounds.
+
+    A side whose extent does not survive the float subtraction is grown by one
+    float, as Blink does so the rectangle still contains the original edges.
+    """
+    left, right = min(left, right), max(left, right)
+    top, bottom = min(top, bottom), max(top, bottom)
+    width = _float32(right - left)
+    if _float32(left + width) != right:
+        width = _next_float32(width)
+    height = _float32(bottom - top)
+    if _float32(top + height) != bottom:
+        height = _next_float32(height)
+    return left, top, width, height
+
+
+def _glyph_advance_raw(advance):
+    """HarfBuzz's 16.16 advance from Skia's float width, as Blink sees it."""
+    return int(_float32(_float32(advance) * 65536.0))
+
+
 @interface('CanvasRenderingContext2D', None)
+
 class CanvasRenderingContext2D:
     #: Chrome's ``2d`` context also carries ``lineWidth``, ``globalAlpha``, ``miterLimit``,
     #: ``lineDashOffset``, ``imageSmoothingEnabled`` and the three ``shadow*``; the baseline is
     #: missing that mixin, and the engine rejects a declaration that contradicts it, so the fix
     #: is a regenerated document (``tools/extract_idl.py``, needs ``CHROMIUM_ROOT``).
 
-    def __init__(self, canvas):
+    def __init__(self, canvas, settings=None):
         self._canvas = canvas; self._fill = "#000000"; self._stroke = "#000000"; self._font = "10px sans-serif"
         self._baseline = "alphabetic"
         self._align = "start"
@@ -124,39 +162,76 @@ class CanvasRenderingContext2D:
         #: defaults are "butt" and "miter" and invalid assignments are ignored.
         self._line_cap = "butt"
         self._line_join = "miter"
+        self._line_width = 1.0
+        self._miter_limit = 10.0
+        self._line_dash_offset = 0.0
         #: The rest of the IDL-declared 2D state Chrome answers on a fresh context.
         self._direction = "inherit"
         self._smoothing_quality = "low"
+        self._image_smoothing = True
         self._line_dash = []
         self._path = _CanvasPath(); self._stack = []
         self._composite = "source-over"; self._filter = "none"
+        self._global_alpha = 1.0
         self._transform = _IDENTITY
         self._shadow = "rgba(0, 0, 0, 0)"
+        self._shadow_rgba = (0, 0, 0, 0)
+        self._shadow_blur = 0.0
+        self._shadow_offset_x = 0.0
+        self._shadow_offset_y = 0.0
         #: The options ``getContext('2d', ...)`` was given, for ``getContextAttributes``.
-        self._creation = {}
+        self._creation = dict(settings or {})
         width, height = canvas._width, canvas._height
-        self._surface = (RasterCanvas(width, height)
-                         if raster_size_supported(width, height) else None)
+        if raster_size_supported(width, height):
+            if self._color_type() == "float16":
+                self._surface = Float16Surface(width, height)
+            else:
+                self._surface = RasterCanvas(width, height)
+        else:
+            self._surface = None
 
-    def _brush(self, style, transform=_IDENTITY):
+    def _color_space(self):
+        return str(self._creation.get("colorSpace", "srgb"))
+
+    def _color_type(self):
+        return str(self._creation.get("colorType", "unorm8"))
+
+    def _image_data_settings(self, settings):
+        color_space, pixel_format = self._color_space(), "rgba-unorm8"
+        if settings is MISSING or is_nullish(settings):
+            return color_space, pixel_format
+        options = dictionary(settings)
+        if "colorSpace" in options:
+            value = str(dom_string(options["colorSpace"]))
+            if value not in ("srgb", "display-p3"):
+                raise enum_error(type(self).__name__, "getImageData", value,
+                                 "PredefinedColorSpace")
+            color_space = value
+        if "pixelFormat" in options:
+            value = str(dom_string(options["pixelFormat"]))
+            if value not in ("rgba-unorm8", "rgba-float16"):
+                raise enum_error(type(self).__name__, "getImageData", value,
+                                 "ImageDataPixelFormat")
+            pixel_format = value
+        return color_space, pixel_format
+
+    def _brush(self, style):
         if not isinstance(style, CanvasGradient):
-            return canvas_color(style), None
-        a, b, c, d, e, f = transform
-        determinant = a*d - b*c
-        if determinant == 0:
-            return (0, 0, 0, 0), None
-        inverse = (d/determinant, -b/determinant, -c/determinant, a/determinant,
-                   (c*f-d*e)/determinant, (b*e-a*f)/determinant)
-        matrix = _multiply_2d(inverse, style._transform)
-        return (0, 0, 0, 0), (style._coordinates, style._stops, matrix)
+            return canvas_color(style, self._color_space()), None
+        return (0, 0, 0, 0), (style._coordinates, style._stops, _IDENTITY)
 
     def _stroke_state(self):
-        return self._line_cap, self._line_join, self._line_dash
+        return (self._line_cap, self._line_join, self._line_dash,
+                self._line_width, self._miter_limit, self._line_dash_offset)
+
+    def _shadow_state(self):
+        if self._shadow_rgba[3] == 0:
+            return None
+        return (self._shadow_rgba, self._shadow_blur,
+                self._shadow_offset_x, self._shadow_offset_y)
 
     def _reset(self):
-        creation = self._creation
-        self.__init__(self._canvas)
-        self._creation = creation
+        self.__init__(self._canvas, self._creation)
     def get_canvas(self): return self._canvas
     def get_fillStyle(self): return self._fill
     def set_fillStyle(self, v): self._fill = v if isinstance(v, CanvasGradient) else str(v)
@@ -170,7 +245,9 @@ class CanvasRenderingContext2D:
             parts.append(style["font-style"])
         if style["font-weight"] != "400":
             parts.append("bold" if style["font-weight"] == "700" else style["font-weight"])
-        parts.append(style["font-size"])
+        # Chrome keeps the full-precision size for shaping and prints six significant digits.
+        size = float(str(style["font-size"])[:-2])
+        parts.append(f"{size:.6g}px")
         families = []
         for name in str(style["font-family"]).split(","):
             name = name.strip()
@@ -256,22 +333,22 @@ class CanvasRenderingContext2D:
         # Chrome serializes the weight it was given: ``900`` stays ``900``, ``bold`` is 700.
         numeric = next((int(word) for word in words
                         if word.isdigit() and 1 <= int(word) <= 1000), None)
-        # CSS prints an integral size without a fractional part: 14px, not 14.0px.
-        number = f"{size:.6f}".rstrip("0").rstrip(".") or "0"
         return {
-            "font-size": f"{number}px",
+            "font-size": f"{size:.17g}px",
             "font-family": ", ".join([name for name in families if name] or ["sans-serif"]),
             "font-weight": (str(numeric) if numeric is not None
                             else ("700" if "bold" in words or "bolder" in words else "400")),
             "font-style": "italic" if ("italic" in words or "oblique" in words) else "normal",
         }
 
-    def fn_getImageData(self, x=MISSING, y=MISSING, sw=MISSING, sh=MISSING, *_extra):
+    def fn_getImageData(self, x=MISSING, y=MISSING, sw=MISSING, sh=MISSING,
+                        settings=MISSING, *_extra):
         """The pixels of one rectangle, transparent black outside the canvas."""
         for position, value in enumerate((x, y, sw, sh)):
             if value is MISSING:
                 raise missing_error('CanvasRenderingContext2D', 'getImageData', 4, position,
                                     constructor=False)
+        color_space, pixel_format = self._image_data_settings(settings)
         left, top = int(math.floor(float(x))), int(math.floor(float(y)))
         width, height = int(float(sw)), int(float(sh))
         if width < 0 or height < 0:
@@ -279,12 +356,34 @@ class CanvasRenderingContext2D:
             raise IndexSizeError(
                 "Failed to execute 'getImageData' on 'CanvasRenderingContext2D':"
                 " The source width or height is negative.")
-        if (self._surface is None or left >= self._canvas._width or top >= self._canvas._height
-                or left + width <= 0 or top + height <= 0):
-            pixels = bytes(4 * width * height)
-        else:
+        inside = not (self._surface is None or left >= self._canvas._width
+                      or top >= self._canvas._height or left + width <= 0 or top + height <= 0)
+        if isinstance(self._surface, Float16Surface):
+            values = (self._surface.read(left, top, width, height) if inside
+                      else [0.0] * (4 * width * height))
+            values = convert_rgba_space(values, self._color_space(), color_space)
+            if pixel_format == "rgba-float16":
+                return ImageData(values, width, height, color_space=color_space,
+                                 pixel_format=pixel_format)
+            pixels = bytes(int(math.floor(max(0.0, min(1.0, value)) * 255 + 0.5))
+                           for value in values)
+            return ImageData(pixels, width, height, color_space=color_space,
+                             pixel_format=pixel_format)
+        if inside:
             pixels = self._surface.read(left, top, width, height)
-        return ImageData(pixels, width, height)
+        else:
+            pixels = bytes(4 * width * height)
+        if color_space != self._color_space():
+            values = convert_rgba_space([value / 255 for value in pixels],
+                                        self._color_space(), color_space)
+            pixels = bytes(int(math.floor(max(0.0, min(1.0, value)) * 255 + 0.5))
+                           for value in values)
+        if pixel_format == "rgba-float16":
+            values = [value / 255 for value in pixels]
+            return ImageData(values, width, height, color_space=color_space,
+                             pixel_format=pixel_format)
+        return ImageData(pixels, width, height, color_space=color_space,
+                         pixel_format=pixel_format)
 
     def fn_createImageData(self, width=MISSING, height=MISSING, *_extra):
         interface = 'CanvasRenderingContext2D'
@@ -325,7 +424,13 @@ class CanvasRenderingContext2D:
         if (right <= left or bottom <= top or x + right <= 0 or y + bottom <= 0
                 or x + left >= self._canvas._width or y + top >= self._canvas._height):
             return
-        pixels = bytes(int(data._data[index]) for index in range(4 * width * height))
+        if data._pixel_format == "rgba-float16":
+            pixels = [float(data._data[index]) for index in range(4 * width * height)]
+            if not isinstance(self._surface, Float16Surface):
+                pixels = bytes(int(math.floor(max(0.0, min(1.0, value)) * 255 + 0.5))
+                               for value in pixels)
+        else:
+            pixels = bytes(int(data._data[index]) for index in range(4 * width * height))
         self._surface.write((x + left, y + top), (width, height), pixels,
                             (left, top, right, bottom))
 
@@ -342,9 +447,17 @@ class CanvasRenderingContext2D:
             return
         left, right = sorted((x, x + width))
         top, bottom = sorted((y, y + height))
-        rgba, gradient = self._brush(style, self._transform)
+        if (isinstance(self._surface, Float16Surface)
+                and not isinstance(style, CanvasGradient)
+                and stroke is None and self._shadow_state() is None):
+            rgba = canvas_color_float(style, self._color_space())
+            self._surface.draw_solid_rect((left, top, right, bottom), self._transform,
+                                          rgba, blend, self._global_alpha)
+            return
+        rgba, gradient = self._brush(style)
         self._surface.draw_rect((left, top, right, bottom), self._transform,
-                                rgba, gradient, blend, stroke)
+                                rgba, gradient, blend, stroke,
+                                self._shadow_state(), self._global_alpha)
 
     def fn_fillRect(self, x=0, y=0, w=0, h=0, *_):
         self._draw_rectangle(x, y, w, h, self._fill, self._composite)
@@ -375,10 +488,10 @@ class CanvasRenderingContext2D:
             spans = run.face_spans or ((0, len(run.glyphs), run.faces[0]),)
             shaped = (pen, [(face, run.glyphs[start:end], positions[start:end])
                             for start, end, face in spans])
-        rgba, gradient = self._brush(style, self._transform)
+        rgba, gradient = self._brush(style)
         self._surface.draw_text(text, (x, y), self._transform, (str(path or ""), index, size),
                                 tuple(self._text_anchor()), rgba, gradient, self._composite,
-                                stroke, shaped)
+                                stroke, shaped, self._shadow_state(), self._global_alpha)
 
     def fn_fillText(self, text='', x=0, y=0, *_):
         self._draw_text(text, x, y, self._fill)
@@ -420,7 +533,14 @@ class CanvasRenderingContext2D:
             raise IndexSizeError(
                 f"Failed to execute 'arc' on '{type(self).__name__}':"
                 f" The radius provided ({number_text(r)}) is negative.")
-        self.fn_ellipse(x, y, r, r, 0, start, end, anticlockwise)
+        # Blink records a lone arc on an empty path as a PaintOp arc, not as
+        # the oval path built by ellipse().
+        try:
+            radius_float = struct.unpack('f', struct.pack('f', r))[0]
+        except OverflowError:
+            radius_float = math.inf
+        special_arc = not self._path.contours and radius_float >= 1.0
+        self._add_ellipse(x, y, r, r, 0, start, end, anticlockwise, special_arc)
     def fn_closePath(self, *_):
         """Close the last subpath; nothing at all when the path is empty."""
         self._path.close()
@@ -446,6 +566,8 @@ class CanvasRenderingContext2D:
                 raise IndexSizeError(
                     f"Failed to execute 'ellipse' on '{type(self).__name__}':"
                     f" The {axis}-axis radius provided ({number_text(radius)}) is negative.")
+        self._add_ellipse(x, y, rx, ry, rotation, start, end, anticlockwise, False)
+    def _add_ellipse(self, x, y, rx, ry, rotation, start, end, anticlockwise, special_arc):
         sweep = end - start
         if abs(sweep) >= math.tau:
             sweep = -math.tau if anticlockwise else math.tau
@@ -460,7 +582,12 @@ class CanvasRenderingContext2D:
         cosine, sine = math.cos(rotation), math.sin(rotation)
         u = (rx*(a*cosine + c*sine), rx*(b*cosine + d*sine))
         v = (ry*(-a*sine + c*cosine), ry*(-b*sine + d*cosine))
-        self._path.ellipse(center, u, v, start % math.tau, sweep)
+        if special_arc:
+            arc_op = (x, y, ry, start, end, bool(anticlockwise), tuple(self._transform))
+            self._path.ellipse(center, u, v, start % math.tau, sweep, None, arc_op)
+        else:
+            blink = (x, y, rx, ry, rotation, start, end, anticlockwise) + tuple(self._transform)
+            self._path.ellipse(center, u, v, start % math.tau, sweep, blink)
     def fn_isPointInPath(self, x=MISSING, y=MISSING, fillRule="nonzero", *_extra):
         """Test the current path in canvas coordinates, including implicit closes."""
         interface = type(self).__name__
@@ -475,7 +602,9 @@ class CanvasRenderingContext2D:
     def set_shadowColor(self, value):
         """A colour the parser refuses is ignored, leaving the state as it was."""
         color = parse_color(value)
-        if color is not None: self._shadow = serialize_color(color)
+        if color is not None:
+            self._shadow = serialize_color(color)
+            self._shadow_rgba = canvas_color(self._shadow)
     def fn_fill(self, *args):
         """Fill the current path; a path argument draws nothing here, as a stub one would."""
         interface = type(self).__name__
@@ -493,13 +622,15 @@ class CanvasRenderingContext2D:
         if self._surface is not None:
             rgba, gradient = self._brush(self._fill)
             self._surface.draw_verbs(self._path.fill_verbs(), rgba, gradient, self._composite,
-                                     None, rule == "evenodd")
+                                     None, rule == "evenodd",
+                                     self._shadow_state(), self._global_alpha, self._transform)
 
     def fn_stroke(self, *_):
         if self._surface is not None:
             rgba, gradient = self._brush(self._stroke)
-            self._surface.draw_path(list(self._path), rgba, gradient, self._composite,
-                                    self._stroke_state(), False)
+            self._surface.draw_verbs(self._path.stroke_verbs(), rgba, gradient,
+                                     self._composite, self._stroke_state(), False,
+                                     self._shadow_state(), self._global_alpha, self._transform)
 
     def fn_strokeRect(self, x=0, y=0, w=0, h=0, *_):
         self._draw_rectangle(x, y, w, h, self._stroke, self._composite, self._stroke_state())
@@ -513,7 +644,10 @@ class CanvasRenderingContext2D:
         sx, sy = float(x), float(y)
         if not (math.isfinite(sx) and math.isfinite(sy)): return
         a, b, c, d, e, f = self._transform
-        self._transform = (a * sx, b * sx, c * sy, d * sy, e, f)
+        transform = (a * sx, b * sx, c * sy, d * sy, e, f)
+        if transform != self._transform:
+            self._path.materialize_arc_op()
+            self._transform = transform
     def fn_translate(self, x=MISSING, y=MISSING, *_extra):
         for index, value in enumerate((x, y)):
             if value is MISSING:
@@ -527,8 +661,11 @@ class CanvasRenderingContext2D:
         angle = float(number(angle))
         if not math.isfinite(angle): return
         cosine, sine = math.cos(angle), math.sin(angle)
-        self._transform = _multiply_2d(self._transform,
-                                       (cosine, sine, -sine, cosine, 0, 0))
+        transform = _multiply_2d(self._transform,
+                                 (cosine, sine, -sine, cosine, 0, 0))
+        if transform != self._transform:
+            self._path.materialize_arc_op()
+            self._transform = transform
     def fn_transform(self, a=MISSING, b=MISSING, c=MISSING, d=MISSING,
                      e=MISSING, f=MISSING, *_extra):
         values = (a, b, c, d, e, f)
@@ -538,10 +675,15 @@ class CanvasRenderingContext2D:
                                     constructor=False)
         values = tuple(float(number(value)) for value in values)
         if all(math.isfinite(value) for value in values):
-            self._transform = _multiply_2d(self._transform, values)
+            transform = _multiply_2d(self._transform, values)
+            if transform != self._transform:
+                self._path.materialize_arc_op()
+                self._transform = transform
     def fn_setTransform(self, *args):
         if not args:
-            self._transform = _IDENTITY
+            if self._transform != _IDENTITY:
+                self._path.materialize_arc_op()
+                self._transform = _IDENTITY
             return
         if len(args) == 1:
             from ...dom.matrix import init_matrix_values
@@ -551,10 +693,13 @@ class CanvasRenderingContext2D:
             if len(args) < 6:
                 raise signature_error('CanvasRenderingContext2D', 'setTransform')
             values = tuple(float(number(value)) for value in args[:6])
-        if all(math.isfinite(value) for value in values):
+        if all(math.isfinite(value) for value in values) and values != self._transform:
+            self._path.materialize_arc_op()
             self._transform = values
     def fn_resetTransform(self, *_extra):
-        self._transform = _IDENTITY
+        if self._transform != _IDENTITY:
+            self._path.materialize_arc_op()
+            self._transform = _IDENTITY
     def fn_getTransform(self, *_extra):
         from ...dom.matrix import DOMMatrix
         return DOMMatrix(list(self._transform))
@@ -589,6 +734,12 @@ class CanvasRenderingContext2D:
             raise InvalidStateError(
                 f"Failed to execute 'drawImage' on '{interface}':"
                 " The image argument is a canvas element with a width or height of 0.")
+        if (type(source).__name__ == 'HTMLImageElement'
+                and getattr(source, '_image_complete', False)
+                and source._natural_size() == (0, 0)):
+            raise InvalidStateError(
+                f"Failed to execute 'drawImage' on '{interface}':"
+                " The HTMLImageElement provided is in the 'broken' state.")
         if self._surface is None:
             return
         image = bitmap_source_image(source)
@@ -604,19 +755,61 @@ class CanvasRenderingContext2D:
         if dh < 0: dy, dh = dy + dh, -dh
         if not (sw and sh and dw and dh):
             return
+        legacy_cpu = (bool(self._creation.get("willReadFrequently", False))
+                      and cpu_backed_image_source(source))
         self._surface.draw_image(image, (sx, sy, sx + sw, sy + sh),
-                                 (dx, dy, dx + dw, dy + dh), self._transform, self._composite)
+                                 (dx, dy, dx + dw, dy + dh), self._transform, self._composite,
+                                 self._image_smoothing, self._shadow_state(),
+                                 self._global_alpha, legacy_cpu)
 
     def fn_getContextAttributes(self, *_):
         """The settings ``getContext`` was given, under the dictionary's own defaults."""
         return {
             "alpha": bool(self._creation.get("alpha", True)),
             "desynchronized": bool(self._creation.get("desynchronized", False)),
-            "colorSpace": str(self._creation.get("colorSpace", "srgb")),
-            "colorType": "unorm8",
+            "colorSpace": self._color_space(),
+            "colorType": self._color_type(),
             "toneMapping": {"mode": "standard"},
             "willReadFrequently": bool(self._creation.get("willReadFrequently", False)),
         }
+    def get_globalAlpha(self): return self._global_alpha
+    def set_globalAlpha(self, value):
+        value = float(number(value))
+        if math.isfinite(value) and 0.0 <= value <= 1.0:
+            self._global_alpha = value
+    def get_imageSmoothingEnabled(self): return self._image_smoothing
+    def set_imageSmoothingEnabled(self, value):
+        self._image_smoothing = bool(boolean(value))
+    def get_lineWidth(self): return self._line_width
+    def set_lineWidth(self, value):
+        value = float(number(value))
+        if math.isfinite(value) and value > 0.0:
+            self._line_width = value
+    def get_miterLimit(self): return self._miter_limit
+    def set_miterLimit(self, value):
+        value = float(number(value))
+        if math.isfinite(value) and value > 0.0:
+            self._miter_limit = value
+    def get_lineDashOffset(self): return self._line_dash_offset
+    def set_lineDashOffset(self, value):
+        value = float(number(value))
+        if math.isfinite(value):
+            self._line_dash_offset = value
+    def get_shadowBlur(self): return self._shadow_blur
+    def set_shadowBlur(self, value):
+        value = float(number(value))
+        if math.isfinite(value) and value >= 0.0:
+            self._shadow_blur = value
+    def get_shadowOffsetX(self): return self._shadow_offset_x
+    def set_shadowOffsetX(self, value):
+        value = float(number(value))
+        if math.isfinite(value):
+            self._shadow_offset_x = value
+    def get_shadowOffsetY(self): return self._shadow_offset_y
+    def set_shadowOffsetY(self, value):
+        value = float(number(value))
+        if math.isfinite(value):
+            self._shadow_offset_y = value
     def get_globalCompositeOperation(self): return self._composite
     def set_globalCompositeOperation(self, value):
         """A name outside the two lists is ignored, leaving the state as it was."""
@@ -636,31 +829,83 @@ class CanvasRenderingContext2D:
 
         ``actualBoundingBox`` is the glyph ink counted from the origin, leftwards on the left
         as the spec counts it, and ``fontBoundingBox`` the face's own ascent and descent.
+        Glyph boxes, the pen and the run's union follow Blink's float32 arithmetic, so the
+        last bit matches what a page reads from Chrome.
         """
         from ...dom import font_measurement
+        from ....foundation import text as text_engine
         boxes = {}
         found = font_measurement._font_metrics(style, environment)
         if found is not None:
             boxes["font_ascent"] = found.ascent
             boxes["font_descent"] = found.descent
+            boxes["hanging"] = text_engine.hanging_baseline(found.ascent)
+            boxes["ideographic"] = (found.ideographic_baseline
+                                    if found.ideographic_baseline is not None
+                                    else -found.descent)
         run, _record = font_measurement._shaped(text, style, environment)
         if run is None or not text:
             return boxes
-        left = right = top = bottom = 0.0
-        pen = 0.0
-        for advance, (offset_x, offset_y), extent in zip(run.advances, run.offsets, run.extents):
-            bearing_x, bearing_y, width, height = extent
-            glyph_left = pen + offset_x + bearing_x
-            glyph_top = bearing_y + offset_y
-            left = min(left, glyph_left)
-            right = max(right, glyph_left + width)
-            top = max(top, glyph_top)
-            bottom = min(bottom, glyph_top + height)
-            pen += advance
-        boxes.update({"actual_left": -left, "actual_right": right,
-                      "actual_ascent": top, "actual_descent": -bottom})
-        return boxes
+        size = font_measurement._font_size(style)
+        faces = getattr(run, "faces", ())
+        spans = getattr(run, "face_spans", ())
+        glyphs = getattr(run, "glyphs", ())
 
+        def face_for(index):
+            if not faces:
+                return None
+            if not spans:
+                return faces[0]
+            for start, end, face in spans:
+                if start <= index < end:
+                    return face
+            return faces[0]
+
+        min_x = max_x = min_y = max_y = 0.0
+        have_ink = False
+        pen_raw = 0
+        for index, (advance, (offset_x, offset_y), extent) in enumerate(
+                zip(run.advances, run.offsets, run.extents)):
+            face = face_for(index)
+            if face is not None and index < len(glyphs) and glyphs[index]:
+                bitmap = text_engine.bitmap_glyph_extent(
+                    face[0], face[1], size, glyphs[index], advance)
+                if bitmap is not None:
+                    extent = bitmap
+            bearing_x, bearing_y, width, height = extent
+            if width and height:
+                left = _float32(bearing_x)
+                top = _float32(-bearing_y)
+                right = _float32(bearing_x + width)
+                bottom = _float32(-(bearing_y + height))
+                left, top, width, height = _glyph_rect(left, top, right, bottom)
+                x = _float32(left + _float32(pen_raw / 65536.0))
+                x = _float32(x + _float32(offset_x))
+                y = _float32(top - _float32(offset_y))
+                right_edge = _float32(x + width)
+                bottom_edge = _float32(y + height)
+                if not have_ink:
+                    min_x, max_x, min_y, max_y = x, right_edge, y, bottom_edge
+                    have_ink = True
+                else:
+                    min_x = min(min_x, x)
+                    max_x = max(max_x, right_edge)
+                    min_y = min(min_y, y)
+                    max_y = max(max_y, bottom_edge)
+            pen_raw += _glyph_advance_raw(advance)
+        if not have_ink:
+            boxes.update({"actual_left": 0.0, "actual_right": 0.0,
+                          "actual_ascent": 0.0, "actual_descent": 0.0})
+            return boxes
+        run_width = _float32(max_x - min_x)
+        run_height = _float32(max_y - min_y)
+        boxes.update({
+            "actual_left": _float32(-min_x),
+            "actual_right": _float32(min_x + run_width),
+            "actual_ascent": _float32(-min_y),
+            "actual_descent": _float32(min_y + run_height),
+        })
+        return boxes
     def fn_measureText(self, text='', *_):
         """A run's width and boxes, from the face and the shaping a box measures with."""
         text = str(text)
@@ -669,20 +914,34 @@ class CanvasRenderingContext2D:
         from ....foundation.environment import environment_of
         environment = environment_of(getattr(self._canvas, "_services", None))
         run, _ = font_measurement._shaped(text, style, environment)
-        width = (sum(math.trunc(advance * 65536) / 65536 for advance in run.advances)
-                 if run is not None else font_measurement.text_width(text, style, environment))
+        if run is not None:
+            advance = 0
+            for value in run.advances:
+                advance += _glyph_advance_raw(value)
+            width = _float32(_float32(max(advance, 0)) / 65536.0)
+        else:
+            width = _float32(font_measurement.text_width(text, style, environment))
         return TextMetrics(width, **self._text_boxes(text, style, environment))
     def fn_save(self, *_):
         self._stack.append((self._fill, self._stroke, self._font, self._baseline,
                             self._composite, self._filter, self._transform, self._shadow,
                             self._line_cap, self._line_join, self._direction,
-                            self._smoothing_quality, list(self._line_dash)))
+                            self._smoothing_quality, list(self._line_dash),
+                            self._line_width, self._miter_limit, self._line_dash_offset,
+                            self._image_smoothing, self._global_alpha, self._shadow_rgba,
+                            self._shadow_blur, self._shadow_offset_x, self._shadow_offset_y))
     def fn_restore(self, *_):
         if self._stack:
+            saved = self._stack.pop()
+            if saved[6] != self._transform:
+                self._path.materialize_arc_op()
             (self._fill, self._stroke, self._font, self._baseline,
              self._composite, self._filter, self._transform, self._shadow,
              self._line_cap, self._line_join, self._direction,
-             self._smoothing_quality, self._line_dash) = self._stack.pop()
+             self._smoothing_quality, self._line_dash,
+             self._line_width, self._miter_limit, self._line_dash_offset,
+             self._image_smoothing, self._global_alpha, self._shadow_rgba,
+             self._shadow_blur, self._shadow_offset_x, self._shadow_offset_y) = saved
 
     def _gradient(self, kind, values):
         interface = type(self).__name__
@@ -700,7 +959,7 @@ class CanvasRenderingContext2D:
                     radius = 'r0' if index == 2 else 'r1'
                     raise IndexSizeError(f"Failed to execute '{member}' on '{interface}': "
                                          f"The {radius} provided is less than 0.")
-        return CanvasGradient(values, self._transform)
+        return CanvasGradient(values)
 
     def fn_createLinearGradient(self, x0=MISSING, y0=MISSING, x1=MISSING, y1=MISSING, *_extra):
         return self._gradient('linear', (x0, y0, x1, y1))

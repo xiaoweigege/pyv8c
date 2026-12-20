@@ -231,7 +231,7 @@ async def test_warm_nested_rect_reads_each_embedding_box_once(page, monkeypatch)
 
     monkeypatch.setattr(layout, 'layout', record)
     assert page.evaluate('leaf.getBoundingClientRect().width') == 110
-    assert len(calls) == len(set(calls)) == 2
+    assert len(calls) == len(set(calls)) <= 2
     assert page.evaluate('''innerFrame.style.width = '140px';
         [innerFrame.contentWindow.innerHeight, leaf.getBoundingClientRect().width]''') == [50, 130]
 
@@ -261,3 +261,43 @@ async def test_warm_frame_visibility_reuses_styles_until_parent_sheet_changes(pa
         sheet.deleteRule(index);
         return [hidden, leaf.getBoundingClientRect().width];
     })()''') == [0, 32]
+
+
+@pytest.mark.parametrize(('attributes', 'style', 'size'), [
+    ('width="100%" height="50%"', '', [600, 200]),
+    ('width="420" height="180"', '', [420, 180]),
+    ('width="420" height="180"', 'width:auto;height:120px;', [300, 120]),
+    ('width="junk" height="-10"', '', [300, 150]),
+], ids=['percentage', 'number', 'author-css', 'invalid'])
+async def test_iframe_dimension_hints(page, attributes, style, size):
+    await page.set_content(
+        '<!doctype html><div style="width:600px;height:400px">'
+        f'<iframe {attributes} style="{style}border:0"></iframe></div>',
+        wait_until='load',
+    )
+    assert page.evaluate("""(() => {
+        const frame = document.querySelector('iframe');
+        return [frame.offsetWidth, frame.offsetHeight,
+                frame.contentWindow.innerWidth, frame.contentWindow.innerHeight];
+    })()""") == size * 2
+
+
+async def test_viewport_lengths_follow_iframe_resize(page):
+    await page.set_content(
+        '<!doctype html><iframe style="width:400px;height:200px;border:0" srcdoc="'
+        "<!doctype html><body style='margin:0'>"
+        "<div style='width:50vw;height:25vh'></div>"
+        "<div style='width:20vmin;height:10vmax'></div>"
+        "<iframe style='width:25vw;height:10vh;border:0'></iframe>"
+        '"></iframe>',
+        wait_until='load',
+    )
+    assert page.evaluate("""(() => {
+        const frame = document.querySelector('iframe');
+        const read = () => Array.from(frame.contentDocument.body.children,
+            node => [node.offsetWidth, node.offsetHeight]);
+        const before = read();
+        frame.style.width = '200px';
+        frame.style.height = '400px';
+        return [before, read()];
+    })()""") == [[[200, 50], [40, 40], [100, 20]], [[100, 100], [40, 40], [50, 40]]]

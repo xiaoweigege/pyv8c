@@ -180,10 +180,15 @@ class History:
         state = self._entries[self._index][1]
         return pyv8.Null if state is None else state
     def _url(self, value): return urljoin(self._services.realm_services.url, str(value))
-    def _validate_target(self, url):
-        from ...foundation.urls import same_origin
-        target = self._url(url) if url is not None else self._services.realm_services.url
-        if not same_origin(self._services.realm_services.url, target): raise SecurityError("A history state URL must be same-origin")
+    def _validate_target(self, method, url):
+        from ...foundation.urls import same_origin, serialize_origin
+        current = self._services.realm_services.url
+        target = self._url(url) if url is not None else current
+        if not same_origin(current, target):
+            origin = serialize_origin(self._services.realm_services.origin)
+            raise SecurityError(
+                f"Failed to execute '{method}' on 'History': A history state object with URL "
+                f"'{target}' cannot be created in a document with origin '{origin}' and URL '{current}'.")
         return target
     def fn_pushState(self, state=MISSING, unused=MISSING, url=None, *_extra):
         if state is MISSING:
@@ -194,7 +199,7 @@ class History:
         if url is pyv8.Undefined:
             url = None
         url = None if is_nullish(url) else usv_string(url)
-        target = self._validate_target(url)
+        target = self._validate_target('pushState', url)
         self._entries = self._entries[:self._index + 1] + [(target, state)]; self._index += 1; self._services.document_services.window.location.href = target
     def fn_replaceState(self, state=MISSING, unused=MISSING, url=None, *_extra):
         if state is MISSING:
@@ -205,7 +210,7 @@ class History:
         if url is pyv8.Undefined:
             url = None
         url = None if is_nullish(url) else usv_string(url)
-        target = self._validate_target(url)
+        target = self._validate_target('replaceState', url)
         self._entries[self._index] = (target, state); self._services.document_services.window.location.href = target
     def push_same_document(self, url, state=None):
         """Record a same-document entry without resolving the URL again."""

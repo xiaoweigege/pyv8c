@@ -1,4 +1,5 @@
 """The DOM Element interface shared by HTML, SVG and MathML."""
+import math
 from html import escape
 
 from pyv8c import pyv8
@@ -6,7 +7,7 @@ from pyv8c import pyv8
 from ...idl import interface
 from ...foundation.arguments import MISSING, boolean, dictionary, dom_string, interface_value, is_nullish, missing_error
 from ..page_errors import (
-    InvalidCharacterError, NotFoundError, NotSupportedError, PageTypeError, dom_exception,
+    InvalidCharacterError, NotFoundError, NotSupportedError, PageTypeError, dom_exception,
 )
 from .character_data import Text
 from .collections import (
@@ -27,6 +28,11 @@ from .utils import _VALID_NAME_RE, XHTML_NAMESPACE
 
 #: ``insertAdjacent*`` positions, in the order Chromium validates them.
 _ADJACENT_POSITIONS = ("beforebegin", "afterbegin", "beforeend", "afterend")
+
+#: Inline elements that still own a box for percentage-based computed origins.
+_REPLACED_ELEMENTS = frozenset({
+    "img", "input", "canvas", "video", "iframe", "embed", "object", "select",
+})
 
 
 def _ascii_upper(value):
@@ -56,6 +62,8 @@ class _AttributeMap(dict):
         self._owner = owner
 
     def _changed(self, key):
+        if key == "style":
+            self._owner.__dict__.pop("_inline_exact_declarations", None)
         affects_stylesheet = (self._owner.localName in ("style", "link")
                               and key in ("rel", "href", "media", "disabled"))
         self._owner._invalidate_layout(style_attribute_edit=not affects_stylesheet)
@@ -232,7 +240,19 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         if name not in self._SHADOW_HOSTS and "-" not in name:
             raise NotSupportedError("Failed to execute 'attachShadow' on 'Element': This"
                                     " element does not support attachShadow")
-        root = self._shadow_root = ShadowRoot(mode, self, services=self._services)
+        slot_assignment = options.get("slotAssignment", "named")
+        slot_assignment = "named" if is_nullish(slot_assignment) else str(dom_string(slot_assignment))
+        if slot_assignment not in ("named", "manual"):
+            raise PageTypeError("Failed to execute 'attachShadow' on 'Element': Failed to"
+                              " read the 'slotAssignment' property from 'ShadowRootInit': The"
+                              f" provided value '{slot_assignment}' is not a valid enum value"
+                              " of type SlotAssignmentMode.")
+        root = self._shadow_root = ShadowRoot(
+            mode, self, services=self._services,
+            delegates_focus=boolean(options.get("delegatesFocus", False)),
+            slot_assignment=slot_assignment,
+            clonable=boolean(options.get("clonable", False)),
+            serializable=boolean(options.get("serializable", False)))
         self._invalidate_layout()
         return root
 
@@ -314,7 +334,10 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
     def set_part(self, value):
         # PutForwards, so an assignment lands on the token list's own value.
         self.get_part().set_value(dom_string(value))
-    def get_assignedSlot(self): return pyv8.Null
+    def get_assignedSlot(self):
+        from .flat_tree import assigned_slot
+        slot = assigned_slot(self)
+        return pyv8.Null if slot is None else slot
     # Nothing here scrolls and nothing lays a border out, so the four read as a page
     # reads them on an element that is not rendered: Chrome answers 0 for each.
     def get_scrollTop(self): return 0
@@ -345,6 +368,56 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         value = getattr(self, "_attributes_view", None)
         if value is None: value = self._attributes_view = NamedNodeMap(self)
         return value
+    @staticmethod
+    def _pixel_round(value):
+        return math.floor(value + 0.5)
+    def _layout_style(self):
+        from .layout import layout_snapshot
+        return layout_snapshot(self.ownerDocument)[1].get(self)
+    def _computed_layout_override(self, name, computed):
+        from .layout import layout_snapshot
+        from ..css.values import resolve_transform_origin
+        boxes, _ = layout_snapshot(self.ownerDocument)
+        box = boxes.get(self)
+        if name in ('transform-origin', 'perspective-origin'):
+            display = computed.get('display')
+            if display == 'none':
+                box = None
+            elif display == 'inline' and self.localName not in _REPLACED_ELEMENTS:
+                # Blink gives a non-replaced inline box no transform reference box.
+                return resolve_transform_origin(computed.get(name), 0.0, 0.0)
+            return resolve_transform_origin(
+                computed.get(name),
+                box.width if box is not None else None,
+                box.height if box is not None else None)
+        if (box is not None and computed.get('position') in ('absolute', 'fixed')
+                and computed.get(name) in (None, '', 'auto')):
+            parent = boxes.offset_parent(self)
+            containing = boxes.get(parent) if parent is not None else None
+            left = containing.padding_box_left if containing is not None else 0.0
+            top = containing.padding_box_top if containing is not None else 0.0
+            used = (box.left - box.margin.get('left', 0.0) - left if name == 'left'
+                    else box.top - box.margin.get('top', 0.0) - top)
+            if abs(used) < 1e-12:
+                used = 0.0
+            return f'{format(used, ".6g")}px'
+        return None
+    def _is_table_box(self):
+        style = self._layout_style()
+        return style is not None and style.get('display') == 'table'
+    def _table_overflow(self, box):
+        from .layout import layout_snapshot
+        boxes, _ = layout_snapshot(self.ownerDocument)
+        right = bottom = 0.0
+        stack = list(getattr(self, '_children', ()))
+        while stack:
+            node = stack.pop()
+            child = boxes.get(node)
+            if child is not None:
+                right = max(right, child.left + child.width - box.left)
+                bottom = max(bottom, child.top + child.height - box.top)
+            stack.extend(getattr(node, '_children', ()) or ())
+        return right, bottom
     def get_clientWidth(self):
         from .layout import document_has_layout, layout
         document = self.ownerDocument
@@ -354,6 +427,8 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
                 and document.get_documentElement() is self):
             return document.get_defaultView().get_innerWidth()
         box = layout(self)
+        if self._is_table_box():
+            return self._pixel_round(box.width)
         width = box.padding_box_width
         # Chromium exposes the editable viewport, excluding padding, for text
         # input controls. Other elements include padding in their client width.
@@ -361,7 +436,7 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
                 getattr(self, 'get_type', lambda: '')() in
                 ('text', 'search', 'password', 'tel', 'url', 'email', 'number')):
             width = max(0.0, width - box.padding.get('left', 0.0) - box.padding.get('right', 0.0))
-        return int(round(width))
+        return self._pixel_round(width)
     def get_clientHeight(self):
         from .layout import document_has_layout, layout
         document = self.ownerDocument
@@ -370,18 +445,29 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         if (self.localName == 'html' and self.isConnected and document is not None
                 and document.get_documentElement() is self):
             return document.get_defaultView().get_innerHeight()
-        return int(round(layout(self).padding_box_height))
+        box = layout(self)
+        if self._is_table_box():
+            return self._pixel_round(box.height)
+        return self._pixel_round(box.padding_box_height)
     def get_scrollWidth(self):
         """Everything inside the box, overflow included, never less than the client box."""
         from .layout import layout
         box = layout(self)
-        inside = box.overflow_right - box.border.get("left", 0.0) - box.border.get("right", 0.0)
-        return max(int(round(box.padding_box_width)), int(round(inside)))
+        if self._is_table_box():
+            right, _ = self._table_overflow(box)
+            inside = right - box.border.get("left", 0.0)
+        else:
+            inside = box.overflow_right - box.border.get("left", 0.0) - box.border.get("right", 0.0)
+        return max(self._pixel_round(box.padding_box_width), self._pixel_round(inside))
     def get_scrollHeight(self):
         from .layout import layout
         box = layout(self)
-        inside = box.overflow_bottom - box.border.get("top", 0.0) - box.border.get("bottom", 0.0)
-        return max(int(round(box.padding_box_height)), int(round(inside)))
+        if self._is_table_box():
+            _, bottom = self._table_overflow(box)
+            inside = bottom - box.border.get("top", 0.0)
+        else:
+            inside = box.overflow_bottom - box.border.get("top", 0.0) - box.border.get("bottom", 0.0)
+        return max(self._pixel_round(box.padding_box_height), self._pixel_round(inside))
     def _client_rect(self):
         from pyv8c.web.dom.layout import layout_snapshot
 
@@ -391,6 +477,8 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
     def fn_getBoundingClientRect(self, *_extra):
         rect = self._client_rect()
         return DOMRect() if rect is None else DOMRect(*rect)
+
+    fn_getBoundingClientRect.__v8_native__ = "client_rect"
 
     def fn_getAttribute(self, name=MISSING, *_extra):
         if name is MISSING:
@@ -480,6 +568,8 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         written = str(value)
         if previous != written:
             attributes[lowered] = written
+        if lowered == "style":
+            self.__dict__.pop("_inline_exact_declarations", None)
         record_mutation(self, "attributes", attribute_name=lowered,
                         old_value=previous)
         self._attribute_changed_here(lowered, previous, written)
@@ -608,10 +698,15 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         position = dom_string(position)
         html = dom_string(html)
         where = self._adjacent_position('insertAdjacentHTML', position)
+        if where in ("afterbegin", "beforeend"):
+            context = self
+        else:
+            parent = self.parentNode
+            context = parent if isinstance(parent, Element) else self
         document = self._services.document_services.document
         fragment = DocumentFragment(services=self._services)
-        document._parse_fragment(str(html), fragment)
-        self._insert_adjacent(where, list(fragment._children))
+        document._parse_fragment(str(html), fragment, context=context)
+        self._insert_adjacent(position, list(fragment._children))
     def fn_webkitMatchesSelector(self, selector=MISSING, *_extra):
         return self._matches(selector, 'webkitMatchesSelector')
     def fn_querySelector(self, selector=MISSING, *_extra):
@@ -729,8 +824,16 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
         if getattr(type(self), '__v8_idl_stub__', False):
             clone = type(self).__new__(type(self))
             Element.__init__(clone, self.nodeName, **options)
-            return clone
-        return type(self)(self.nodeName, **options)
+        else:
+            clone = type(self)(self.nodeName, **options)
+        # Cloning copies the CSSOM declarations themselves, not just the serialized
+        # attribute text, so values that lose precision when serialized stay exact.
+        text = str(self.attributes.get("style", ""))
+        for field in ("_inline_exact_declarations", "_inline_math_values"):
+            cached = self.__dict__.get(field)
+            if cached is not None and cached[0] == text:
+                setattr(clone, field, cached)
+        return clone
 
 
     # A click runs the behavior of the nearest ancestor that has one (see

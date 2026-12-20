@@ -44,3 +44,6 @@ pyv8c/idls/*.pyv8ccache
 tools/fonts-baseline.json
 tools/text-layout-baseline.json
 benchmarks/perf_baseline.json
+
+# Local Claude Code project configuration
+.claude/

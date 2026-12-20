@@ -6,6 +6,8 @@ rest of the profile is read from; a different build answers with its own list.
 
 import base64
 import os
+import random
+import uuid
 
 from pyv8c import pyv8
 from ...idl import interface
@@ -15,6 +17,7 @@ from ...foundation.environment import environment_of
 from ..page_errors import InvalidStateError, PageTypeError, dom_exception
 from ..page_errors import js_error_value
 from .utils import promise_receiver_error
+from .webrtc_sdp import BODIES
 from ..dom.events import (Event, EventTarget, _install_handler_slots,
                           event_constructor_arguments, event_init)
 
@@ -51,8 +54,8 @@ VIDEO_CODECS = (
     ("video/AV1", 90000, None, "level-idx=5;profile=0;tier=0"),
     ("video/AV1", 90000, None, "level-idx=5;profile=1;tier=0"),
     *_h264("64001f"),
-    ("video/H265", 90000, None, "level-id=150;profile-id=1;tier-flag=0;tx-mode=SRST"),
-    ("video/H265", 90000, None, "level-id=150;profile-id=2;tier-flag=0;tx-mode=SRST"),
+    ("video/H265", 90000, None, "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST"),
+    ("video/H265", 90000, None, "level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST"),
     ("video/red", 90000, None, ""),
     ("video/ulpfec", 90000, None, ""),
     ("video/flexfec-03", 90000, None, "repair-window=10000000"),
@@ -155,21 +158,40 @@ def _invalid_peer_receiver(method):
     return promise
 
 
-_HOST_PRIORITY = 2122262783
-_SRFLX_PRIORITY = 1686052607
+_HOST_PRIORITIES = (2113937151, 2113942271)
+_SRFLX_PRIORITY = 1677729535
 _HOST_PORT = 49152
 _REFLEXIVE_FALLBACK = "0.0.0.0"
+_NETWORK_COST = 999
 
 
-def _host_candidate_line(address):
-    """One host UDP candidate. The address is not wrapped in brackets, IPv6 included."""
-    return f"candidate:1 1 udp {_HOST_PRIORITY} {address} {_HOST_PORT} typ host"
+def _ice_ufrag():
+    """A fresh 4-letter ICE username fragment, as Chrome draws one per connection."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(random.choice(alphabet) for _ in range(4))
 
 
-def _srflx_candidate_line(address):
+def _foundation():
+    return random.randint(1, 4294967295)
+
+
+def _candidate_suffix(ufrag):
+    return " generation 0" + (f" ufrag {ufrag}" if ufrag else "") + f" network-cost {_NETWORK_COST}"
+
+
+def _host_candidate_line(address, foundation=None, priority=_HOST_PRIORITIES[0],
+                         port=_HOST_PORT, ufrag=""):
+    """One host UDP candidate with Chrome's generation, ufrag and network cost suffixes."""
+    foundation = _foundation() if foundation is None else foundation
+    return (f"candidate:{foundation} 1 udp {priority} {address} {port} typ host"
+            + _candidate_suffix(ufrag))
+
+
+def _srflx_candidate_line(address, foundation=None, port=_HOST_PORT, ufrag=""):
     """One reflexive candidate. The address is ``webrtc.ip``."""
-    return (f"candidate:2 1 udp {_SRFLX_PRIORITY} {address} {_HOST_PORT} "
-            f"typ srflx raddr {_REFLEXIVE_FALLBACK} rport 0")
+    foundation = _foundation() if foundation is None else foundation
+    return (f"candidate:{foundation} 1 udp {_SRFLX_PRIORITY} {address} {port} "
+            f"typ srflx raddr {_REFLEXIVE_FALLBACK} rport 0" + _candidate_suffix(ufrag))
 
 
 def _optional_candidate_text(value):
@@ -195,8 +217,8 @@ def _configured_webrtc_ip(services):
     return None
 
 
-def _offer_sdp():
-    """The description Chrome writes for a connection with one data channel.
+def _offer_sdp(ufrag=None, pwd=None, kinds=("application",)):
+    """The offer Chrome writes for the given media sections.
 
     A browser without a transport still describes the session it would offer. The lines
     are that description; the per-session parts -- the origin number, the ICE
@@ -204,28 +226,23 @@ def _offer_sdp():
     Nothing behind them can complete a negotiation.
     """
     fingerprint = ":".join(f"{byte:02X}" for byte in os.urandom(32))
-    ufrag = base64.b64encode(os.urandom(3)).decode()
-    pwd = base64.b64encode(os.urandom(18)).decode()
+    ufrag = _ice_ufrag() if ufrag is None else ufrag
+    pwd = base64.b64encode(os.urandom(18)).decode() if pwd is None else pwd
     origin = int.from_bytes(os.urandom(8), "big") >> 1
-    return "\r\n".join((
+    lines = [
         "v=0",
         f"o=- {origin} 2 IN IP4 127.0.0.1",
         "s=-",
         "t=0 0",
-        "a=group:BUNDLE 0",
-        "a=extmap-allow-mixed",
-        "a=msid-semantic: WMS",
-        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
-        "c=IN IP4 0.0.0.0",
-        f"a=ice-ufrag:{ufrag}",
-        f"a=ice-pwd:{pwd}",
-        "a=ice-options:trickle",
-        f"a=fingerprint:sha-256 {fingerprint}",
-        "a=setup:actpass",
-        "a=mid:0",
-        "a=sctp-port:5000",
-        "a=max-message-size:262144",
-    )) + "\r\n"
+    ]
+    if kinds:
+        lines.append("a=group:BUNDLE " + " ".join(str(i) for i in range(len(kinds))))
+    lines.append("a=extmap-allow-mixed")
+    lines.append("a=msid-semantic: WMS")
+    for mid, kind in enumerate(kinds):
+        lines.extend(line.format(ufrag=ufrag, pwd=pwd, fingerprint=fingerprint, mid=mid)
+                     for line in BODIES[kind])
+    return "\r\n".join(lines) + "\r\n"
 
 
 @interface('RTCIceCandidate', None)
@@ -237,12 +254,29 @@ class RTCIceCandidate:
             else dictionary(candidate_init)
         candidate = options.get("candidate")
         self._candidate = "" if is_nullish(candidate) else str(dom_string(candidate))
+        parsed = _parse_candidate(self._candidate)
         self._sdp_mid = _optional_candidate_text(options.get("sdpMid"))
         self._sdp_m_line_index = _optional_candidate_int(options.get("sdpMLineIndex"))
-        self._address = _optional_candidate_text(options.get("address"))
-        self._port = _optional_candidate_int(options.get("port"))
-        self._protocol = _optional_candidate_text(options.get("protocol"))
-        self._type = _optional_candidate_text(options.get("type"))
+        self._address = (_optional_candidate_text(options.get("address"))
+                         if "address" in options else parsed.get("address"))
+        self._port = (_optional_candidate_int(options.get("port"))
+                      if "port" in options else parsed.get("port"))
+        self._protocol = (_optional_candidate_text(options.get("protocol"))
+                          if "protocol" in options else parsed.get("protocol"))
+        self._type = (_optional_candidate_text(options.get("type"))
+                      if "type" in options else parsed.get("type"))
+        self._foundation = (_optional_candidate_text(options.get("foundation"))
+                            if "foundation" in options else parsed.get("foundation"))
+        self._priority = (_optional_candidate_int(options.get("priority"))
+                          if "priority" in options else parsed.get("priority"))
+        self._component = (_optional_candidate_text(options.get("component"))
+                           if "component" in options else parsed.get("component"))
+        self._related_address = (_optional_candidate_text(options.get("relatedAddress"))
+                                 if "relatedAddress" in options else parsed.get("relatedAddress"))
+        self._related_port = (_optional_candidate_int(options.get("relatedPort"))
+                              if "relatedPort" in options else parsed.get("relatedPort"))
+        self._username_fragment = (_optional_candidate_text(options.get("usernameFragment"))
+                                   if "usernameFragment" in options else parsed.get("usernameFragment"))
 
     def get_candidate(self):
         return self._candidate
@@ -265,36 +299,136 @@ class RTCIceCandidate:
     def get_type(self):
         return pyv8.Null if self._type is None else self._type
 
+    def get_foundation(self):
+        return pyv8.Null if self._foundation is None else self._foundation
+
+    def get_priority(self):
+        return pyv8.Null if self._priority is None else self._priority
+
+    def get_component(self):
+        return pyv8.Null if self._component is None else self._component
+
+    def get_relatedAddress(self):
+        return pyv8.Null if self._related_address is None else self._related_address
+
+    def get_relatedPort(self):
+        return pyv8.Null if self._related_port is None else self._related_port
+
+    def get_usernameFragment(self):
+        return pyv8.Null if self._username_fragment is None else self._username_fragment
+
     def fn_toJSON(self, *_extra):
-        return {
+        result = {
             "candidate": self._candidate,
             "sdpMid": self.get_sdpMid(),
             "sdpMLineIndex": self.get_sdpMLineIndex(),
         }
+        if self._username_fragment is not None:
+            result["usernameFragment"] = self._username_fragment
+        return result
 
 
-def _host_candidate(address):
-    return RTCIceCandidate({
-        "candidate": _host_candidate_line(address),
-        "sdpMid": "0",
-        "sdpMLineIndex": 0,
-        "address": address,
-        "port": _HOST_PORT,
-        "protocol": "udp",
-        "type": "host",
-    })
+def _parse_candidate(text):
+    """The components of a ``candidate:`` line, as Chrome exposes them on the object."""
+    if not text.startswith("candidate:"):
+        return {}
+    parts = text[len("candidate:"):].split()
+    if len(parts) < 8:
+        return {}
+    parsed = {
+        "foundation": parts[0], "component": "rtp", "protocol": parts[2],
+        "priority": int(parts[3]) if parts[3].isdigit() else None,
+        "address": parts[4], "port": int(parts[5]) if parts[5].isdigit() else None,
+        "type": parts[7],
+    }
+    rest = parts[8:]
+    for index in range(len(rest) - 1):
+        key, value = rest[index], rest[index + 1]
+        if key == "raddr":
+            parsed["relatedAddress"] = value
+        elif key == "rport":
+            parsed["relatedPort"] = int(value) if value.isdigit() else 0
+        elif key == "ufrag":
+            parsed["usernameFragment"] = value
+    return parsed
 
 
-def _srflx_candidate(address):
-    return RTCIceCandidate({
-        "candidate": _srflx_candidate_line(address),
-        "sdpMid": "0",
-        "sdpMLineIndex": 0,
-        "address": address,
-        "port": _HOST_PORT,
-        "protocol": "udp",
-        "type": "srflx",
-    })
+def _sdp_mids(sdp):
+    """The ``a=mid:`` values in an offer, falling back to the section index."""
+    mids = []
+    for line in sdp.split("\r\n"):
+        if line.startswith("m="):
+            mids.append(len(mids))
+        elif line.startswith("a=mid:") and mids:
+            try:
+                mids[-1] = int(line[len("a=mid:"):])
+            except ValueError:
+                pass
+    return mids
+
+
+def _section_candidates(mids, ufrag, public_address=None):
+    """Chrome's ICE candidates, one pair per interface in every media section.
+
+    Host candidates are two obfuscated ``.local`` addresses whose foundation and
+    address stay the same across sections, with a fresh port per section. With a
+    configured public address the two interfaces also report a reflexive pair.
+    """
+    hosts = [(priority, f"{uuid.uuid4()}.local", _foundation())
+             for priority in _HOST_PRIORITIES]
+    reflexes = ([_foundation(), _foundation()] if public_address else [])
+    events = []
+    for mid in mids:
+        for priority, address, foundation in hosts:
+            port = random.randint(49152, 65535)
+            line = _host_candidate_line(address, foundation, priority, port, ufrag)
+            events.append((line, RTCIceCandidate({
+                "candidate": line, "sdpMid": str(mid), "sdpMLineIndex": mid,
+                "address": address, "port": port, "protocol": "udp", "type": "host",
+                "foundation": str(foundation), "priority": priority, "component": "rtp",
+                "usernameFragment": ufrag,
+            })))
+    for mid in mids:
+        for foundation in reflexes:
+            port = random.randint(49152, 65535)
+            line = _srflx_candidate_line(public_address, foundation, port, ufrag)
+            events.append((line, RTCIceCandidate({
+                "candidate": line, "sdpMid": str(mid), "sdpMLineIndex": mid,
+                "address": public_address, "port": port, "protocol": "udp",
+                "type": "srflx", "foundation": str(foundation),
+                "priority": _SRFLX_PRIORITY, "component": "rtp",
+                "relatedAddress": _REFLEXIVE_FALLBACK, "relatedPort": 0,
+                "usernameFragment": ufrag,
+            })))
+    return events
+
+
+def _with_candidates(sdp, candidates_by_mid, ufrag):
+    """Insert ``a=candidate:`` lines into each section before its ICE credentials."""
+    lines = sdp.split("\r\n")
+    section_mids = []
+    for line in lines:
+        if line.startswith("m="):
+            section_mids.append(None)
+        elif line.startswith("a=mid:") and section_mids and section_mids[-1] is None:
+            try:
+                section_mids[-1] = int(line[len("a=mid:"):])
+            except ValueError:
+                pass
+    section_mids = [index if mid is None else mid for index, mid in enumerate(section_mids)]
+    out = []
+    section = -1
+    inserted = set()
+    for line in lines:
+        if line.startswith("m="):
+            section += 1
+        if (section >= 0 and section not in inserted
+                and line.startswith("a=ice-ufrag:")):
+            inserted.add(section)
+            for candidate in candidates_by_mid.get(section_mids[section], ()):
+                out.append("a=" + candidate.replace(f" ufrag {ufrag}", ""))
+        out.append(line)
+    return "\r\n".join(out)
 
 
 @interface('RTCSessionDescription', None)
@@ -328,10 +462,10 @@ class RTCPeerConnectionIceEvent(Event):
     def get_candidate(self): return self._candidate
 
 
-def _applied_description(description):
+def _applied_description(description, ufrag=None, pwd=None, kinds=("application",)):
     """The description to apply; a missing one stands for the implicit offer."""
     if description is MISSING or is_nullish(description):
-        return RTCSessionDescription({"type": "offer", "sdp": _offer_sdp()})
+        return RTCSessionDescription({"type": "offer", "sdp": _offer_sdp(ufrag, pwd, kinds)})
     if isinstance(description, RTCSessionDescription):
         return description
     options = dictionary(description)
@@ -402,6 +536,9 @@ class RTCPeerConnection(EventTarget):
         self._ice_gathering_state = "new"
         self._local_description = None
         self._pending_local_description = None
+        self._ice_ufrag = _ice_ufrag()
+        self._ice_pwd = base64.b64encode(os.urandom(18)).decode()
+        self._has_data_channel = False
 
     def get_localDescription(self):
         return self._local_description if self._local_description is not None else pyv8.Null
@@ -425,14 +562,25 @@ class RTCPeerConnection(EventTarget):
         if label is MISSING:
             raise missing_error('RTCPeerConnection', 'createDataChannel', 1, 0,
                                 constructor=False)
+        self._has_data_channel = True
         return RTCDataChannel(label=str(dom_string(label)), services=self._services)
 
     def fn_createOffer(self=None, options=MISSING, *_extra):
         """Offering does not move the connection on its own, as Chrome's state shows."""
         if not isinstance(self, RTCPeerConnection):
             return _invalid_peer_receiver('createOffer')
-        return _settled_promise(self._services,
-                                RTCSessionDescription({"type": "offer", "sdp": _offer_sdp()}))
+        options = dictionary(options)
+        kinds = []
+        if bool(options.get("offerToReceiveAudio")):
+            kinds.append("audio")
+        if bool(options.get("offerToReceiveVideo")):
+            kinds.append("video")
+        if self._has_data_channel:
+            kinds.append("application")
+        return _settled_promise(self._services, RTCSessionDescription({
+            "type": "offer",
+            "sdp": _offer_sdp(self._ice_ufrag, self._ice_pwd, tuple(kinds)),
+        }))
 
     def fn_createAnswer(self=None, options=MISSING, *_extra):
         """There is no remote offer to answer, which Chrome reports the same way."""
@@ -447,16 +595,16 @@ class RTCPeerConnection(EventTarget):
         """Applying a description moves the state, then gathering starts and ends.
 
         There is no transport and no STUN query. Gathering still completes. A
-        configured ``webrtc.ip`` is one host candidate, then one ``srflx``
-        candidate with that same address. Without it, the ``srflx`` address is
-        ``0.0.0.0``.
+        configured ``webrtc.ip`` adds a ``srflx`` candidate pair with that
+        address for each media section.
         """
         invalid = promise_receiver_error(self, RTCPeerConnection, 'setLocalDescription')
         if invalid is not None:
             return invalid
         if not isinstance(self, RTCPeerConnection):
             return _invalid_peer_receiver('setLocalDescription')
-        applied = _applied_description(description)
+        kinds = ("application",) if self._has_data_channel else ()
+        applied = _applied_description(description, self._ice_ufrag, self._ice_pwd, kinds)
         self._local_description = applied
         self._pending_local_description = applied
         self._signaling_state = ("have-local-offer" if applied.get_type() == "offer"
@@ -467,22 +615,31 @@ class RTCPeerConnection(EventTarget):
         return _settled_promise(self._services, None)
 
     def _gathering_steps(self):
-        """Host and one srflx when ``webrtc.ip`` is set, then the empty candidate.
+        """Emit Chrome's per-section candidates, then the empty end-of-gathering one.
 
-        Without that address, gathering completes with no candidate. The SDP
-        ``c=`` line stays ``0.0.0.0``.
+        Host candidates are always present. A configured ``webrtc.ip`` adds a
+        reflexive candidate with that address for each interface.
         """
         self._dispatch_event(Event("signalingstatechange"))
         self._ice_gathering_state = "gathering"
         self._dispatch_event(Event("icegatheringstatechange"))
+        sdp = self._local_description.get_sdp() if self._local_description is not None else ""
+        mids = _sdp_mids(sdp)
         address = _configured_webrtc_ip(self._services)
-        if address is not None:
+        events = _section_candidates(mids, self._ice_ufrag, address)
+        for _line, candidate in events:
             self._dispatch_event(RTCPeerConnectionIceEvent(
-                "icecandidate",
-                {"isTrusted": True, "candidate": _host_candidate(address)}))
-            self._dispatch_event(RTCPeerConnectionIceEvent(
-                "icecandidate",
-                {"isTrusted": True, "candidate": _srflx_candidate(address)}))
+                "icecandidate", {"isTrusted": True, "candidate": candidate}))
+        if events and self._local_description is not None:
+            by_mid = {}
+            for line, candidate in events:
+                by_mid.setdefault(candidate.get_sdpMLineIndex(), []).append(line)
+            sdp = _with_candidates(sdp, by_mid, self._ice_ufrag)
+            self._local_description = RTCSessionDescription({
+                "type": self._local_description.get_type(), "sdp": sdp,
+            })
+            if self._pending_local_description is not None:
+                self._pending_local_description = self._local_description
         self._ice_gathering_state = "complete"
         self._dispatch_event(Event("icegatheringstatechange"))
         self._dispatch_event(RTCPeerConnectionIceEvent("icecandidate",

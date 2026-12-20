@@ -6,6 +6,7 @@ publication, cancellation and bounded task selection have one implementation.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import math
 import os
@@ -13,9 +14,11 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 from .error_policy import control_exceptions
+from .futures import bridge_future
 from .host_errors import RealmBusyError
 from .logging import logger
 
@@ -23,10 +26,10 @@ from .logging import logger
 _CONTROL_EXCEPTIONS = (KeyboardInterrupt, SystemExit)
 
 
-#: A queued command: its optional synchronous completion and owner operation.
+#: A queued command, its optional completion and owner operation.
 @dataclass(slots=True)
 class Command:
-    completion: _Completion | None
+    completion: _Completion | _AsyncCompletion | None
     callback: Callable
     args: tuple
     kwargs: dict
@@ -102,6 +105,32 @@ def _report_late(outcome, name, submitted, timeout):
     except Exception:
         # A diagnostic sink must not retire the owner after its caller has left.
         pass
+
+
+def _call_timeout(timeout):
+    if timeout is None:
+        return None
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and non-negative, or None")
+    return timeout
+
+
+class _AsyncCompletion(Future):
+    """The same atomic start and finish as a blocking call, delivered to a loop."""
+
+    def start(self):
+        return self.set_running_or_notify_cancel()
+
+    def finish(self, value=None, error=None):
+        # Shutdown may fail a queued command before start. Claim it atomically
+        # against cancellation before publishing that failure.
+        if not self.running() and not self.start():
+            return
+        if error is None:
+            self.set_result(value)
+        else:
+            self.set_exception(error)
 
 
 class _CallExpired(Exception):
@@ -285,10 +314,7 @@ class ExecutionState:
             if self.is_owner_thread():
                 return callback(*args, **kwargs)
             timeout = self.default_timeout
-        if timeout is not None:
-            timeout = float(timeout)
-            if not math.isfinite(timeout) or timeout < 0:
-                raise ValueError("timeout must be finite and non-negative, or None")
+        timeout = _call_timeout(timeout)
         submitted = time.perf_counter()
         deadline = None if timeout is None else submitted + timeout
         if self.is_owner_thread():
@@ -308,22 +334,8 @@ class ExecutionState:
             finally:
                 self._operation_deadline, self._operation_identity = previous
         name = getattr(callback, "__name__", callback)
-        callback, args, _task_lane, owns_checkpoint = self._command_route(
-            callback, args, _task_lane
-        )
         completion = _Completion()
-        command = Command(
-            completion,
-            callback,
-            args,
-            kwargs,
-            submitted,
-            deadline,
-            next(self._identities),
-            owner=getattr(callback, "__self__", None),
-            owns_checkpoint=owns_checkpoint,
-        )
-        self._submit_command(command, _task_lane)
+        command = self._queue_call(completion, callback, args, kwargs, submitted, deadline, _task_lane)
         try:
             return completion.wait(deadline, (name, submitted, timeout))
         except _CallExpired as expired:
@@ -338,26 +350,46 @@ class ExecutionState:
                 )
             ) from None
 
+    def _queue_call(self, completion, callback, args, kwargs, submitted, deadline, lane):
+        callback, args, lane, owns_checkpoint = self._command_route(callback, args, lane)
+        command = Command(
+            completion, callback, args, kwargs, submitted, deadline, next(self._identities),
+            owner=getattr(callback, "__self__", None), owns_checkpoint=owns_checkpoint,
+        )
+        self._submit_command(command, lane)
+        return command
+
+    async def call_async(self, callback, *args, timeout=_UNSET, _task_lane=_UNSET, **kwargs):
+        """Share one deadline between the awaiting loop and the owner operation."""
+        if self.is_owner_thread():
+            return self.call(callback, *args, timeout=timeout, _task_lane=_task_lane, **kwargs)
+        timeout = _call_timeout(self.default_timeout if timeout is _UNSET else timeout)
+        submitted = time.perf_counter()
+        deadline = None if timeout is None else submitted + timeout
+        completion = _AsyncCompletion()
+        command = self._queue_call(completion, callback, args, kwargs, submitted, deadline, _task_lane)
+        remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
+        scope = asyncio.timeout(remaining)
+        try:
+            async with scope:
+                return await bridge_future(completion)
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            name = getattr(callback, "__name__", callback)
+            raise RealmBusyError(
+                f"realm executor did not complete {_diagnostic_text(name, repr)} within {timeout:g}s"
+            ) from None
+        finally:
+            if completion.cancel():
+                self._cancel_queued(command)
+
     def post(self, callback, *args, _task_lane=_UNSET, **kwargs):
         """Asynchronously execute a callback on the owner thread."""
         submitted = time.perf_counter()
         deadline = None if self.default_timeout is None else submitted + self.default_timeout
-        callback, args, _task_lane, owns_checkpoint = self._command_route(
-            callback, args, _task_lane
-        )
-        command = Command(
-            None,
-            callback,
-            args,
-            kwargs,
-            submitted,
-            deadline,
-            next(self._identities),
-            owner=getattr(callback, "__self__", None),
-            owns_checkpoint=owns_checkpoint,
-        )
         try:
-            self._submit_command(command, _task_lane)
+            self._queue_call(None, callback, args, kwargs, submitted, deadline, _task_lane)
         except RuntimeError:
             return False
         return True

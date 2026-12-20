@@ -428,10 +428,9 @@ class DOMTokenList(ReadOnlyIndexedPropertyMixin):
         if old not in values:
             return False
         if old != new:
-            if new in values:
-                values.remove(old)
-            else:
-                values[values.index(old)] = new
+            # Ordered-set replace: the new token takes the old one's position and a
+            # later duplicate is dropped, matching Chrome's ``c b`` for ``a b c``.
+            values[values.index(old)] = new
         self._update(values)
         return True
 
@@ -483,7 +482,7 @@ class DOMStringMap:
 
     def _attribute_name(self, name):
         """The attribute a map name reads and writes, or ``""`` when it has none."""
-        if not isinstance(name, str) or not name or name in OBJECT_PROTOTYPE_NAMES:
+        if not isinstance(name, str) or name in OBJECT_PROTOTYPE_NAMES or "-" in name:
             return ""
         return _DATA_PREFIX + dash_name(name)
 
@@ -494,7 +493,7 @@ class DOMStringMap:
             if not attribute.startswith(_DATA_PREFIX):
                 continue
             name = camel_name(attribute[len(_DATA_PREFIX):])
-            if name and _DATA_PREFIX + dash_name(name) == attribute:
+            if _DATA_PREFIX + dash_name(name) == attribute:
                 names.append(name)
         return names
 
@@ -506,6 +505,11 @@ class DOMStringMap:
         return str(attributes[attribute])
 
     def __v8_name_set__(self, name, value):
+        if isinstance(name, str) and "-" in name:
+            raise dom_exception(
+                "SyntaxError",
+                f"Failed to set a named property '{name}' on 'DOMStringMap': "
+                f"'{name}' is not a valid property name.")
         attribute = self._attribute_name(name)
         if not attribute:
             return None

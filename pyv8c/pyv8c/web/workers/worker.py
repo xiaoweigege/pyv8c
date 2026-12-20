@@ -122,6 +122,8 @@ class WorkerGlobalScope(_SchedulingMixin, EventTarget):
         from ..bom.utils import base64_like
         return base64_like('WorkerGlobalScope', 'btoa', data)
 
+    fn_atob.__v8_native__, fn_btoa.__v8_native__ = "atob", "btoa"
+
     def fn_structuredClone(self, value=MISSING, options=None, *_extra):
         from ..clone import clone_value
         return clone_value(self._services, 'WorkerGlobalScope', value, options)
@@ -131,6 +133,7 @@ class WorkerGlobalScope(_SchedulingMixin, EventTarget):
     def get_crypto(self): return self._values.value("crypto")
     def get_trustedTypes(self): return self._values.value("trustedTypes")
     def get_performance(self): return self._values.value("performance")
+    get_crypto.__v8_native__ = get_performance.__v8_native__ = "same_object"
     def get_indexedDB(self): return self._values.value("indexedDB")
     def get_location(self): return self._values.value("location")
     def get_caches(self): return self._values.value("caches")
@@ -157,6 +160,8 @@ class WorkerGlobalScope(_SchedulingMixin, EventTarget):
             raise missing_error('WorkerGlobalScope', 'postMessage', 1, 0, constructor=False)
         transfer = message_transfer(options)
         self._runtime.post_to_parent(value, transfer)
+
+    fn_postMessage.__v8_native__ = "worker_post_message"
     def fn_close(self, *_extra):
         #: A browser answers ``undefined`` however the teardown goes: the host's own
         #: difficulty is logged, never thrown at the script that asked to close.

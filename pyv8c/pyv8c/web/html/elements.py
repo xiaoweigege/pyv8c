@@ -235,10 +235,10 @@ class HTMLElement(Element):
 
     def get_offsetTop(self):
         box, _left, top = self._offset_box()
-        return int(round(box.top - top))
+        return math.floor(box.top - top + 0.5)
     def get_offsetLeft(self):
         box, left, _top = self._offset_box()
-        return int(round(box.left - left))
+        return math.floor(box.left - left + 0.5)
     def get_offsetWidth(self):
         from ..dom.layout import layout
         return math.floor(layout(self).width + 0.5)
@@ -282,6 +282,31 @@ class HTMLElement(Element):
 #: The accessors for the reflected attributes above; ``html_props`` gives the class one
 #: getter/setter pair per member, and the convention binds them to the members it states.
 html_props.install(HTMLElement)
+
+
+@interface('HTMLSlotElement', 'HTMLElement')
+class HTMLSlotElement(HTMLElement):
+    """A shadow tree's insertion point and the nodes assigned to it."""
+
+    def get_name(self):
+        return str(self.attributes.get("name", ""))
+
+    def set_name(self, value):
+        self.attributes["name"] = str(dom_string(value))
+
+    def _assigned(self, options):
+        from ..dom.flat_tree import assigned_nodes, flatten_assigned
+        from ...foundation.arguments import dictionary
+        settings = dictionary(options)
+        nodes = list(assigned_nodes(self))
+        return flatten_assigned(nodes) if boolean(settings.get("flatten", False)) else nodes
+
+    def fn_assignedNodes(self, options=None, *_extra):
+        return self._assigned(options)
+
+    def fn_assignedElements(self, options=None, *_extra):
+        return [node for node in self._assigned(options)
+                if getattr(node, "nodeType", 0) == 1]
 
 
 @interface('HTMLUnknownElement', 'HTMLElement')

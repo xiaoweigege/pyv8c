@@ -14,6 +14,7 @@
 #include "idl_spec.h"
 #include "iterable.h"
 #include "pyclass_cross_origin_handlers.h"
+#include "native_members.h"
 #include "v8tools.h"
 
 using namespace v8;
@@ -430,7 +431,7 @@ py_class_new(PyObject *cls, context_c * py_ctx, bool shared)
                 int32_t(v8::PropertyHandlerFlags::kHasNoSideEffect));
         }
         NamedPropertyHandlerConfiguration callbacks(
-            CallbackBoundary<named_getter>::call,
+            native_named_getter,
             (py_ctx->traceable|| config.name_get) ? CallbackBoundary<named_setter>::call : nullptr,
             // The query callback answers ``in`` and other existence probes, so a
             // traced context installs it to observe them.  Declining leaves the
@@ -578,6 +579,11 @@ py_class_new(PyObject *cls, context_c * py_ctx, bool shared)
     templ->InstanceTemplate()->SetInternalFieldCount(OBJECT_INTERNAL_FIELDS);
 
     self->templ.Set(isolate_state, isolate, templ);
+    const char* native_name = PyUnicode_AsUTF8_abi3(self->cls_name);
+    if (native_name != nullptr)
+        isolate_state->remember_native_class(native_name, (PyObject*)self);
+    else
+        PyErr_Clear();
     return (PyObject *) self;
 }
                                                        

@@ -19,17 +19,19 @@ from pyv8c.web.bom.webrtc import _host_candidate_line, _srflx_candidate_line
 
 
 def test_host_candidate_line_keeps_ipv6_unbracketed():
-    assert _host_candidate_line("203.0.113.10") == (
-        "candidate:1 1 udp 2122262783 203.0.113.10 49152 typ host")
-    assert _host_candidate_line("2001:db8::1") == (
-        "candidate:1 1 udp 2122262783 2001:db8::1 49152 typ host")
+    assert _host_candidate_line("203.0.113.10", foundation=1, port=49152) == (
+        "candidate:1 1 udp 2113937151 203.0.113.10 49152 typ host generation 0 network-cost 999")
+    assert _host_candidate_line("2001:db8::1", foundation=1, port=49152) == (
+        "candidate:1 1 udp 2113937151 2001:db8::1 49152 typ host generation 0 network-cost 999")
 
 
 def test_srflx_candidate_line_uses_the_configured_address():
-    assert _srflx_candidate_line("203.0.113.10") == (
-        "candidate:2 1 udp 1686052607 203.0.113.10 49152 typ srflx raddr 0.0.0.0 rport 0")
-    assert _srflx_candidate_line("0.0.0.0") == (
-        "candidate:2 1 udp 1686052607 0.0.0.0 49152 typ srflx raddr 0.0.0.0 rport 0")
+    assert _srflx_candidate_line("203.0.113.10", foundation=2, port=49152) == (
+        "candidate:2 1 udp 1677729535 203.0.113.10 49152 typ srflx raddr 0.0.0.0 rport 0"
+        " generation 0 network-cost 999")
+    assert _srflx_candidate_line("0.0.0.0", foundation=2, port=49152) == (
+        "candidate:2 1 udp 1677729535 0.0.0.0 49152 typ srflx raddr 0.0.0.0 rport 0"
+        " generation 0 network-cost 999")
 
 
 def test_geoip_caller_keys_follow_the_caller_not_a_profile_path():
@@ -476,7 +478,16 @@ async def test_host_candidate_follows_webrtc_ip():
         await plain.set_content(
             "<body></body>", url="https://example.test/", wait_until="commit")
         plain_report = await _gathered(plain)
-        assert plain_report["seen"] == [None]
+        assert plain_report["seen"][-1] is None
+        plain_candidates = plain_report["seen"][:-1]
+        assert len(plain_candidates) == 2
+        assert [item["type"] for item in plain_candidates] == ["host", "host"]
+        assert all(item["address"].endswith(".local") for item in plain_candidates)
+        ufrag = plain_report["sdp"].split("a=ice-ufrag:", 1)[1].split("\r\n", 1)[0]
+        assert all(f" ufrag {ufrag} " in item["candidate"] for item in plain_candidates)
+        assert all(item["candidate"].replace(f" ufrag {ufrag}", "") in plain_report["sdp"]
+                   for item in plain_candidates)
+        assert "a=candidate:" in plain_report["sdp"]
         assert "c=IN IP4 0.0.0.0" in plain_report["sdp"]
         assert "IN IP4 127.0.0.1" in plain_report["sdp"]
 
@@ -485,14 +496,57 @@ async def test_host_candidate_follows_webrtc_ip():
         await host.set_content(
             "<body></body>", url="https://example.test/", wait_until="commit")
         host_report = await _gathered(host)
-        line = _host_candidate_line("203.0.113.10")
-        assert host_report["seen"] == [
-            _seen(line, "host", "203.0.113.10"),
-            _seen(_srflx_candidate_line("203.0.113.10"), "srflx", "203.0.113.10"),
-            None,
-        ]
-        assert "203.0.113.10" not in host_report["sdp"]
+        assert host_report["seen"][-1] is None
+        host_candidates = host_report["seen"][:-1]
+        assert [item["type"] for item in host_candidates] == ["host", "host", "srflx", "srflx"]
+        assert all(item["address"].endswith(".local") for item in host_candidates[:2])
+        assert all(item["address"] == "203.0.113.10" for item in host_candidates[2:])
+        assert "a=candidate:" in host_report["sdp"]
+        for item in host_candidates[2:]:
+            assert (f"203.0.113.10 {item['candidate'].split()[5]} typ srflx"
+                    in host_report["sdp"])
         assert "c=IN IP4 0.0.0.0" in host_report["sdp"]
         assert "IN IP4 127.0.0.1" in host_report["sdp"]
+    finally:
+        await browser.close()
+
+
+async def test_offer_sections_follow_transceivers_and_media_sections():
+    browser = await Browser(real_network=False, stub_logging="off").__aenter__()
+    try:
+        page = browser.new_profile().new_page()
+        await page.set_content(
+            "<body></body>", url="https://example.test/", wait_until="commit")
+        page.evaluate("""(() => {
+            window.seen = [];
+            const pc = new RTCPeerConnection();
+            window.pc = pc;
+            pc.createDataChannel("");
+            pc.onicecandidate = (event) => window.seen.push(event.candidate
+                ? [event.candidate.sdpMid, event.candidate.type] : null);
+            pc.createOffer({offerToReceiveAudio: true, offerToReceiveVideo: true})
+              .then((offer) => { window.offer = offer.sdp; return pc.setLocalDescription(offer); });
+        })()""")
+        await page.wait_for(
+            "window.offer && window.seen.length > 0 && window.seen[window.seen.length - 1] === null",
+            timeout=2)
+        report = json.loads(page.evaluate("""JSON.stringify({
+            offer: window.offer, seen: window.seen, sdp: window.pc.localDescription.sdp
+        })"""))
+        lines = report["offer"].split("\r\n")
+        section_lines = [line for line in lines if line.startswith(("m=", "a=mid:", "a=group:BUNDLE"))]
+        assert section_lines[:7] == [
+            "a=group:BUNDLE 0 1 2",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126", "a=mid:0",
+            [line for line in section_lines if line.startswith("m=video")][0], "a=mid:1",
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "a=mid:2",
+        ]
+        assert report["seen"][:-1] == [
+            ["0", "host"], ["0", "host"], ["1", "host"], ["1", "host"],
+            ["2", "host"], ["2", "host"],
+        ]
+        assert report["sdp"].count("a=candidate:") == 6
+        assert report["sdp"].count("a=ice-ufrag:") == 3
+        assert len({line for line in report["sdp"].split("\r\n") if line.startswith("a=fingerprint:")}) == 1
     finally:
         await browser.close()

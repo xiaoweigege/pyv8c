@@ -36,9 +36,6 @@ class FragmentDirective:
 class Document(_ParentNodeMixin, Node):
     __idl_overrides__ = {
         "members": {
-            "childNodes": {
-                "side_effect": 1
-            },
             "documentURI": {
                 "getter": "get_URL",
                 "side_effect": 1
@@ -49,9 +46,12 @@ class Document(_ParentNodeMixin, Node):
         }
     }
     def __init__(self, services=None, url="about:blank", ready_state="complete",
-                 content_type="text/html", **kw):
+                 content_type="text/html", base_url=None, **kw):
         super().__init__(services=services, node_type=Node.DOCUMENT_NODE, node_name="#document", **kw)
         self.url = url; self._parser = None; self.ready_state = str(ready_state); self.hidden = False
+        #: What relative URLs resolve against. ``about:blank`` and ``about:srcdoc``
+        #: frames take it from their creator while keeping their own address.
+        self._base_url = str(url) if base_url is None else str(base_url)
         #: Chrome uses the response's Last-Modified; a client-side render has only now.
         self._last_modified = time.strftime("%m/%d/%Y %H:%M:%S")
         self._adopted_sheets = None
@@ -66,12 +66,31 @@ class Document(_ParentNodeMixin, Node):
         #: Bumped when a ``<style>`` changes; layout keys its sheet cache on it.
         self.style_version = 0
         self.layout_version = 0
-        self._layout_snapshot = None
+        self._layout_snapshot_value = None
         self._computed_style_snapshot = None
+
+    @property
+    def _layout_snapshot(self):
+        return self.__dict__.get('_layout_snapshot_value')
+
+    @_layout_snapshot.setter
+    def _layout_snapshot(self, value):
+        self.__dict__['_layout_snapshot_value'] = value
+        engine = self.__dict__.get('_native_layout_document')
+        publish = getattr(engine, 'publish_stamp', None)
+        if publish is not None:
+            publish(value)
     def get_URL(self): return self.url
     def get_domain(self):
+        """The document's host: an about:blank frame inherits its creator's."""
         domain = getattr(self, "_domain", None)
-        return domain if domain is not None else (urlsplit(self.url).hostname or "")
+        if domain is not None:
+            return domain
+        realm = getattr(getattr(self, "_services", None), "realm_services", None)
+        origin = getattr(realm, "origin", None)
+        if isinstance(origin, tuple) and len(origin) == 3:
+            return "" if origin[0] == "opaque" else origin[1]
+        return urlsplit(self.url).hostname or ""
     def set_domain(self, value):
         """The setter takes the document's host or a suffix of it, as Chrome's does."""
         value = str(dom_string(value))
@@ -149,6 +168,7 @@ class Document(_ParentNodeMixin, Node):
         """The document's first element child, whatever its local name -- not
         necessarily ``html``, since ``createDocument`` builds the requested root."""
         return next((x for x in self._children if isinstance(x, Element)), pyv8.Null)
+    get_documentElement.__v8_native__ = "document_element"
     def _html_element(self):
         """The ``html`` root, when this document is a full HTML document; a fragment
         has no wrapper, so ``body``/``head`` fall back to searching the tree."""
@@ -237,10 +257,16 @@ class Document(_ParentNodeMixin, Node):
                 "NotSupportedError",
                 "Failed to execute 'createEvent' on 'Document': The provided event type"
                 f" ('{type}') is invalid.")
-        return kind("")
+        event = kind("")
+        event._initialized = False
+        return event
 
     def get_scrollingElement(self):
-        """The element that scrolls the view: the root, as a standards document has it."""
+        """The body in a quirks-mode HTML document that has one, the root otherwise."""
+        if self.content_type == "text/html" and self.get_compatMode() == "BackCompat":
+            body = self.get_body()
+            if body is not pyv8.Null:
+                return body
         return self.get_documentElement()
 
     def get_styleSheets(self):
@@ -248,6 +274,18 @@ class Document(_ParentNodeMixin, Node):
         if view is None:
             view = self._style_sheets = StyleSheetList(self)
         return view
+
+    def _style_changed(self):
+        """Invalidate cached rules, geometry and embedded frames after a CSSOM edit."""
+        self.style_version += 1
+        self._layout_snapshot = None
+        from .layout import clear_frame_layout_stamps
+        clear_frame_layout_stamps(self)
+
+    def _layout_snapshot_reader(self):
+        """The document's layout snapshot reader, for computed style facades."""
+        from .layout import layout_snapshot
+        return layout_snapshot
 
     def get_featurePolicy(self):
         policy = getattr(self, "_feature_policy", None)
@@ -262,6 +300,9 @@ class Document(_ParentNodeMixin, Node):
     def get_compatMode(self):
         """``CSS1Compat`` under a doctype and ``BackCompat`` without one in HTML; an
         XML document is never in quirks mode."""
+        forced = getattr(self, "_force_compat_mode", None)
+        if forced is not None:
+            return forced
         if self.content_type != "text/html":
             return "CSS1Compat"
         return "CSS1Compat" if any(getattr(child, "nodeType", None) == 10
@@ -481,6 +522,13 @@ class Document(_ParentNodeMixin, Node):
             raise missing_error('Document', 'createComment', 1, 0, constructor=False)
         value = dom_string(value)
         return Comment(str(value), services=self._services)
+    def fn_createCDATASection(self, data=MISSING, *_extra):
+        if data is MISSING:
+            raise missing_error('Document', 'createCDATASection', 1, 0, constructor=False)
+        dom_string(data)
+        raise NotSupportedError(
+            "Failed to execute 'createCDATASection' on 'Document': "
+            "This operation is not supported for HTML documents.")
     def fn_createDocumentFragment(self, *_extra):
         return DocumentFragment(services=self._services)
     def fn_createNodeIterator(self, root=MISSING, what_to_show=None, filter=None, *_extra):
@@ -494,6 +542,12 @@ class Document(_ParentNodeMixin, Node):
         if root is MISSING:
             raise missing_error('Document', 'createTreeWalker', 1, 0, constructor=False)
         return create_tree_walker(self, root, what_to_show, filter)
+    def fn_getSelection(self, *_extra):
+        selection = getattr(self, "_selection", None)
+        if selection is None:
+            from .selection import Selection
+            selection = self._selection = Selection(document=self)
+        return selection
     def fn_createRange(self, *_extra):
         from .range import Range
         return Range(document=self)
@@ -659,11 +713,11 @@ class Document(_ParentNodeMixin, Node):
         does not declare -- an SVG name Chrome has no element for."""
         realm = getattr(getattr(self, "_services", None), "realm_services", None)
         return None if realm is None else realm.interface_class(name)
-    def _parse_fragment(self, html, parent):
+    def _parse_fragment(self, html, parent, context=None):
         from ..html.parser import parse_fragment
-        parse_fragment(html, self._services, parent)
+        parse_fragment(html, self._services, parent, context=context)
     def _parse_one(self, html):
-        tmp = Document(services=self._services, url=self.url)
+        tmp = Document(services=self._services, url=self.url, base_url=self._base_url)
         self._parse_fragment(html, tmp)
         return next(iter(tmp._children), Text("", services=self._services))
 
@@ -772,7 +826,7 @@ class DOMImplementation:
         if not is_nullish(title):
             element = document._new_element("title")
             head.append_child(element)
-            element.set_textContent(str(dom_string(title)))
+            element.append_child(Text(str(dom_string(title)), services=element._services))
         return document
 
     def fn_createDocument(self, namespace=MISSING, qualified_name=MISSING, doctype=None, *_extra):

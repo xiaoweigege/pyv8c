@@ -77,9 +77,12 @@ class _Bezier:
 
 
 class _Ellipse:
-    def __init__(self, center, u, v, start, sweep):
+    def __init__(self, center, u, v, start, sweep, blink=None, arc_op=None):
         self.center, self.u, self.v = center, u, v
         self.start, self.sweep = start, sweep
+        self.blink = blink
+        # User-space args of a lone ``arc()`` that Blink keeps as an ArcPaintOp.
+        self.arc_op = arc_op
         self.points = tuple(self.point(t) for t in (0, .25, .5, .75, 1))
 
     def point(self, t):
@@ -165,9 +168,25 @@ class Path:
         self.current = None
         self.position = None
 
+    def _materialize_arc_op(self):
+        """Turn a pending ArcPaintOp into Blink's AddEllipse path before mutation."""
+        current = self.current
+        if current is None or len(current[1]) != 1:
+            return
+        arc = current[1][0]
+        if not isinstance(arc, _Ellipse) or arc.arc_op is None:
+            return
+        x, y, radius, start, end, anticlockwise, ctm = arc.arc_op
+        blink = (x, y, radius, radius, 0.0, start, end, anticlockwise, *ctm)
+        current[1][0] = _Ellipse(arc.center, arc.u, arc.v, arc.start, arc.sweep, blink)
+
+    def materialize_arc_op(self):
+        self._materialize_arc_op()
+
     def move_to(self, point):
+        self._materialize_arc_op()
         point = _point(point)
-        self.current = (point, [])
+        self.current = [point, [], False]
         self.contours.append(self.current)
         self.position = point
 
@@ -176,6 +195,7 @@ class Path:
         self.position = segment.point(1)
 
     def line_to(self, point):
+        self._materialize_arc_op()
         point = _point(point)
         if self.position is None:
             self.move_to(point)
@@ -185,6 +205,7 @@ class Path:
         self._append(_Bezier((self.position, point)))
 
     def curve_to(self, *points):
+        self._materialize_arc_op()
         points = tuple(_point(p) for p in points)
         if self.position is None:
             self.move_to(points[0])
@@ -192,7 +213,7 @@ class Path:
             self.move_to(self.position)
         self._append(_Bezier((self.position, *points)))
 
-    def ellipse(self, center, u, v, start, sweep):
+    def ellipse(self, center, u, v, start, sweep, blink=None, arc_op=None):
         if u == (0, 0) or v == (0, 0):
             # Blink turns a zero-axis ellipse into lines through each quadrant.
             # Preserve float angle endpoints (including their rounding), rather
@@ -210,27 +231,52 @@ class Path:
                 cosine, sine = _scalar(math.cos(angle)), _scalar(math.sin(angle))
                 self.line_to(tuple(c + a*cosine + b*sine for c, a, b in zip(center, u, v)))
             return
-        segment = _Ellipse(_point(center), _point(u), _point(v), start, sweep)
+        segment = _Ellipse(_point(center), _point(u), _point(v), start, sweep, blink, arc_op)
         self.line_to(segment.point(0))
         if sweep:
             self._append(segment)
 
     def close(self):
-        if self.current is not None:
-            self.line_to(self.current[0])
+        current = self.current
+        if current is not None:
+            if (len(current[1]) == 1 and isinstance(current[1][0], _Ellipse)
+                    and current[1][0].arc_op is not None):
+                current[2] = True
+                self.current = None
+                return
+            self.line_to(current[0])
+            self.current[2] = True
             self.current = None
 
-    def fill_verbs(self):
-        """Device-space fill commands. Each contour is closed for the fill.
+    def _verbs(self, fill):
+        """Device-space commands. Fill closes every contour; stroke only closed ones.
 
         ``E`` is one ellipse arc: center, the two radius vectors, then start
         and sweep in radians. ``samples`` stays a polyline for hit testing.
         """
         verbs = []
-        for start, segments in self.contours:
-            verbs.append(("M", [float(start[0]), float(start[1])]))
+        for start, segments, closed in self.contours:
+            if (len(segments) == 1 and isinstance(segments[0], _Ellipse)
+                    and segments[0].arc_op is not None):
+                x, y, radius, arc_start, arc_end, anticlockwise, _ctm = segments[0].arc_op
+                verbs.append(("A", [float(x), float(y), float(radius),
+                                    float(arc_start), float(arc_end),
+                                    1.0 if anticlockwise else 0.0,
+                                    1.0 if closed else 0.0]))
+                continue
+            # A path that begins with an ellipse got its contour from ellipse()
+            # itself; Blink's arcTo starts that contour at the arc's first point.
+            first_arc = bool(segments) and isinstance(segments[0], _Ellipse) \
+                and segments[0].blink is not None
+            if not first_arc:
+                verbs.append(("M", [float(start[0]), float(start[1])]))
             for segment in segments:
                 if isinstance(segment, _Ellipse):
+                    if segment.blink is not None:
+                        blink = segment.blink
+                        verbs.append(("B", [float(value) if isinstance(value, bool)
+                                            else float(value) for value in blink]))
+                        continue
                     cx, cy = segment.center
                     ux, uy = segment.u
                     vx, vy = segment.v
@@ -247,11 +293,18 @@ class Path:
                     verbs.append(("Q", flat))
                 elif len(points) == 4:
                     verbs.append(("C", flat))
-            verbs.append(("Z", []))
+            if fill or closed:
+                verbs.append(("Z", []))
         return verbs
 
+    def fill_verbs(self):
+        return self._verbs(True)
+
+    def stroke_verbs(self):
+        return self._verbs(False)
+
     def __iter__(self):
-        for start, segments in self.contours:
+        for start, segments, _closed in self.contours:
             yield [start, *(p for segment in segments for p in segment.samples())]
 
     def contains(self, x, y, rule):
@@ -259,7 +312,7 @@ class Path:
         if not math.isfinite(x) or not math.isfinite(y):
             return False
         winding, tangents = 0, []
-        for start, segments in self.contours:
+        for start, segments, _closed in self.contours:
             support = [start, *(p for segment in segments for p in segment.points)]
             if not all(math.isfinite(v) for p in support for v in p):
                 continue

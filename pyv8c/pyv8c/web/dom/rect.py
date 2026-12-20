@@ -32,12 +32,20 @@ class DOMRectReadOnly:
     def get_y(self): return self._y
     def get_width(self): return self._width
     def get_height(self): return self._height
+    get_x.__v8_native__ = "rect_x"
+    get_y.__v8_native__ = "rect_y"
+    get_width.__v8_native__ = "rect_width"
+    get_height.__v8_native__ = "rect_height"
     # The four edges are readings rather than storage, so an edge follows whatever the
     # position and size it is derived from currently say.
     def get_top(self): return self._y
     def get_right(self): return self._x + self._width
     def get_bottom(self): return self._y + self._height
     def get_left(self): return self._x
+    get_top.__v8_native__ = "rect_top"
+    get_right.__v8_native__ = "rect_right"
+    get_bottom.__v8_native__ = "rect_bottom"
+    get_left.__v8_native__ = "rect_left"
 
     def fn_toJSON(self, *_extra):
         return {"x": self._x, "y": self._y, "width": self._width, "height": self._height,
@@ -52,6 +60,10 @@ class DOMRectReadOnly:
 @interface('DOMRect', 'DOMRectReadOnly')
 class DOMRect(DOMRectReadOnly):
     # Declared: the baseline does not say they are writable, so ``set_<name>`` makes them so.
+
+    @classmethod
+    def _facade_for_native(cls, x, y, width, height):
+        return cls(x, y, width, height)
 
     @staticmethod
     def fn_fromRect(_realm, init=None, *_extra):

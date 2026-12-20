@@ -36,6 +36,16 @@ _BOUNDARIES = frozenset(
         "basefont",
         "bgsound",
         "noframes",
+        "table",
+        "caption",
+        "colgroup",
+        "col",
+        "tbody",
+        "thead",
+        "tfoot",
+        "tr",
+        "td",
+        "th",
     }
 )
 _ELEMENT_INIT = Element.__init__

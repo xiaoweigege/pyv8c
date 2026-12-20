@@ -2,7 +2,7 @@
 modules, which only need the node model below."""
 
 from .canvas import HTMLCanvasElement
-from .elements import HTMLElement, HTMLUnknownElement, html_class
+from .elements import HTMLElement, HTMLSlotElement, HTMLUnknownElement, html_class
 from .controls import HTMLButtonElement, HTMLLabelElement
 from .table import HTMLTableElement, HTMLTableRowElement, HTMLTableCellElement
 from .image import HTMLImageElement
@@ -35,10 +35,11 @@ HTML_CLASSES = {
         "HTMLMenuElement", "HTMLMeterElement", "HTMLModElement", "HTMLOListElement",
         "HTMLObjectElement", "HTMLOptGroupElement", "HTMLOutputElement",
         "HTMLParagraphElement", "HTMLParamElement", "HTMLPictureElement", "HTMLPreElement",
-        "HTMLProgressElement", "HTMLQuoteElement", "HTMLSlotElement", "HTMLSourceElement",
+        "HTMLProgressElement", "HTMLQuoteElement", "HTMLSourceElement",
         "HTMLTableCaptionElement", "HTMLTableColElement", "HTMLTableSectionElement",
         "HTMLTimeElement", "HTMLTitleElement", "HTMLTrackElement", "HTMLUListElement")},
     "HTMLElement": HTMLElement,
+    "HTMLSlotElement": HTMLSlotElement,
     # Interfaces with members of their own carry a hand-written class.
     "HTMLFormElement": HTMLFormElement,
     "HTMLButtonElement": HTMLButtonElement,

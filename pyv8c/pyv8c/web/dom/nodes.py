@@ -242,7 +242,9 @@ class Node(EventTarget):
     @property
     def baseURI(self):
         document = self if self.nodeType == Node.DOCUMENT_NODE else self.ownerDocument
-        return getattr(document, "url", "") if document is not None else ""
+        if document is None:
+            return ""
+        return getattr(document, "_base_url", None) or getattr(document, "url", "")
 
     def root_node(self):
         """The topmost ancestor, i.e. the root of this node's tree."""
@@ -325,6 +327,10 @@ class Node(EventTarget):
         return cached
 
     def _invalidate_tree(self):
+        if self.nodeType == Node.DOCUMENT_NODE:
+            clear = getattr(pyv8, "clear_private", None)
+            if clear is not None:
+                clear(self, "pyv8.document_element")
         invalidate_ancestors(self)
         self._invalidate_layout()
 
@@ -365,6 +371,8 @@ class Node(EventTarget):
         elif partial is not None:
             document._computed_style_snapshot = None
         document._layout_snapshot = None
+        from .layout import clear_frame_layout_stamps
+        clear_frame_layout_stamps(self)
 
     def _id_lookup(self):
         index = self.__dict__.get('_id_index')
@@ -400,7 +408,10 @@ class Node(EventTarget):
     def get_lastChild(self): return self.lastChild
     def get_textContent(self):
         """This subtree's text: a leaf reports its own data, a tree its children's.  A
-        comment contributes nothing, though its own ``textContent`` is its data."""
+        comment contributes nothing, though its own ``textContent`` is its data; a
+        document and a doctype have none, as the DOM standard says."""
+        if self.nodeType in (Node.DOCUMENT_NODE, Node.DOCUMENT_TYPE_NODE):
+            return pyv8.Null
         from .character_data import Comment
 
         if not self._children:
@@ -411,6 +422,8 @@ class Node(EventTarget):
             for child in self._children
         )
     def set_textContent(self, value):
+        if self.nodeType in (Node.DOCUMENT_NODE, Node.DOCUMENT_TYPE_NODE):
+            return
         if getattr(self, 'localName', '') == 'script':
             from ..bom.trusted_types import trusted_string
             value = trusted_string(self._services, value, 'Script', 'HTMLScriptElement textContent')
@@ -444,6 +457,8 @@ class Node(EventTarget):
     def _detach_from_parent(node):
         parent = node.parentNode
         if parent is not None:
+            from .range import adjust_removal
+            adjust_removal(node)
             children = parent._children
             position = children.index(node) if node in children else None
             previous = children[position - 1] if position else None
@@ -489,6 +504,8 @@ class Node(EventTarget):
         else:
             position = index if index >= 0 else max(len(self._children) + index, 0)
             position = min(position, len(self._children))
+            from .range import adjust_insertion
+            adjust_insertion(self, position)
             children.insert(position, node)
         has_descendants = node._children or node._shadow_root is not None
         inserted_nodes = (node, *_subtree_nodes(node)) if has_descendants else (node,)
@@ -571,6 +588,8 @@ class Node(EventTarget):
             raise missing_error('Node', 'removeChild', 1, 0, constructor=False)
         node = interface_value(node, 'Node', 'Node', 'removeChild', 1, nullable=False)
         if node not in self._children: raise NotFoundError("The node to be removed is not a child.")
+        from .range import adjust_removal
+        adjust_removal(node)
         _bump_style_version(node)
         self._children.remove(node); node.parentNode = None
         self._notify_removed(node)
@@ -679,14 +698,18 @@ class Node(EventTarget):
     def fn_normalize(self, *_extra):
         """Merge adjacent text nodes and drop empty ones, recursively."""
         from .character_data import Text
+        from .range import adjust_normalize_merge, adjust_removal
 
         previous = None
         for child in list(self._children):
             if isinstance(child, Text):
                 if not child.nodeValue:
+                    adjust_removal(child)
                     self._children.remove(child); child.parentNode = None; continue
                 if isinstance(previous, Text):
+                    adjust_normalize_merge(previous, child, len(previous.nodeValue or ""))
                     previous.nodeValue = (previous.nodeValue or "") + (child.nodeValue or "")
+                    adjust_removal(child)
                     self._children.remove(child); child.parentNode = None
                     continue
             previous = child
@@ -757,11 +780,20 @@ class ShadowRoot(DocumentFragment):
     the page can reach it again through ``host.shadowRoot``.
     """
 
-    def __init__(self, mode="open", host=None, services=None, **_):
+    def __init__(self, mode="open", host=None, services=None, delegates_focus=False,
+                 slot_assignment="named", clonable=False, serializable=False, **_):
         super().__init__(services=services)
         self._mode, self._host = mode, host
+        self._delegates_focus = bool(delegates_focus)
+        self._slot_assignment = slot_assignment
+        self._clonable = bool(clonable)
+        self._serializable = bool(serializable)
 
     def get_mode(self): return self._mode
+    def get_delegatesFocus(self): return self._delegates_focus
+    def get_slotAssignment(self): return self._slot_assignment
+    def get_clonable(self): return self._clonable
+    def get_serializable(self): return self._serializable
     def get_activeElement(self):
         """The element focused inside this tree, or null: no body fallback for a shadow root."""
         document = getattr(getattr(self._services, "document_services", None), "document", None)
@@ -780,6 +812,12 @@ class ShadowRoot(DocumentFragment):
         if view is None:
             view = self._style_sheets = StyleSheetList(self._document(), root=self)
         return view
+    def fn_getSelection(self, *_extra):
+        selection = getattr(self, "_selection", None)
+        if selection is None:
+            from .selection import Selection
+            selection = self._selection = Selection(document=self._document())
+        return selection
     def get_innerHTML(self): return "".join(child.outer_html() for child in self._children)
     def set_innerHTML(self, value):
         from ..bom.trusted_types import trusted_string
@@ -790,7 +828,10 @@ class ShadowRoot(DocumentFragment):
                 str(dom_string(value)), self)
 
     def _clone_shallow(self):
-        return ShadowRoot(self._mode, self._host, services=self._services)
+        return ShadowRoot(self._mode, self._host, services=self._services,
+                          delegates_focus=self._delegates_focus,
+                          slot_assignment=self._slot_assignment,
+                          clonable=self._clonable, serializable=self._serializable)
 
 
 @interface('Attr', 'Node')

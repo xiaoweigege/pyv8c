@@ -60,13 +60,12 @@ class OffscreenCanvas(EventTarget):
         if requested == '2d':
             if self._context2d is None:
                 settings = creation_settings(type(self).__name__, options)
-                self._context2d = OffscreenCanvasRenderingContext2D(self)
-                self._context2d._creation = settings
+                self._context2d = OffscreenCanvasRenderingContext2D(self, settings)
             self._context_kind = requested
             return self._context2d
         self._context_kind = requested
         if requested == 'webgl2':
-            if self._webgl2 is None: self._webgl2 = WebGL2RenderingContext(self)
+            if self._webgl2 is None: self._webgl2 = WebGL2RenderingContext(self, options)
             return self._webgl2
         if requested == 'bitmaprenderer':
             if getattr(self, '_bitmap', None) is None:
@@ -76,7 +75,7 @@ class OffscreenCanvas(EventTarget):
             if getattr(self, '_gpu', None) is None:
                 self._gpu = GPUCanvasContext(self)
             return self._gpu
-        if self._webgl is None: self._webgl = WebGLRenderingContext(self)
+        if self._webgl is None: self._webgl = WebGLRenderingContext(self, options)
         return self._webgl
 
     def fn_convertToBlob(self, options=None, *_):
@@ -105,8 +104,18 @@ class OffscreenCanvas(EventTarget):
         return self._promise(Blob([data], {"type": kind}))
 
     def fn_transferToImageBitmap(self, *_):
-        """No ``ImageBitmap`` here, so the call answers with nothing to hand over."""
-        return None
+        """Hand the current pixels over as an ``ImageBitmap`` and clear the canvas."""
+        from pyv8c._native import RasterCanvas
+        from .bitmap import ImageBitmap, raster_size_supported
+        width, height = self._width, self._height
+        context = self._context2d
+        image = (context._surface.snapshot()
+                 if context is not None and context._surface is not None else None)
+        cpu_backed = (context is not None and context._surface is not None
+                      and bool(context._creation.get("willReadFrequently", False)))
+        if context is not None and raster_size_supported(width, height):
+            context._surface = RasterCanvas(width, height)
+        return ImageBitmap(image, width, height, cpu_backed=cpu_backed)
     def fn_clearElementGeometry(self, *_): return None
     def fn_getElementTransform(self, *_): return None
     def fn_updateElementGeometry(self, *_): return None

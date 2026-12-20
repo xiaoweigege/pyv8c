@@ -165,7 +165,13 @@ class Bindings:
             raise TypeError(f"interface {name!r} is missing from Chromium interface baseline") from exc
 
     def plan(self, context_type="Window"):
-        """What a realm of *context_type* installs, computed once."""
+        """What a realm of *context_type* installs, computed once.
+
+        A built plan is never replaced, so the common read takes no lock.
+        """
+        cached = self._plans.get(context_type)
+        if cached is not None:
+            return cached
         with self._lock:
             cached = self._plans.get(context_type)
             if cached is None:
@@ -199,7 +205,11 @@ class Bindings:
         The lock makes creation idempotent across realms: two pages materializing the
         same lazy interface must not build distinct classes, because the native
         template cache keys on the class and cross-realm ``instanceof`` would break.
+        A class once made is never replaced, so the common case reads it without the lock.
         """
+        cls = self._classes.get(name)
+        if cls is not None:
+            return cls
         with self._lock:
             cls = self._classes.get(name)
             if cls is not None:

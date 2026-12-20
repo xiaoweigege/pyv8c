@@ -71,7 +71,7 @@ PyObject* wasm_stream_feed(context_c* context, PyObject* args) {
     if (!execution) return nullptr;
     const auto* bytes = reinterpret_cast<const uint8_t*>(PyBytes_AsString(data));
     const auto size = static_cast<size_t>(PyBytes_Size(data));
-    without_gil([&] { session->stream->OnBytesReceived(bytes, size); });
+    without_gil_blocking([&] { session->stream->OnBytesReceived(bytes, size); });
     Py_RETURN_NONE;
 }
 
@@ -80,7 +80,7 @@ PyObject* wasm_stream_finish(context_c* context, PyObject* capsule) {
     if (!session) return nullptr;
     ExecutionScope execution(context);
     if (!execution) return nullptr;
-    without_gil([&] { session->stream->Finish({}); });
+    without_gil_blocking([&] { session->stream->Finish({}); });
     retire_session(session);
     Py_RETURN_NONE;
 }
@@ -175,7 +175,7 @@ void wasm_streaming_callback(const v8::FunctionCallbackInfo<v8::Value>& args)
     streaming->SetUrl(url_text, std::strlen(url_text));
     const auto* data = reinterpret_cast<const uint8_t*>(PyBytes_AsString(bytes));
     const auto size = static_cast<size_t>(PyBytes_Size(bytes));
-    without_gil([&] {
+    without_gil_blocking([&] {
         streaming->OnBytesReceived(data, size);
         streaming->Finish({});
     });

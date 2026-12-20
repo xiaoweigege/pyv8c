@@ -7,6 +7,7 @@
 #include "isolate.h"
 #include "serialization.h"
 
+#include <mutex>
 #include <new>
 
 RuntimeManager runtime_manager;
@@ -115,6 +116,19 @@ RuntimeManager::is_initialized() const
     return default_isolate_ != nullptr && default_isolate_->is_active();
 }
 
+void
+RuntimeManager::publish_startup()
+{
+    PyThreadState* saved = PyEval_SaveThread();
+    {
+        std::lock_guard<std::mutex> lock(startup_mu_);
+        initializing_ = false;
+        startup_owner_ = std::thread::id();
+        startup_cv_.notify_all();
+    }
+    PyEval_RestoreThread(saved);
+}
+
 bool
 RuntimeManager::ensure_initialized()
 {
@@ -125,17 +139,57 @@ RuntimeManager::ensure_initialized()
         PyErr_SetString(PyExc_RuntimeError, "V8 has been shut down");
         return false;
     }
-    // Startup runs with the GIL held -- every entry point here is reached through a
-    // Python call -- so this flag only has to catch a start that is already under
-    // way, not to serialize two threads.
-    if (initializing_)
+
+    // The GIL is released inside the first IsolateLockScope. Take startup_mu_
+    // only while this thread does not hold the GIL, so the starter can finish.
+    PyThreadState* saved = PyEval_SaveThread();
+    bool start_here = false;
+    bool reentered = false;
+    try
+    {
+        std::unique_lock<std::mutex> lock(startup_mu_);
+        if (initializing_ && startup_owner_ == std::this_thread::get_id())
+            reentered = true;
+        else if (initializing_)
+            startup_cv_.wait(lock, [this] { return !initializing_; });
+        else if (!is_initialized())
+        {
+            initializing_ = true;
+            startup_owner_ = std::this_thread::get_id();
+            start_here = true;
+        }
+    }
+    catch (...)
+    {
+        PyEval_RestoreThread(saved);
+        throw;
+    }
+    PyEval_RestoreThread(saved);
+
+    if (reentered)
     {
         PyErr_SetString(PyExc_RuntimeError, "V8 initialization is already in progress");
         return false;
     }
-    initializing_ = true;
-    const bool started = initialize(pending_icu_path(), configured_params_);
-    initializing_ = false;
+    if (!start_here)
+    {
+        if (is_initialized())
+            return true;
+        PyErr_SetString(PyExc_RuntimeError, "V8 initialization failed");
+        return false;
+    }
+
+    bool started = false;
+    try
+    {
+        started = initialize(pending_icu_path(), configured_params_);
+    }
+    catch (...)
+    {
+        publish_startup();
+        throw;
+    }
+    publish_startup();
     return started;
 }
 
@@ -158,6 +212,7 @@ RuntimeManager::create_isolate(bool thread_bound)
     }
     try
     {
+        std::lock_guard<std::mutex> lock(isolates_mu_);
         custom_isolates_.insert(state);
     }
     catch (const std::bad_alloc&)
@@ -179,12 +234,28 @@ RuntimeManager::destroy_isolate(IsolateState* state, bool report_error)
             PyErr_SetString(PyExc_RuntimeError, "the default isolate is owned by shutdown_v8()");
         return false;
     }
-    auto item = custom_isolates_.find(state);
-    if (item == custom_isolates_.end())
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(isolates_mu_);
+        auto item = custom_isolates_.find(state);
+        if (item == custom_isolates_.end())
+            return false;
+        // Drop the set entry before shutdown. shutdown releases the GIL, and a
+        // second destroy must not free the same isolate.
+        custom_isolates_.erase(item);
+    }
     if (!state->shutdown(report_error))
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(isolates_mu_);
+            custom_isolates_.insert(state);
+        }
+        catch (const std::bad_alloc&)
+        {
+            PyErr_NoMemory();
+        }
         return false;
-    custom_isolates_.erase(item);
+    }
     delete state;
     return true;
 }
@@ -202,15 +273,18 @@ RuntimeManager::shutdown(bool report_error)
     // shutdown_v8() must not be the call that brings it up.
     if (!is_initialized())
         return false;
-    if (!custom_isolates_.empty())
     {
-        if (report_error)
+        std::lock_guard<std::mutex> lock(isolates_mu_);
+        if (!custom_isolates_.empty())
         {
-            PyErr_Format(PyExc_RuntimeError,
-                         "cannot shut down V8 while %zu custom isolate(s) are active",
-                         custom_isolates_.size());
+            if (report_error)
+            {
+                PyErr_Format(PyExc_RuntimeError,
+                             "cannot shut down V8 while %zu custom isolate(s) are active",
+                             custom_isolates_.size());
+            }
+            return false;
         }
-        return false;
     }
     const auto compiled_modules = live_compiled_wasm_modules();
     if (compiled_modules != 0) {

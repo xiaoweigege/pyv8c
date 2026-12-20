@@ -342,11 +342,6 @@ class PyV8BuildExt(build_ext):
                 f'headers (current build interpreter is {actual}); '
                 f'set {ABI3_BUILD_OVERRIDE}=1 only for local non-release builds'
             )
-        if sysconfig.get_config_var('Py_GIL_DISABLED'):
-            raise RuntimeError(
-                'pyv8 does not support free-threaded CPython builds; '
-                'use a GIL-enabled CPython interpreter'
-            )
         try:
             config = self._configuration()
             config.prepare()
@@ -521,8 +516,8 @@ ext_modules = [
         libraries=libraries,
         extra_compile_args=extra_compile_args,
         extra_link_args=extra_link_args,
-        define_macros=[('Py_LIMITED_API', '0x030C0000')],
-        py_limited_api=True,
+        define_macros=([] if sysconfig.get_config_var('Py_GIL_DISABLED') else [('Py_LIMITED_API', '0x030C0000')]),
+        py_limited_api=not sysconfig.get_config_var('Py_GIL_DISABLED'),
         language='c++'
     )
 ]

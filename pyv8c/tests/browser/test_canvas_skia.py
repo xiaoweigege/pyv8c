@@ -1,6 +1,8 @@
 """Regression coverage for the Skia raster surface."""
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import sys
 from threading import Barrier
 
@@ -30,7 +32,7 @@ def test_raster_canvas_can_move_and_be_released_on_another_thread(monkeypatch):
 def test_encoding_can_share_a_snapshot_between_threads(kind):
     canvas = RasterCanvas(640, 360)
     canvas.draw_rect((0, 0, 640, 360), (1, 0, 0, 1, 0, 0),
-                     (255, 0, 0, 255), None, "source-over", None)
+                     (255, 0, 0, 255), None, "source-over", None, None, 1.0)
     snapshot = canvas.snapshot()
     start = Barrier(4, timeout=10)
 
@@ -118,3 +120,77 @@ async def test_gradient_path_compositing_and_canvas_snapshot():
             return [pixel(4, 0), pixel(5, 1), pixel(7, 0), pixel(0, 0)];
         })()""")
         assert result == [[0, 0, 0, 0], [0, 0, 0, 0], [102, 51, 153, 255], [0, 0, 0, 0]]
+
+async def test_arc_and_evenodd_ring_match_chrome_conic_coverage():
+    # The 49x44 Turnstile fingerprint canvas fills a scaled arc and an evenodd
+    # pair of arcs; Chrome's conic to quadratic subdivision sets the AA bytes.
+    async with Browser(real_network=False) as browser:
+        page = browser.new_profile().new_page()
+        await page.set_content("<body></body>")
+        result = page.evaluate("""(() => {
+            const encode = (ctx) => {
+                const data = ctx.getImageData(0, 0, 49, 44).data;
+                let text = '';
+                for (const value of data) text += String.fromCharCode(value);
+                return btoa(text);
+            };
+            const circle = new OffscreenCanvas(49, 44)
+                .getContext('2d', {willReadFrequently: true});
+            circle.fillStyle = '#2ff';
+            circle.scale(0.4, 0.4);
+            circle.beginPath();
+            circle.arc(80, 40, 40, 0, 6.283185307179586, true);
+            circle.closePath();
+            circle.fill();
+            const ring = new OffscreenCanvas(49, 44)
+                .getContext('2d', {willReadFrequently: true});
+            ring.fillStyle = '#fff';
+            ring.scale(0.4, 0.4);
+            ring.beginPath();
+            ring.arc(61, 53, 20, 0, 6.283185307179586, true);
+            ring.arc(61, 53, 10, 0, 6.283185307179586, true);
+            ring.fill('evenodd');
+            return [encode(circle), encode(ring)];
+        })()""")
+    assert [hashlib.sha256(base64.b64decode(item)).hexdigest() for item in result] == [
+        "0facf53d87b3a178a88d8277c4466602264a11fa5299d89ffb27709602e84d84",
+        "2b50efdcb2e12fde979f6d5f8e403f6ef3a11e0328ee7d4a877117c089c21ebd",
+    ]
+
+
+async def test_scaled_draw_image_uses_legacy_sampling_only_for_cpu_sources_and_targets():
+    # Chrome's default 2D canvas is GPU-backed and samples images with high
+    # precision; only a willReadFrequently target drawing a CPU-backed image
+    # takes SkBitmapProcState's 4-bit bilinear path.
+    async with Browser(real_network=False) as browser:
+        page = browser.new_profile().new_page()
+        await page.set_content("<body></body>")
+        result = page.evaluate("""(() => {
+            const source = (wrf) => {
+                const canvas = new OffscreenCanvas(2, 2);
+                const ctx = canvas.getContext('2d', wrf ? {willReadFrequently: true} : undefined);
+                ctx.putImageData(new ImageData(new Uint8ClampedArray([
+                    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 131, 2, 255]), 2, 2), 0, 0);
+                return canvas;
+            };
+            const sample = (sourceCanvas, wrf) => {
+                const target = new OffscreenCanvas(257, 158);
+                const ctx = target.getContext('2d', wrf ? {willReadFrequently: true} : undefined);
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, 257, 158);
+                ctx.drawImage(sourceCanvas, 0, 0, 256, 256);
+                return Array.from(ctx.getImageData(107, 157, 1, 1).data);
+            };
+            return {
+                gpuTargetGpuSource: sample(source(false), false),
+                cpuTargetGpuSource: sample(source(false), true),
+                cpuTargetCpuSource: sample(source(true), true),
+                gpuTargetCpuSource: sample(source(true), false),
+            };
+        })()""")
+    assert result == {
+        "gpuTargetGpuSource": [63, 33, 0, 255],
+        "cpuTargetGpuSource": [63, 33, 0, 255],
+        "cpuTargetCpuSource": [54, 28, 0, 255],
+        "gpuTargetCpuSource": [63, 33, 0, 255],
+    }

@@ -1,9 +1,11 @@
 """Font selection for document inputs and text measurement for Canvas and SVG."""
 
+import math
 import os
 from functools import lru_cache
 
 from ...foundation import text as text_engine
+from ...foundation.font_sizes import font_size_px
 from ...foundation.environment import environment_of
 from ...foundation.system_fonts import file_for, normalize, table_of
 from ..css.cascade import _number, _px
@@ -39,12 +41,17 @@ _FALLBACK_FAMILIES = (
     "Times New Roman", "Cambria Math",
     "Microsoft YaHei", "Malgun Gothic", "Meiryo", "SimSun", "MS Gothic",
     "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans", "Apple SD Gothic Neo",
-    "Segoe UI Emoji", "DejaVu Sans", "Segoe UI Symbol",
+    "Thonburi", "Apple Color Emoji", "Segoe UI Emoji", "DejaVu Sans", "Segoe UI Symbol",
 )
 
-#: What ``line-height: normal`` falls back to when no face can be read, and the weight CSS
-#: starts calling bold at.
-_BOLD_WEIGHT = 600
+_SUBFAMILY_WEIGHTS = (
+    ('extrablack', 950), ('ultrablack', 950),
+    ('black', 900), ('heavy', 900),
+    ('extrabold', 800), ('ultrabold', 800),
+    ('semibold', 600), ('demibold', 600), ('bold', 700),
+    ('medium', 500), ('semilight', 350), ('demilight', 350),
+    ('extralight', 200), ('ultralight', 200), ('light', 300), ('thin', 100),
+)
 
 
 def _environment_for(element):
@@ -56,16 +63,6 @@ def _families(style):
     """The family list a style asks for, with any quoting taken off."""
     return [name.strip().strip('"\'')
             for name in str(style.get("font-family", "sans-serif")).split(",")]
-
-
-def _wants_bold(weight):
-    """Whether a ``font-weight`` asks for a bold face."""
-    text = str(weight).strip().lower()
-    if text in ("bold", "bolder"):
-        return True
-    if text in ("normal", "lighter", ""):
-        return False
-    return _number(text, 400.0) >= _BOLD_WEIGHT
 
 
 def _weight_axis(weight):
@@ -105,28 +102,57 @@ def _indexed_font_table(environment):
     return indexed
 
 
+def _weight_distance(actual, wanted):
+    """CSS Fonts searches 400..500 upward first, then lighter, then heavier."""
+    if 400 <= wanted <= 500:
+        if wanted <= actual <= 500:
+            return 0, actual - wanted
+        return (1, wanted - actual) if actual < wanted else (2, actual - wanted)
+    if wanted < 400:
+        return (0, wanted - actual) if actual <= wanted else (1, actual - wanted)
+    return (0, actual - wanted) if actual >= wanted else (1, wanted - actual)
+
+
 def _face_in(table, family, weight, style, families=None):
-    """A family's face at one weight and slant, chosen by subfamily; a match beats none."""
+    """Match normal stretch, then slant, then CSS weight; never prefer a longer name."""
     key = normalize(family)
     faces = (families.get(key, ()) if families is not None else
              [record for record in table if normalize(record.family) == key])
     if not faces:
         return None
-    slant_wanted = str(style).strip().lower() in ("italic", "oblique")
-    bold_wanted = _wants_bold(weight)
+    slant_wanted = str(style).strip().lower() in ('italic', 'oblique')
+    wanted = _weight_axis(weight)
 
     def score(record):
         name = normalize(record.style)
-        slant = "italic" in name or "oblique" in name
-        heavy = any(word in name for word in ("bold", "black", "heavy"))
-        return ((slant == slant_wanted) + (heavy == bold_wanted), len(name))
+        compact = name.replace(' ', '').replace('-', '')
+        # Localized subfamily names (e.g. "粗體") carry no weight keyword; the
+        # PostScript name still does ("Thonburi-Bold").
+        key_text = compact if any('a' <= ch <= 'z' for ch in name) else (
+            normalize(record.postscript_name).replace(' ', '').replace('-', ''))
+        actual = next((value for token, value in _SUBFAMILY_WEIGHTS if token in key_text), 400)
+        slant = 'italic' in name or 'oblique' in name or 'italic' in key_text or 'oblique' in key_text
+        stretch = (1 if 'condensed' in compact or 'narrow' in compact else
+                   2 if 'expanded' in compact or 'extended' in compact else 0)
+        return (stretch, slant != slant_wanted, *_weight_distance(actual, wanted),
+                len(name), normalize(record.postscript_name))
 
-    return max(faces, key=score)
+    return min(faces, key=score)
 
 
 def _family_candidates(family, environment):
-    candidates = _GENERIC_FAMILIES.get(normalize(family), (family,))
-    if normalize(family) == 'sans-serif':
+    key = normalize(family)
+    candidates = _GENERIC_FAMILIES.get(key, (family,))
+    macintosh = 'Macintosh' in str(getattr(environment, 'user_agent', ''))
+    if macintosh and key == 'serif':
+        candidates = ('Songti SC', *candidates)
+    elif macintosh and key == 'monospace':
+        candidates = ('Menlo', *candidates)
+    elif macintosh and key == 'system-ui':
+        candidates = ('.SF NS', *candidates)
+    elif macintosh and key in ('-apple-system', 'blinkmacsystemfont'):
+        candidates = ('.SF NS', *candidates)
+    if key == 'sans-serif':
         preferred = getattr(getattr(environment, 'fonts', None), 'default_family', None)
         if preferred and normalize(preferred) != 'sans-serif':
             return (preferred, *candidates)
@@ -154,8 +180,9 @@ def _face_for(families, environment=None, weight="400", style="normal"):
 
 
 def _font_size(style):
-    """The size a style asks for, absolute by the time the cascade is through with it."""
-    return _px(style.get("font-size", "16px"), 16) or 16
+    """The effective font size; Blink truncates it to 1/100 px for font caching."""
+    size = font_size_px(style.get("font-size", "16px"), 16) or 16
+    return math.floor(size * 100.0) / 100.0
 
 
 def _face_path(record):
@@ -206,7 +233,7 @@ def _face_chain(families, environment, weight, style, *, text_presentation=False
     return found
 
 
-def _shaped(text, style, environment=None, *, layout_units=False):
+def _shaped(text, style, environment=None, *, layout_units=False, svg_units=False, size=None):
     """``(run, record)`` for one string; ``None`` when no face here has a file for it."""
     chain = _face_chain(_families(style), environment, style.get("font-weight", "400"),
                         style.get("font-style", "normal"))
@@ -223,17 +250,20 @@ def _shaped(text, style, environment=None, *, layout_units=False):
                                  style.get("font-style", "normal"), text_presentation=True)
         text_faces = [(_face_path(record), getattr(record, "index", 0)) for record in text_chain
                       if _face_path(record) is not None]
-    run = text_engine.shape_selection(text, faces, size=_font_size(style),
-                                      weight=_weight_axis(style.get('font-weight', '400')),
-                                      layout_units=layout_units, text_presentation_faces=text_faces)
+    run = text_engine.shape_selection(
+        text, faces, size=_font_size(style) if size is None else size,
+        weight=_weight_axis(style.get('font-weight', '400')),
+        layout_units=layout_units, svg_units=svg_units,
+        text_presentation_faces=text_faces)
     return (run if run.width else None), chain[0]
 
 
-def _run_metrics(run, style):
+def _run_metrics(run, style, *, half_pixels=False):
     """Return the extents of the tallest face used in a shaped run."""
     best = None
     for path, index in getattr(run, "faces", ()):
-        found = text_engine.metrics(path, index=index, size=_font_size(style))
+        found = text_engine.metrics(path, index=index, size=_font_size(style),
+                                    half_pixels=half_pixels)
         if found.height and (best is None or found.height > best.height):
             best = found
     return best
@@ -264,7 +294,7 @@ def text_width(text, style, environment=None):
     return width + _spacing(text, style, size)
 
 
-def _font_metrics(style, environment=None):
+def _font_metrics(style, environment=None, *, half_pixels=False):
     """The face's own extents for a style, or ``None`` when no face can be read.
 
     A catalog record whose file is not on this machine is not a face. The Windows
@@ -278,7 +308,8 @@ def _font_metrics(style, environment=None):
         path = _face_path(record)
         if path is None:
             continue
-        found = text_engine.metrics(path, index=getattr(record, "index", 0), size=size)
+        found = text_engine.metrics(path, index=getattr(record, "index", 0), size=size,
+                                    half_pixels=half_pixels)
         if found.height:
             return found
     return None

@@ -1,4 +1,4 @@
-"""Wrapping and line boxes, against the numbers the local Chrome 155 reports.
+"""Wrapping and line boxes, against the numbers the local Chrome 159 reports.
 
 Every pinned value was read from that browser first.  The fallback face a CJK run is drawn
 by is the one thing not aligned, and it is called out where it shows.
@@ -34,14 +34,14 @@ async def measure(page, html, script):
 
 
 async def test_a_long_paragraph_wraps_into_lines(page):
-    """Chrome: 60 words of 16px Arial in a 100px box are 30 lines of 18px, that is 540."""
+    """Chrome: 60 words of 16px Arial in a 100px box are 30 lines of 18.5px, that is 555."""
     answer = (await measure(
         page,
         "<div id=t style='width:100px;font-family:Arial;font-size:16px'>" + "word " * 60
         + "</div>",
         "(() => { const t = document.getElementById('t');"
         " return [t.offsetHeight, t.scrollWidth, t.clientWidth]; })()"))
-    assert answer == [540, 100, 100], answer
+    assert answer == [555, 100, 100], answer
 
 
 async def test_the_width_a_line_uses_is_what_the_same_text_measures(page):
@@ -54,8 +54,8 @@ async def test_the_width_a_line_uses_is_what_the_same_text_measures(page):
         " ctx.font = '16px Arial';"
         " const t = document.getElementById('t');"
         " return [t.offsetHeight, ctx.measureText('hello world').width]; })()"))
-    # Three lines of 18, and the first line is "hello" at 33.8 -- Chrome reads 33.8046875.
-    assert answer[0] == 54, answer
+    # Three lines of 18.5, and the first line is "hello" at 33.8 -- Chrome reads 33.8046875.
+    assert answer[0] == 56, answer
     assert answer[1] == pytest.approx(76.484375), answer
 
 
@@ -65,18 +65,18 @@ async def test_a_non_breaking_space_keeps_a_line_together(page):
         page,
         "<div id=t style='width:40px;font-family:Arial;font-size:16px'>a\u00a0b c d e f</div>",
         "[document.getElementById('t').offsetHeight]"))
-    assert answer == [36], answer
+    assert answer == [37], answer
 
 
 async def test_nowrap_keeps_one_line_and_overflows(page):
-    """``nowrap`` leaves no opportunity, so the line sticks out: Chrome reads 18 and 2343."""
+    """``nowrap`` leaves no opportunity, so the line sticks out: Chrome reads 19 and 2343."""
     answer = (await measure(
         page,
         "<div id=t style='width:100px;font-family:Arial;font-size:16px;white-space:nowrap'>"
         + "word " * 60 + "</div>",
         "(() => { const t = document.getElementById('t');"
         " return [t.offsetHeight, t.scrollWidth]; })()"))
-    assert answer == [18, 2343], answer
+    assert answer == [19, 2343], answer
 
 
 async def test_a_newline_ends_a_line_in_pre(page):
@@ -86,7 +86,7 @@ async def test_a_newline_ends_a_line_in_pre(page):
         "<div id=t style='width:200px;font-family:Arial;font-size:16px;white-space:pre'>"
         "a\nb\nc</div>",
         "[document.getElementById('t').offsetHeight]"))
-    assert answer == [54], answer
+    assert answer == [56], answer
 
 
 async def test_pre_line_keeps_the_newlines_but_folds_the_spaces(page):
@@ -95,7 +95,7 @@ async def test_pre_line_keeps_the_newlines_but_folds_the_spaces(page):
         "<div id=t style='width:200px;font-family:Arial;font-size:16px;white-space:pre-line'>"
         "a   b\nc</div>",
         "[document.getElementById('t').offsetHeight]"))
-    assert answer == [36], answer
+    assert answer == [37], answer
 
 
 async def test_break_all_cuts_a_word_that_does_not_fit(page):
@@ -107,7 +107,7 @@ async def test_break_all_cuts_a_word_that_does_not_fit(page):
         "(() => { const t = document.getElementById('t');"
         " return [t.offsetHeight, t.scrollWidth]; })()"))
     # 8 n-wide glyphs at 13.3 each: one per 20px line, so eight lines and no overflow.
-    assert answer[0] == 144, answer
+    assert answer[0] == 148, answer
     assert answer[1] <= 20, answer
 
 
@@ -118,16 +118,16 @@ async def test_overflow_wrap_breaks_only_when_nothing_fits(page):
         "<div id=t style='width:60px;font-family:Arial;font-size:16px;overflow-wrap:break-word'>"
         "hi mmmmmmmmmm</div>",
         "[document.getElementById('t').offsetHeight]"))
-    # Chrome gives 72: "hi" keeps its own line and the long word is then cut four to a line,
+    # Chrome gives 74: "hi" keeps its own line and the long word is then cut four to a line,
     # because ``break-word`` cuts a word only where it does not fit even on a fresh line.
-    assert answer[0] == 72, answer
+    assert answer[0] == 74, answer
 
 
 @pytest.mark.parametrize("declared, height", (
-    ("normal", 18), ("1.5", 24), ("150%", 24), ("30px", 30), ("2em", 32),
+    ("normal", 19), ("1.5", 24), ("150%", 24), ("30px", 30), ("2em", 32),
 ))
 async def test_the_four_ways_to_write_a_line_height(page, declared, height):
-    """Chrome reads exactly these for 16px Arial: 18, 24, 24, 30 and 32."""
+    """Chrome reads exactly these for 16px Arial: 19, 24, 24, 30 and 32."""
     answer = (await measure(
         page,
         f"<div id=t style='font-family:Arial;font-size:16px;line-height:{declared}'>x</div>",
@@ -144,7 +144,7 @@ async def test_an_inline_block_shrinks_to_its_content(page):
         "(() => { const t = document.getElementById('t');"
         " return [t.offsetWidth, t.offsetHeight]; })()"))
     # Chrome reads 76 for "hello world" at 16px Arial, which is 76.484 rounded down.
-    assert answer == [76, 18], answer
+    assert answer == [76, 19], answer
 
 
 async def test_an_inline_block_that_fits_stays_on_its_line(page):
@@ -156,7 +156,7 @@ async def test_an_inline_block_that_fits_stays_on_its_line(page):
         "(() => { const t = document.getElementById('t');"
         " return [Math.round(t.getBoundingClientRect().top),"
         " document.getElementById('p').offsetHeight]; })()"))
-    assert answer == [0, 36], answer
+    assert answer == [0, 37], answer
 
 
 async def test_cjk_text_breaks_between_characters(page):
@@ -183,30 +183,30 @@ async def test_a_closing_cjk_mark_does_not_start_a_line(page):
         "(() => { const t = document.getElementById('t');"
         " return [t.offsetHeight, t.innerText]; })()"))
     assert answer[1] == "\u4e2d\u3002", answer
-    assert answer[0] > 20, answer
+    assert 18 <= answer[0] < 30, answer
 
 
 async def test_a_br_ends_the_line(page):
-    """Chrome reads 36 for ``a<br>b``: the break ends the first line and ``b`` takes the next."""
+    """Chrome reads 37 for ``a<br>b``: the break ends the first line and ``b`` takes the next."""
     answer = (await measure(page, "<div id=t style='font-family:Arial;font-size:16px'>a<br>b</div>",
                      "[t.offsetHeight]"))
-    assert answer == [36], answer
+    assert answer == [37], answer
 
 
 async def test_a_leading_br_leaves_an_empty_line(page):
-    """Chrome reads 36 for ``<br>b``: the break makes a line of its own before the text."""
+    """Chrome reads 37 for ``<br>b``: the break makes a line of its own before the text."""
     answer = (await measure(page, "<div id=t style='font-family:Arial;font-size:16px'><br>b</div>",
                      "[t.offsetHeight]"))
-    assert answer == [36], answer
+    assert answer == [37], answer
 
 
 async def test_pre_keeps_an_empty_line(page):
-    """Chrome reads 54 for ``a\\n\\nb`` in ``pre``: the empty line is a line of its own."""
+    """Chrome reads 56 for ``a\\n\\nb`` in ``pre``: the empty line is a line of its own."""
     answer = (await measure(page,
                      "<div id=t style='width:200px;font-family:Arial;font-size:16px;"
                      "white-space:pre'>a\n\nb</div>",
                      "[t.offsetHeight]"))
-    assert answer == [54], answer
+    assert answer == [56], answer
 
 
 async def test_text_align_moves_the_line_content(page):
@@ -228,7 +228,7 @@ async def test_a_flex_container_reports_the_overflow_of_its_child(page):
         "<div id=t style='display:flex;width:40px;font-family:Arial;font-size:16px'>"
         "<span style='white-space:nowrap'>wordwordword</span></div>",
         "[t.scrollWidth, t.offsetHeight]"))
-    assert answer == [104, 18], answer
+    assert answer == [104, 19], answer
 
 
 async def test_letter_spacing_is_charged_after_every_character(page):

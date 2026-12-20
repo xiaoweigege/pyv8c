@@ -66,6 +66,8 @@ void py_class_construct_callback(const v8::FunctionCallbackInfo<v8::Value>& info
 void py_class_method_callback(const v8::FunctionCallbackInfo<v8::Value>& info);
 
 void py_attribute_for_get(const v8::FunctionCallbackInfo<v8::Value>& info);
+// The Python object behind a callback's receiver (borrowed), or Py_None. GIL held.
+PyObject* py_class_receiver(const v8::FunctionCallbackInfo<v8::Value>& info);
 void py_attribute_for_instance_set(const v8::FunctionCallbackInfo<v8::Value>& info);
 void py_attribute_for_property_set(const v8::FunctionCallbackInfo<v8::Value>& info);
 

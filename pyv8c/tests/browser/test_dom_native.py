@@ -316,7 +316,7 @@ async def test_fragment_lexical_fallback_keeps_open_element_and_entity_boundarie
         const node = document.getElementById('boundary');
         return [main.children.length, node.parentNode === main,
                 [...node.childNodes].map(child => child.nodeValue), node.nextSibling.id];
-    }})()""") == [242, True, ['左', '&', 'amp;😀'], 'later']
+    }})()""") == [242, True, ['左&amp;😀'], 'later']
     assert remainders == [suffix]
 
 

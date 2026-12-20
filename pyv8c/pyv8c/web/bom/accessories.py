@@ -15,7 +15,8 @@ from ..page_errors import PageTypeError, dom_exception
 from ..page_errors import js_error_value
 from ..dom.events import Event, EventTarget
 from ..media.source import (families_in, hardware_codecs, hardware_encoders,
-                                is_type_supported, media_facts, webrtc_codec, webrtc_supported)
+                                is_file_supported, is_type_supported, media_facts,
+                                webrtc_codec, webrtc_supported)
 from .media import evaluate
 from .utils import promise_receiver_error, settled
 
@@ -138,9 +139,15 @@ class SpeechSynthesis(EventTarget):
 
 @interface('Notification', 'EventTarget')
 class Notification(EventTarget):
-    #: No user is here to answer the prompt, so the page keeps the initial state.
+    #: No user is here to answer the prompt; a frame whose policy denies
+    #: notifications reads denied, as Chrome reports.
     @staticmethod
-    def get_permission(*_args): return "default"
+    def get_permission(_realm=None, *_args):
+        services = getattr(_realm, "realm_services", _realm)
+        allowed = getattr(services, "permission_allowed", None)
+        if allowed is not None and not allowed("notifications"):
+            return "denied"
+        return "default"
 
     #: What Chrome allows a notification to carry.
     @staticmethod
@@ -379,19 +386,23 @@ class MediaCapabilities:
                 _efficient(content_type, drawn, hardware)
                 for _kind, content_type, drawn in media)
         else:
-            supported = all(is_type_supported(content_type, media_facts(self._services))
+            supports = is_file_supported if type_name == "file" else is_type_supported
+            supported = all(supports(content_type, media_facts(self._services))
                             for _kind, content_type, _drawn in media)
             efficient = supported and all(
                 drawn and _in_hardware(content_type, self._services)
                 for _kind, content_type, drawn in media)
-        return {"supported": supported, "smooth": supported, "powerEfficient": efficient}
+        return {"powerEfficient": efficient, "smooth": supported, "supported": supported}
 
     def _capability(self, configuration, method):
         try:
             type_name, media = _media_configuration(configuration, method)
         except (PageTypeError, IdlArgumentError) as refused:
             return settled(self._services, error=refused)
-        return settled(self._services, value=self._answers(type_name, media, method))
+        answer = self._answers(type_name, media, method)
+        if method == "decodingInfo":
+            answer["keySystemAccess"] = pyv8.Null
+        return settled(self._services, value=answer)
 
     def fn_decodingInfo(self, configuration=MISSING, *_extra):
         invalid = promise_receiver_error(self, MediaCapabilities, 'decodingInfo')

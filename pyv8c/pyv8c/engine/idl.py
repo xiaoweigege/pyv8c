@@ -377,6 +377,7 @@ def _read_file(target, label) -> tuple:
     if payload is not None:
         # Byte-identical source that already passed every check: skip the parse and the checks.
         metadata, interfaces = payload
+        interfaces = _supplement_interfaces(interfaces)
         parsed = time.perf_counter_ns()
     else:
         try:
@@ -386,6 +387,7 @@ def _read_file(target, label) -> tuple:
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid IDL JSON: {target}") from exc
         metadata, interfaces = _read_document(document)
+        interfaces = _supplement_interfaces(interfaces)
         parsed = time.perf_counter_ns()
         _write_cache(binary, digest, metadata, interfaces)
     # Never mutated, and a top-level read-only view avoids copying the 2.6 MB document.
@@ -399,6 +401,52 @@ def _read_file(target, label) -> tuple:
         "idl_binary_cache": payload is not None,
     }
     return found, timings
+
+
+#: Canvas 2D attributes the packaged IDL document omits (its CanvasRenderingContext2D
+#: mixins were not extracted).  Added here in Chrome's prototype order so both the
+#: window and worker 2D contexts expose the same state surface as the reference build.
+_CANVAS_2D_SUPPLEMENT = (
+    "globalAlpha", "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY",
+    "shadowBlur", "lineWidth", "miterLimit", "lineDashOffset",
+)
+
+
+def _supplement_interfaces(interfaces):
+    """Add members the packaged IDL document lacks to the interfaces that need them."""
+    patched = None
+    for name in ("CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"):
+        entry = interfaces.get(name)
+        if not isinstance(entry, dict):
+            continue
+        members = entry.get("members")
+        if not isinstance(members, dict):
+            continue
+        prototype = members.get("prototype")
+        if not isinstance(prototype, list):
+            continue
+        present = {member.get("name") for member in prototype if isinstance(member, dict)}
+        missing = [field for field in _CANVAS_2D_SUPPLEMENT if field not in present]
+        if not missing:
+            continue
+        template = next((m for m in prototype if isinstance(m, dict)
+                         and m.get("kind") == "attribute" and m.get("setter")), None)
+        if template is None:
+            template = {"cached_accessor": None, "cross_origin": "Check",
+                        "kind": "attribute", "main_world": True, "property_flags": 0,
+                        "receiver": "Check", "setter": 1, "side_effect": None}
+        additions = [{**template, "name": field} for field in missing]
+        anchor = next((i for i, m in enumerate(prototype)
+                       if isinstance(m, dict) and m.get("name") == "lineJoin"), None)
+        if anchor is None:
+            prototype = prototype + additions
+        else:
+            prototype = prototype[:anchor + 1] + additions + prototype[anchor + 1:]
+        new_entry = {**entry, "members": {**members, "prototype": prototype}}
+        if patched is None:
+            patched = dict(interfaces)
+        patched[name] = new_entry
+    return interfaces if patched is None else patched
 
 
 def _read_document(document) -> tuple:

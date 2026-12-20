@@ -4,6 +4,8 @@
 packages reach platform functionality only through them, never through the Page.
 """
 
+import math
+import random
 import time
 from functools import partial
 from dataclasses import dataclass
@@ -16,6 +18,7 @@ from ..foundation.tasks import TaskSource
 from ..foundation.urls import serialize_origin
 from .navigation import NavigationController
 from .resources.documents import DocumentResourceController
+from .resources.timing import finish_script_request, request_initiator
 from .resources.request_headers import same_site
 from .scripting import ScriptController
 from .sessions import BindingSession
@@ -75,32 +78,74 @@ class _PerformanceCapability:
         self._listeners = []
         self.event_counts = {}
         self.clock = Clock()
+        #: The random number Chrome stamps on this document's entries.
+        self.navigation_id = 1
+        self._first_input_reported = False
 
-    def begin_navigation(self, url, redirects=0, redirects_span=0.0, *, started_at=None):
+    def begin_navigation(self, url, redirects=0, redirects_span=0.0, *, started_at=None,
+                         facts=None):
         """Start a new document's timeline: its navigation record, and nothing else.
 
         *redirects* is how many hops the document's own request followed and
         *redirects_span* how long they took, which the record reports as the window
         before the document starts; the hops lie before this timeline's origin.
         """
+        from .resources.timing import network_phases
+
         self.reset()
         self.clock.reset(monotonic=started_at)
         received_at = self.clock.now_ms()
+        #: A redirect chain is time spent before the request for this document left;
+        #: the phases after it belong to the request that produced the document.
+        redirect_end = round(float(redirects_span), 3) if redirects else 0.0
+        redirect_start = round(min(0.3, redirect_end * 0.1), 3) if redirect_end > 0 else 0.0
+        fetch_start = min(redirect_end, received_at)
+        phases = network_phases(fetch_start, received_at,
+                                secure=str(url).startswith("https:"),
+                                reused=bool(redirects))
+        phases.update(redirectStart=redirect_start, redirectEnd=redirect_end)
+        record = dict(name=str(url), start=0.0,
+                      domLoading=received_at,
+                      redirectCount=int(redirects),
+                      **phases)
+        if facts:
+            record.update(facts)
+        # Chrome inserts the navigation entry before the document's first
+        # visibility transition; getEntries() preserves that order for equal starts.
+        navigation = self.record("navigation", **record)
         self.record("visibility-state", name="visible", start=0.0)
-        #: The request was issued when the timeline began, and the response was read by
-        #: the time this document commits: the phases in between are the network's.
-        return self.record("navigation", name=str(url), start=0.0,
-                           fetchStart=0.0, domainLookupStart=0.0, domainLookupEnd=0.0,
-                           connectStart=0.0, connectEnd=0.0, requestStart=0.0,
-                           responseStart=received_at, responseEnd=received_at,
-                           domLoading=received_at,
-                           redirectCount=int(redirects),
-                           redirectStart=0.0, redirectEnd=round(float(redirects_span), 3))
+        return navigation
 
     def reset(self):
         del self._records[:]
         del self._listeners[:]
         self.event_counts.clear()
+        self.navigation_id = random.randint(1, 10000)
+        self._first_input_reported = False
+
+    def input_start(self):
+        """When a first-input candidate started, or ``None`` once one was reported."""
+        return None if self._first_input_reported else self.clock.now_ms()
+
+    def note_input(self, event_type, *, start, processing_start, processing_end, cancelable):
+        """Record the document's first input, the one ``first-input`` reports.
+
+        Chrome reports the first pointer or key event once per document, with the
+        time its handlers took and a random interaction id shared by the gesture.
+        """
+        if self._first_input_reported:
+            return
+        self._first_input_reported = True
+        elapsed = max(float(processing_end) - float(start), 0.0)
+        floor = 16.0 if event_type in ("pointerdown", "mousedown", "pointerup",
+                                       "mouseup", "touchend") else 0.0
+        self.record(
+            "first-input", name=str(event_type), start=float(start),
+            duration=max(floor, math.ceil(elapsed / 8.0) * 8.0),
+            interactionId=random.randint(1, 10000),
+            processingStart=float(processing_start),
+            processingEnd=float(processing_end),
+            cancelable=bool(cancelable))
 
     def record(self, kind, **facts):
         record = {"kind": kind, **facts}
@@ -488,10 +533,28 @@ class _ResourceCapability:
         return self._owner._profile.file_system_state(self.file_system_key(), factory)
 
     def load_resource(self, url, request=None):
-        return self._owner._resource_fetcher.load_resource(url, request)
+        initiator = request_initiator(request)
+        if initiator is None:
+            return self._owner._resource_fetcher.load_resource(url, request)
+        performance = self._owner.realm_services.performance
+        start = performance.clock.now_ms()
+        response = self._owner._resource_fetcher.load_resource(url, request)
+        finish_script_request(performance, initiator, url, start, response)
+        return response
 
     def load_resource_async(self, url, request, callback):
-        return self._owner._resource_fetcher.load_resource_async(url, request, callback)
+        initiator = request_initiator(request)
+        if initiator is None:
+            return self._owner._resource_fetcher.load_resource_async(url, request, callback)
+        performance = self._owner.realm_services.performance
+        start = performance.clock.now_ms()
+
+        def settled(response, error):
+            if error is None and response is not None:
+                finish_script_request(performance, initiator, url, start, response)
+            callback(response, error)
+
+        return self._owner._resource_fetcher.load_resource_async(url, request, settled)
 
     def load_iframe(self, iframe):
         return self._owner._frame_resources.load_iframe(iframe)

@@ -319,6 +319,32 @@ async def test_the_right_button_auxclicks_and_opens_a_context_menu(page):
     assert "click" not in buttons
 
 
+@pytest.mark.parametrize("platform,on_press", [
+    ("Win32", False), ("MacIntel", True), ("Linux x86_64", True),
+])
+async def test_context_menu_phase_and_buttons_follow_the_configured_platform(browser, platform, on_press):
+    page = browser.new_profile().new_page(environment={"platform": platform})
+    try:
+        await page.set_content('<button style="width:100px;height:40px">menu</button>')
+        page.evaluate("""globalThis.log=[];
+          for (const name of ['mousedown','contextmenu','mouseup','auxclick','click'])
+            addEventListener(name,e=>log.push([e.type,e.button,e.buttons]));""")
+        await page.mouse.move(20, 20)
+        await page.mouse.down(button="right")
+        expected = [["mousedown", 2, 2]]
+        if on_press:
+            expected.append(["contextmenu", 2, 2])
+        assert page.evaluate("log") == expected
+        await page.mouse.up(button="right")
+        expected.extend([["mouseup", 2, 0], ["auxclick", 2, 0]])
+        if not on_press:
+            expected.append(["contextmenu", 2, 0])
+        assert page.evaluate("log") == expected
+        assert not page.mouse.pressed
+    finally:
+        await page.close()
+
+
 async def test_a_cancelled_mousedown_leaves_focus_where_it_was(page):
     page.evaluate("document.getElementById('btn').addEventListener('mousedown',"
                   " e => e.preventDefault())")

@@ -72,6 +72,7 @@ class ArrayType:
     Uint8ClampedArray = 9
     BigInt64Array = 10
     BigUint64Array = 11
+    Float16Array = 12
 
 
 # The flag constants come from flag.py, which is also where a new one is declared,

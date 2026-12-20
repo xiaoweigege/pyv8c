@@ -4,6 +4,7 @@
 #include "idl_spec.h"
 #include "convert.h"
 #include "pyclass_handlers.h"
+#include "native_members.h"
 
 #include <climits>
 
@@ -331,7 +332,9 @@ namespace bindings {
                 ? owner->isolate_state->shared_callback_data(resolved)
                 : owner->isolate_state->callback_data(owner, resolved);
             if (config.get_method.IsEmpty()) { Py_DECREF(resolved); return false; }
-            config.callback_for_get = CallbackBoundary<py_attribute_for_get>::call;
+            config.callback_for_get = native_attribute_getter(spec->getter);
+            if (config.callback_for_get == nullptr)
+                config.callback_for_get = CallbackBoundary<py_attribute_for_get>::call;
             if (spec->setter != nullptr) {
                 config.set_method = config.get_method;
                 config.callback_for_set = spec->location == 0
@@ -368,7 +371,9 @@ namespace bindings {
                 ? owner->isolate_state->shared_callback_data(resolved)
                 : owner->isolate_state->callback_data(owner, resolved);
             if (config.get_method.IsEmpty()) { Py_DECREF(resolved); return false; }
-            config.callback_for_get = CallbackBoundary<py_attribute_for_get>::call;
+            config.callback_for_get = native_attribute_getter(spec->getter);
+            if (config.callback_for_get == nullptr)
+                config.callback_for_get = CallbackBoundary<py_attribute_for_get>::call;
             if (spec->setter != nullptr) {
                 config.set_method = config.get_method;
                 config.callback_for_set = spec->location == 0 ? CallbackBoundary<py_attribute_for_instance_set>::call : CallbackBoundary<py_attribute_for_property_set>::call;
@@ -470,7 +475,9 @@ namespace bindings {
                 ? owner->isolate_state->shared_callback_data(resolved)
                 : owner->isolate_state->callback_data(owner, resolved);
             if (config.callback_data.IsEmpty()) { Py_DECREF(resolved); return false; }
-            config.callback = CallbackBoundary<py_class_method_callback>::call;
+            config.callback = native_operation(spec->callback);
+            if (config.callback == nullptr)
+                config.callback = CallbackBoundary<py_class_method_callback>::call;
             bool valid = config.name != nullptr;
             if (valid) valid = InstallOperation(isolate, context, instance_object, signature, config);
             Py_DECREF((PyObject*)resolved);
@@ -501,7 +508,9 @@ namespace bindings {
                 ? owner->isolate_state->shared_callback_data(resolved)
                 : owner->isolate_state->callback_data(owner, resolved);
             if (config.callback_data.IsEmpty()) { Py_DECREF(resolved); return false; }
-            config.callback = CallbackBoundary<py_class_method_callback>::call;
+            config.callback = native_operation(spec->callback);
+            if (config.callback == nullptr)
+                config.callback = CallbackBoundary<py_class_method_callback>::call;
             bool valid = config.name != nullptr;
             if (valid) InstallOperation(isolate, world, interface_template, signature, config);
             Py_DECREF((PyObject*)resolved);

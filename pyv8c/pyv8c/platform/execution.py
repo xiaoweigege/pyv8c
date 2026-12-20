@@ -1,5 +1,6 @@
 """Window execution ownership; foundation never depends on Page or V8."""
 from pyv8c import pyv8
+import asyncio
 import threading
 import sys
 import time
@@ -293,6 +294,30 @@ class WindowExecutor:
         lane = self.tasks if self.agent is not None else None
         return self.group.executor.call(self.invoke, callback, *args, _task_lane=lane,
                                         _owns_checkpoint=_owns_checkpoint, **kwargs)
+
+    async def call_async(self, callback, *args, timeout, _owns_checkpoint=False):
+        """Cancel only this caller's native operation, even if the lane was reused."""
+        lane = self.tasks if self.agent is not None else None
+        operation = None
+        cancelled = False
+
+        def run():
+            nonlocal operation
+            with self.group._control_lock:
+                if cancelled:
+                    return
+                operation = self.group._operation
+            return callback(*args)
+
+        try:
+            return await self.group.executor.call_async(
+                self.invoke, run, timeout=timeout, _task_lane=lane, _owns_checkpoint=_owns_checkpoint)
+        except asyncio.CancelledError:
+            with self.group._control_lock:
+                cancelled = True
+                if operation is not None and self.group._operation is operation:
+                    self.group.request_stop(self)
+            raise
 
     def close_page(self, callback):
         """Owner teardown remains reachable after document sources stop accepting work."""

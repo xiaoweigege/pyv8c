@@ -18,15 +18,6 @@ class File(Blob):
     come from :class:`Blob`.
     """
 
-    __idl_overrides__ = {
-        "size": {
-            "side_effect": 1
-        },
-        "type": {
-            "side_effect": 1
-        }
-    }
-
     def __init__(self, file_bits=pyv8.Undefined, file_name=pyv8.Undefined, options=None, *_extra, **kw):
         if file_bits is pyv8.Undefined:
             raise missing_error("File", "constructor", 2, 0, constructor=True)

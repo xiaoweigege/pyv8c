@@ -271,6 +271,9 @@ PyMethodDef context_methods[] = {
     {"install_ordered", (PyCFunction)PythonBoundary<context_install_ordered>::call, METH_O,
      "install global instance members and lazy constructors in the supplied order"},
     {"gc", (PyCFunction)PythonBoundary<context_gc>::call, METH_NOARGS, NULL},
+    {"set_security_token", (PyCFunction)PythonBoundary<context_set_security_token>::call, METH_O,
+     "set_security_token(token: str | None): contexts with equal tokens reach each other "
+     "without the cross-origin check"},
     {"heap_statistics", (PyCFunction)PythonBoundary<context_heap_statistics>::call, METH_NOARGS,
      "bytes of this isolate's heap in use, committed, and its ceiling, as a dict"},
     {"enqueue_microtask", (PyCFunction)PythonBoundary<context_enqueue_microtask>::call, METH_O, NULL},
@@ -1096,6 +1099,35 @@ context_gc(context_c *self)
     PYV8_RETURN_NONE;
 }
 
+// Same-origin contexts share one security token, so V8 skips the access check.
+// An opaque origin keeps the context's own token, and the Python check still runs.
+PyObject *
+context_set_security_token(context_c *self, PyObject *token)
+{
+    if (token != Py_None && !PyUnicode_Check(token)) {
+        PyErr_SetString(PyExc_TypeError, "security token must be a str or None");
+        return NULL;
+    }
+    ExecutionScope execution(self);
+    if (!execution) return nullptr;
+    auto* isolate = execution.isolate();
+    Local<Context> context = execution.context();
+    if (token == Py_None) {
+        context->UseDefaultSecurityToken();
+        PYV8_RETURN_NONE;
+    }
+    Py_ssize_t size = 0;
+    const char* text = PyUnicode_AsUTF8AndSize(token, &size);
+    if (text == nullptr) return NULL;
+    Local<String> value;
+    if (!String::NewFromUtf8(isolate, text, NewStringType::kInternalized, (int)size).ToLocal(&value)) {
+        PyErr_SetString(PyExc_MemoryError, "cannot create security token");
+        return NULL;
+    }
+    context->SetSecurityToken(value);
+    PYV8_RETURN_NONE;
+}
+
 PyObject *
 context_enqueue_microtask(context_c *self, PyObject *function)
 {
@@ -1354,7 +1386,7 @@ static PyObject* context_run_foreground_task(context_c* self, PyObject*) {
     auto* isolate = entry.isolate();
     JS_TRY;
     bool worked = false;
-    without_gil([&] { worked = runtime_manager.pump_foreground_task(isolate); });
+    without_gil_blocking([&] { worked = runtime_manager.pump_foreground_task(isolate); });
     PY_PROPAGATE_JS;
     return PyBool_FromLong(worked);
 }

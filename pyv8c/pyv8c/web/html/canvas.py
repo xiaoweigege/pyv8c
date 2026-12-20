@@ -46,13 +46,12 @@ class HTMLCanvasElement(HTMLElement):
         if requested == '2d':
             if self._context2d is None:
                 settings = creation_settings(type(self).__name__, options)
-                self._context2d=CanvasRenderingContext2D(self)
-                self._context2d._creation = settings
+                self._context2d=CanvasRenderingContext2D(self, settings)
             self._context_kind = requested
             return self._context2d
         self._context_kind = requested
         if requested == 'webgl2':
-            if self._webgl2 is None: self._webgl2=WebGL2RenderingContext(self)
+            if self._webgl2 is None: self._webgl2=WebGL2RenderingContext(self, options)
             return self._webgl2
         if requested == 'bitmaprenderer':
             if self._bitmap is None: self._bitmap=ImageBitmapRenderingContext(self)
@@ -60,8 +59,24 @@ class HTMLCanvasElement(HTMLElement):
         if requested == 'webgpu':
             if self._gpu is None: self._gpu=GPUCanvasContext(self)
             return self._gpu
-        if self._webgl is None: self._webgl=WebGLRenderingContext(self)
+        if self._webgl is None: self._webgl=WebGLRenderingContext(self, options)
         return self._webgl
+    def fn_captureStream(self, frame_rate=None, *_):
+        """A live video track over this canvas, as Chromium hands one out."""
+        from ..dom.mediastream import CanvasCaptureMediaStreamTrack, MediaStream
+        if frame_rate is not None:
+            try:
+                rate = float(frame_rate)
+            except (TypeError, ValueError):
+                rate = 0.0
+            if not (rate == rate) or rate < 0:
+                return None
+        else:
+            rate = 60.0
+        services = self._services
+        track = CanvasCaptureMediaStreamTrack(canvas=self, frame_rate=rate, services=services)
+        return MediaStream([track], services=services)
+
     def fn_toDataURL(self, kind=MISSING, quality=MISSING, *_):
         mime = normalize_encoding_type(kind)
         mime, encoded = encode_canvas(self, mime, normalize_encoding_quality(quality))

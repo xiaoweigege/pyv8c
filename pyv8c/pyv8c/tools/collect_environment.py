@@ -227,6 +227,8 @@ _COLLECT_TEMPLATE = """
         'screen.height': screen.height,
         'screen.avail_width': screen.availWidth,
         'screen.avail_height': screen.availHeight,
+        'screen.avail_left': screen.availLeft,
+        'screen.avail_top': screen.availTop,
         'screen.color_depth': screen.colorDepth,
         'screen.pixel_depth': screen.pixelDepth,
         'connection.effective_type': connection.effectiveType,

@@ -29,7 +29,7 @@ from ..css.parser import parse_declarations
 from ..css.stylesheet import stylesheet_source
 from .events import EventTarget
 
-__all__ = ["FontFace", "FontFaceSet", "FontData"]
+__all__ = ["FontFace", "FontFaceSet", "FontData", "css_font_fetches", "remote_font_url"]
 
 #: What a failed load says, worded as Chromium's own error table words it.
 _NOT_FOUND = "A network error occurred."
@@ -369,8 +369,9 @@ class FontFace:
     def _available(self):
         """Whether any source can be satisfied, in the order the sources were written.
 
-        A ``local()`` source asks the machine; a ``url()`` one is a fetch this engine never
-        performs, so it answers yes for the reason Chromium's fetch would: the face is there.
+        A ``local()`` source asks the machine. A ``url()`` source is not fetched by this
+        method: the face still settles as loaded, and a used face in an external sheet is
+        fetched separately by the document resource pipeline.
         """
         table = self._table()
         for kind, value in self._sources:
@@ -555,8 +556,8 @@ class FontFaceSet(EventTarget):
             if normalize(family) in _GENERIC_FAMILIES or self._platform_family(family):
                 continue
             faces = self._matching(family)
-            # Only a face of this set that is still loading can make this a false.
-            if faces and any(face.get_status() != "loaded" for face in faces):
+            # An unknown family needs no download; only a matching face can block.
+            if any(face.get_status() != "loaded" for face in faces):
                 return False
         return True
 
@@ -619,3 +620,219 @@ class FontData:
     def get_fullName(self): return self._full_name
     def get_family(self): return self._family
     def get_style(self): return self._style
+
+
+#: CSS Fonts format keywords this engine will request. ``format('ttf')`` is not one of them.
+_SUPPORTED_FONT_FORMATS = frozenset({"woff", "woff2", "truetype", "opentype", "collection"})
+
+_FONT_FACE_BLOCK = re.compile(r"@font-face\b[^{]*\{[^{}]*\}", re.I)
+
+
+def _skip_css_noise(text):
+    """Drop leading space and ``/* */`` comments so the next source can be read."""
+    rest = str(text).lstrip()
+    while rest.startswith("/*"):
+        end = rest.find("*/")
+        if end < 0:
+            return ""
+        rest = rest[end + 2:].lstrip()
+    return rest
+
+
+def _format_keyword(inner):
+    text = str(inner).strip()
+    if text[:1] in ("\"", "'"):
+        end = _end_of_string(text)
+        if end is None:
+            return ""
+        text = _unquote(text[:end])
+    return text.strip().casefold()
+
+
+def _formats_of(rest):
+    """``(formats, rest)`` after consuming ``format()`` and ignoring ``tech()``."""
+    formats = []
+    while True:
+        stripped = _skip_css_noise(rest)
+        taken = _take_function(stripped, "format")
+        if taken is not None:
+            formats.append(_format_keyword(taken[0]))
+            rest = taken[1]
+            continue
+        taken = _take_function(stripped, "tech")
+        if taken is not None:
+            rest = taken[1]
+            continue
+        return tuple(formats), rest
+
+
+def _source_supported(formats):
+    if not formats:
+        return True
+    return any(item in _SUPPORTED_FONT_FORMATS for item in formats)
+
+
+def _take_url_address(text):
+    """``(("url", address), rest)`` for ``url()``, leaving format hints on *rest*."""
+    taken = _take_function(text, "url")
+    if taken is None:
+        return None
+    inner = taken[0].strip()
+    address = _unquote(inner) if inner[:1] in ("\"", "'") else inner
+    if not address:
+        return None
+    return (("url", address), taken[1])
+
+
+def _advance_list(rest):
+    rest = _skip_css_noise(rest)
+    if rest[:1] != ",":
+        return ""
+    return _skip_css_noise(rest[1:])
+
+
+def remote_font_url(src, table):
+    """The first remote URL Chrome would fetch for *src*, or ``None``.
+
+    A ``local()`` the table can name stops the list: the face is already installed.
+    ``format('ttf')`` is not a CSS format keyword, so that source is skipped. A source
+    with no ``format()`` hint is accepted. ``tech()`` is ignored.
+    """
+    rest = _skip_css_noise(src)
+    while rest:
+        local = _take_local(rest)
+        if local is not None:
+            if lookup_in(table, local[0][1]) is not None:
+                return None
+            formats, after = _formats_of(local[1])
+            del formats
+            rest = _advance_list(after)
+            continue
+        remote = _take_url_address(rest) or _take_string(rest)
+        if remote is None:
+            return None
+        formats, after = _formats_of(remote[1])
+        if _source_supported(formats):
+            return remote[0][1]
+        rest = _advance_list(after)
+    return None
+
+
+def _weight_number(value):
+    text = str(value or "").strip().casefold()
+    if not text or text in ("normal", "regular"):
+        return 400
+    if text == "bold":
+        return 700
+    if re.fullmatch(r"[0-9]+", text):
+        return int(text)
+    if re.fullmatch(r"[0-9]+\.[0-9]+", text):
+        number = float(text)
+        return int(number) if number.is_integer() else number
+    return None
+
+
+def _style_kind(value):
+    text = str(value or "").strip().casefold()
+    if not text or text == "normal":
+        return "normal"
+    if text == "italic" or text.startswith("oblique"):
+        return "italic"
+    return None
+
+
+def _family_names(value):
+    names = []
+    for part in str(value).split(","):
+        name = part.strip()
+        if name[:1] in ("\"", "'"):
+            end = _end_of_string(name)
+            if end != len(name):
+                continue
+            name = _unquote(name).strip()
+        if name:
+            names.append(name.casefold())
+    return names
+
+
+def _face_family(value):
+    """One ``@font-face`` family. The name is not a comma-separated list."""
+    text = str(value or "").strip()
+    if text[:1] in ("\"", "'"):
+        end = _end_of_string(text)
+        if end == len(text):
+            text = _unquote(text).strip()
+    return text.casefold()
+
+
+def _declaration_bodies(css):
+    stripped = _FONT_FACE_BLOCK.sub(" ", css or "")
+    bodies = []
+    for chunk in stripped.split("}"):
+        start = chunk.rfind("{")
+        bodies.append(chunk[start + 1:] if start >= 0 else chunk)
+    return bodies
+
+
+def _collect_used_block(block, used):
+    declared = {name: value for name, value, _priority in parse_declarations(block)}
+    family = declared.get("font-family")
+    if not family:
+        return
+    weight = _weight_number(declared.get("font-weight", ""))
+    style = _style_kind(declared.get("font-style", ""))
+    if weight is None or style is None:
+        return
+    for name in _family_names(family):
+        used.add((name, weight, style))
+
+
+def _used_faces(document):
+    used = set()
+    for node in document._descendants():
+        source = stylesheet_source(node)
+        if source:
+            for body in _declaration_bodies(source):
+                _collect_used_block(body, used)
+        attributes = getattr(node, "attributes", None)
+        inline = attributes.get("style") if isinstance(attributes, dict) else None
+        if inline:
+            _collect_used_block(str(inline), used)
+    return used
+
+
+def css_font_fetches(document, table):
+    """``(link_node, raw_url)`` for each used face on an external stylesheet.
+
+    Only the first supported remote source of a matching ``(family, weight, style)``
+    is returned. An unused family, a ``local()`` hit, and ``format('ttf')`` contribute
+    nothing. Inline ``<style>`` faces are not fetched here.
+    """
+    if document is None:
+        return []
+    used = _used_faces(document)
+    if not used:
+        return []
+    found = []
+    for node in document._descendants():
+        if str(getattr(node, "localName", "") or "").lower() != "link":
+            continue
+        source = stylesheet_source(node)
+        if not source:
+            continue
+        for block in _FONT_FACE_RULE.findall(source):
+            declared = {name: value for name, value, _priority in parse_declarations(block)}
+            family = _face_family(declared.get("font-family", ""))
+            src = declared.get("src", "").strip()
+            if not family or not src:
+                continue
+            weight = _weight_number(declared.get("font-weight", ""))
+            style = _style_kind(declared.get("font-style", ""))
+            if weight is None or style is None:
+                continue
+            if (family, weight, style) not in used:
+                continue
+            url = remote_font_url(src, table)
+            if url:
+                found.append((node, url))
+    return found

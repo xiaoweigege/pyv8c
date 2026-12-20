@@ -2669,14 +2669,14 @@ CASES = (
         note="Every name the context lists is one `getExtension` hands back.",
         script=WEBGL_EXTENSIONS + "('webgl', true)",
         comparison_script=WEBGL_EXTENSIONS + "('webgl', false)",
-        expected=[35, []],
+        expected=[39, []],
     ),
     Repro(
         name="a_webgl2_context_lists_its_own_extensions",
         note="What WebGL 2 adds, and what it stops listing because the feature is core.",
         script=WEBGL_EXTENSIONS + "('webgl2', true)",
         comparison_script=WEBGL_EXTENSIONS + "('webgl2', false)",
-        expected=[32, True, False, None],
+        expected=[37, True, False, None],
     ),
     Repro(
         name="the_debug_renderer_names_the_implementation",
@@ -2859,7 +2859,7 @@ CASES = (
     Repro(
         name="the_navigation_entry_carries_this_documents_milestones",
         baseline_reference=True,
-        note="The document is its own resource: 48 fields, its milestones, and a duration "
+        note="The document is its own resource: 50 fields, its milestones, and a duration "
              "that runs from its start to its load event.",
         script="""(() => {
   const entry = performance.getEntriesByType('navigation')[0];
@@ -2870,13 +2870,13 @@ CASES = (
           entry.duration === entry.loadEventEnd - entry.startTime,
           Object.keys(entry.toJSON()).length];
 })()""",
-        expected=[True, "navigation", True, "navigation", "navigate", 0, True, True, True, 48],
+        expected=[True, "navigation", True, "navigation", "navigate", 0, True, True, True, 50],
     ),
     Repro(
         name="a_fetched_script_leaves_a_resource_entry",
         baseline_reference=True,
         note="The page times its own script fetch and its observer hears about it; the "
-             "entry reports the 34 fields Chrome writes.",
+             "entry reports the 36 fields Chrome writes.",
         html=(page(head="""<script>
             window.__seen = [];
             new PerformanceObserver(list => {
@@ -2894,7 +2894,7 @@ CASES = (
           entries.every(entry => entry.fetchStart === entry.startTime
                                  && entry.responseEnd >= entry.responseStart
                                  && entry.duration >= 0
-                                 && Object.keys(entry.toJSON()).length === 34),
+                                 && Object.keys(entry.toJSON()).length === 36),
           window.__seen.length > 0];
 })()""",
         expected=[1, True, True, True],
@@ -4485,13 +4485,10 @@ CASES = (
             return [[style.length, style[0], style.getPropertyValue('margin')],
                     sheet.cssRules[0].cssText, sheet.cssRules[1].cssText];
         })()""",
-        expected=[[1, "margin", "0"], "p { margin: 0; }", "div { top: 0; }"],
-        known_divergence="a declaration block is kept as written here: the shorthand is not"
-                         " expanded into its longhands and a bare zero keeps no unit, so a"
-                         " rule's style reports one declaration where Chrome reports four"
-                         " and the text reads 0 where Chrome reads 0px. The same gap applies"
-                         " to an element's inline style, which is why it is written down"
-                         " rather than fixed in the rule layer alone.",
+        expected=[[1, "margin", "0"], "p { margin: 0px; }", "div { top: 0px; }"],
+        known_divergence="a rule's declaration block keeps a shorthand as one declaration "
+                         "instead of expanding it into its longhands, so style.length is one "
+                         "where Chrome reports four; cssText serializes 0px like Chrome.",
     ),
     Repro(
         name="a_sheet_is_edited_in_place_by_insert_and_delete",

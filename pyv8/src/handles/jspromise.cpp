@@ -142,11 +142,9 @@ PyObject *
 js_promise_repr(js_promise* self)
 {
     if (!js_object_require_active(&self->base)) return nullptr;
-    static PyObject* promise_repr = NULL;
+    static PyObject* const promise_repr = PyUnicode_InternFromString("[object Promise]");
     if (promise_repr == NULL)
-    {
-        promise_repr = PyUnicode_InternFromString("[object Promise]");
-    }
+        return NULL;
     Py_INCREF((PyObject*)promise_repr);
     return promise_repr;
 }

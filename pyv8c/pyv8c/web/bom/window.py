@@ -251,7 +251,7 @@ def fetch_like(services, interface_name, request, options, initiator_url=None):
     handle = loader.load_resource_async(req.get_url(), {
         "method": req.get_method(), "headers": req.get_headers(), "body": req._body,
         "timeout": req._timeout, "credentials": req._credentials, "mode": req._mode,
-        "redirect": req._redirect, "resource_type": "fetch",
+        "redirect": req._redirect, "cache": req._cache, "resource_type": "fetch",
         "initiator_url": initiator_url,
     }, deliver)
     #: A fetch the caller aborted: drop the load and reject with the reason.
@@ -265,6 +265,13 @@ def fetch_like(services, interface_name, request, options, initiator_url=None):
     if req._signal is not None:
         req._signal._subscribe(abort)
     return promise
+
+
+def _security_token(origin):
+    """Equal for two origins exactly when the cross-origin check would allow."""
+    if not isinstance(origin, tuple) or not origin or origin[0] == "opaque":
+        return None
+    return "|".join(str(part) for part in origin)
 
 
 @interface('Window', 'WindowProperties')
@@ -296,6 +303,8 @@ class Window(_SchedulingMixin, WindowProperties):
         super().__init__(services=services, **kw); self._services = services
         self._origin = getattr(services, "_origin", ("opaque", object()))
         self._storage_origin = self._origin
+        #: The event whose listeners are running, read through ``window.event``.
+        self._current_event = pyv8.Undefined
         self._location_cache = None
         #: Set for a window a frame owns; the element is what survives navigation.
         self._frame_element = None
@@ -458,6 +467,27 @@ class Window(_SchedulingMixin, WindowProperties):
     def __v8_cross_origin_index_del__(self, index):
         deny_cross_origin()
 
+    _security_context = None
+
+    @property
+    def _origin(self):
+        return self._origin_value
+
+    @_origin.setter
+    def _origin(self, value):
+        self._origin_value = value
+        if self._security_context is not None:
+            self._security_context.set_security_token(_security_token(value))
+
+    def _attach_security_context(self, context):
+        """Give this window's origin to *context* as its V8 security token.
+
+        Equal tokens skip the access check, which is how same-origin frames reach
+        each other. An opaque origin keeps the context's own token.
+        """
+        self._security_context = context
+        context.set_security_token(_security_token(self._origin))
+
     @classmethod
     def _bind_context(cls, context, window):
         cls._context_origins[id(context)] = (window, window._origin)
@@ -536,6 +566,9 @@ class Window(_SchedulingMixin, WindowProperties):
                      if node._child_services is not None)
 
     def get_document(self): self._require_same_origin(); return self._services.document_services.document
+    def fn_getSelection(self, *_extra):
+        self._require_same_origin()
+        return self._services.document_services.document.fn_getSelection()
     def get_frames(self): return self
     def get_length(self): return len(self._frame_windows())
     def get_closed(self): return bool(getattr(self._services, "closed", False))
@@ -621,7 +654,7 @@ class Window(_SchedulingMixin, WindowProperties):
         self._require_same_origin()
         return bool(self._services.realm_services.cross_origin_isolated)
 
-    def get_originAgentCluster(self): self._require_same_origin(); return False
+    def get_originAgentCluster(self): self._require_same_origin(); return True
     def get_credentialless(self): self._require_same_origin(); return False
 
     def get_status(self):
@@ -640,8 +673,14 @@ class Window(_SchedulingMixin, WindowProperties):
         if parent is self or parent._origin != self._accessor_origin():
             return pyv8.Null
         document = parent._services.document_services.document
-        return next((frame for frame in document.fn_querySelectorAll("iframe")
-                     if frame._child_services is not None
+        def frames(root):
+            for node in root._descendants():
+                yield node
+                shadow = getattr(node, "_shadow_root", None)
+                if shadow is not None:
+                    yield from frames(shadow)
+        return next((frame for frame in frames(document)
+                     if getattr(frame, "_child_services", None) is not None
                      and frame._child_services.window is self), pyv8.Null)
 
     def get_performance(self):
@@ -651,6 +690,10 @@ class Window(_SchedulingMixin, WindowProperties):
     def get_crypto(self):
         self._require_same_origin()
         return self._window_value("crypto")
+
+    # Same-realm [SameObject] reads are answered from the value the first call kept.
+    # Another realm still runs these getters, including the same-origin check.
+    get_performance.__v8_native__ = get_crypto.__v8_native__ = "same_object"
 
     def get_customElements(self):
         self._require_same_origin()
@@ -696,7 +739,10 @@ class Window(_SchedulingMixin, WindowProperties):
 
     #: Chrome knows these names and answers undefined -- they gate on a secure
     #: context, or are gone -- so the value is the same and the log is quiet.
-    def get_event(self): self._require_same_origin(); return pyv8.Undefined
+    def get_event(self):
+        """Legacy ``window.event``: the event being dispatched in this window."""
+        self._require_same_origin()
+        return getattr(self, "_current_event", pyv8.Undefined)
     def get_caches(self):
         """Cache Storage is secure-context only, so an insecure page has none."""
         self._require_same_origin()
@@ -750,6 +796,8 @@ class Window(_SchedulingMixin, WindowProperties):
     def fn_btoa(self, data=MISSING, *_extra):
         from .utils import base64_like
         return base64_like('Window', 'btoa', data)
+
+    fn_atob.__v8_native__, fn_btoa.__v8_native__ = "atob", "btoa"
 
     def fn_queryLocalFonts(self, options=None, *_extra):
         """The machine's fonts, behind the gates Chromium puts in front of them.
@@ -808,6 +856,8 @@ class Window(_SchedulingMixin, WindowProperties):
         # The sender is the window that called, which need not be this one.
         self._post_message(Window._calling_window(self) or self, message, target_origin, transfer)
 
+    fn_postMessage.__v8_native__ = "post_message"
+
     def fn_webkitRequestFileSystem(self, type=MISSING, size=MISSING, success=MISSING, error=pyv8.Undefined, *_extra):
         if type is MISSING: raise missing_error("Window", "webkitRequestFileSystem", 4, 0, constructor=False)
         if size is MISSING: raise missing_error("Window", "webkitRequestFileSystem", 4, 1, constructor=False)
@@ -858,6 +908,8 @@ class Window(_SchedulingMixin, WindowProperties):
         from ..css.cascade import computed_style_object
         from ..dom.layout import layout_snapshot
         return computed_style_object(element, layout_snapshot=layout_snapshot)
+
+    fn_getComputedStyle.__v8_native__ = "computed_style"
 
     def _post_message(self, source, message, target_origin="/", transfer=()):
         from ..page_errors import dom_exception

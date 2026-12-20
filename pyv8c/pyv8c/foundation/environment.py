@@ -390,6 +390,8 @@ FIELDS: tuple[Field, ...] = (
     Field("platform", _text, True),
     Field("language", _text, True),
     Field("languages", _tokens, True),
+    #: The browser UI locale; GeoIP overrides navigator languages, not UI strings.
+    Field("ui_language", _optional_text, False),
     #: Browser UI strings can differ from navigator.languages.
     Field("form_controls.submit_label", _text, default="Submit"),
     Field("form_controls.reset_label", _text, default="Reset"),
@@ -417,6 +419,8 @@ FIELDS: tuple[Field, ...] = (
     Field("screen.height", _integer, True),
     Field("screen.avail_width", _integer, True),
     Field("screen.avail_height", _integer, True),
+    Field("screen.avail_left", _integer, True, default=0),
+    Field("screen.avail_top", _integer, True, default=0),
     Field("screen.color_depth", _integer, True),
     Field("screen.pixel_depth", _integer, True),
     Field("geolocation.permission", _enum("prompt", "denied", "granted"), default="prompt"),
@@ -516,6 +520,8 @@ class ScreenView:
     avail_height: int
     color_depth: int
     pixel_depth: int
+    avail_left: int = 0
+    avail_top: int = 0
 
 
 @dataclass(frozen=True)
@@ -695,6 +701,7 @@ def _derive(values):
     return {
         "app_version": user_agent.removeprefix("Mozilla/"),
         "language": str(tuple(values["languages"])[0]),
+        "ui_language": values.get("ui_language") or str(tuple(values["languages"])[0]),
         "client_hints.brands": brands,
         "client_hints.mobile": "Mobile" in user_agent,
         "client_hints.platform": _platform_name(user_agent, str(values["client_hints.platform"])),
@@ -785,6 +792,7 @@ class BrowserEnvironment:
             values["screen.width"], values["screen.height"],
             values["screen.avail_width"], values["screen.avail_height"],
             values["screen.color_depth"], values["screen.pixel_depth"],
+            values["screen.avail_left"], values["screen.avail_top"],
         ))
         object.__setattr__(self, "geolocation", GeolocationView(
             values["geolocation.permission"], values["geolocation.latitude"],

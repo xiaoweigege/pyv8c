@@ -331,6 +331,14 @@ class MouseInput:
         viewport = page.window._environment.viewport
         return x + viewport.screen_x, y + viewport.screen_y
 
+    def _offset_position(self, target):
+        """Pointer coordinates relative to *target*'s padding box, or ``None``."""
+        boxes, _ = layout_snapshot(self._page.document)
+        box = boxes.get(target) if boxes else None
+        if box is None:
+            return None
+        return self._x - box.padding_box_left, self._y - box.padding_box_top
+
     def _emit(self, event_type, target, *, button=0, detail=0, related=None,
               bubbles=True, cancelable=True, event_class=None, propagates=True,
               coalesced=(), boundary_capture=False):
@@ -363,6 +371,14 @@ class MouseInput:
         if related is not None:
             options["relatedTarget"] = related
         interface = event_class or ("PointerEvent" if (event_type.startswith("pointer") or event_type == "click") else "MouseEvent")
+        offset = self._offset_position(target)
+        if offset is not None:
+            # Pointer events keep the fractional position; mouse and click events
+            # report whole pixels rounded from the unfloored position, as Chrome does.
+            if interface == "PointerEvent" and event_type != "click":
+                options["offsetX"], options["offsetY"] = offset
+            else:
+                options["offsetX"], options["offsetY"] = _pixel(offset[0]), _pixel(offset[1])
         if interface == "PointerEvent":
             options.update({"pointerId": POINTER_ID, "pointerType": "mouse", "isPrimary": event_type != "click", "pressure": 0.5 if self._bits else 0})
             if coalesced:

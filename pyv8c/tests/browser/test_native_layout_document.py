@@ -63,6 +63,39 @@ def test_snapshot_metadata_tracks_style_changes_and_preserves_old_geometry():
     assert first.offset_parent(5) == 3
 
 
+def test_used_css_size_matches_content_box_and_writing_mode():
+    engine = LayoutDocument()
+    html = (1, 0, 0, 'html', None, {'display': 'block'}, None, [])
+    body = (2, 1, 0, 'body', None, {'display': 'block'}, None, [])
+    block = (3, 2, 0, 'div', None, {
+        'display': 'block', 'width': '80px', 'height': '20px',
+    }, None, [])
+    inline = (4, 2, 1, 'span', None, {'display': 'inline'}, None, [])
+    padded = (5, 2, 2, 'div', None, {
+        'display': 'block', 'width': '40px', 'height': '20px', 'padding': '2px',
+        'border-width': '1px', 'border-style': 'solid', 'box-sizing': 'content-box',
+    }, None, [])
+    vertical = (6, 2, 3, 'div', None, {
+        'display': 'block', 'width': '30px', 'height': '50px', 'writing-mode': 'vertical-rl',
+    }, None, [])
+    geometry = engine.solve(
+        0, (200, 200), [html, body, block, inline, padded, vertical], [], True)
+    assert geometry.native_ptr() != 0
+    assert geometry.used_css_size(3, 'width') == '80px'
+    assert geometry.used_css_size(3, 'height') == '20px'
+    assert geometry.used_css_size(3, 'inline-size') == '80px'
+    assert geometry.used_css_size(3, 'block-size') == '20px'
+    assert geometry.used_css_size(3, 'inlineSize') == '80px'
+    assert geometry.used_css_size(4, 'width') is None
+    assert geometry.used_css_size(4, 'height') is None
+    assert geometry.used_css_size(5, 'width') == '40px'
+    assert geometry.used_css_size(5, 'height') == '20px'
+    assert geometry.used_css_size(6, 'width') == '30px'
+    assert geometry.used_css_size(6, 'height') == '50px'
+    assert geometry.used_css_size(6, 'inline-size') == '50px'
+    assert geometry.used_css_size(6, 'block-size') == '30px'
+
+
 async def test_single_point_update_and_clean_reads_share_native_snapshot(page, monkeypatch):
     from pyv8c.web.dom import layout
 
@@ -260,3 +293,38 @@ async def test_deep_document_solves_on_initial_read_and_after_mutation(page):
         target.style.width = '35px';
         return [before.width, target.offsetWidth];
     })()''') == [25, 35]
+
+
+def test_viewport_grid_tracks_are_resolved_again_after_resize():
+    engine = LayoutDocument()
+    grid = (1, 0, 0, 'div', None, {
+        'display': 'grid',
+        'grid-template-columns': 'repeat(2, minmax(20vw, 25vw))',
+        'grid-template-rows': '50vh',
+    }, None, [])
+    item = (2, 1, 0, 'div', None, {'grid-column': '2'}, None, [])
+    first = engine.solve(0, (400, 300), [grid, item], [], True)
+    resized = engine.solve(first.version, (200, 400), [], [], False)
+    assert first.client_rect(2) == (100, 0, 100, 150)
+    assert resized.client_rect(2) == (50, 0, 50, 200)
+
+
+@pytest.mark.parametrize('resize', [False, True], ids=['initial', 'resized'])
+def test_viewport_restyle_preserves_absolute_static_anchor(resize):
+    engine = LayoutDocument()
+    rows = [
+        (1, 0, 0, 'div', None, {}, None, []),
+        (2, 1, 0, 'div', None, {
+            'display': 'flex', 'flex-direction': 'column', 'gap': '10px',
+        }, None, []),
+        (3, 2, 0, 'div', None, {'height': '10px'}, None, []),
+        (4, 2, 1, 'div', None, {
+            'position': 'absolute', 'width': '20px', 'height': '10px',
+        }, None, []),
+        (5, 2, 2, 'div', None, {'height': '10px'}, None, []),
+    ]
+    result = engine.solve(0, (200, 200), rows, [], True)
+    if resize:
+        result = engine.solve(result.version, (400, 300), [], [], False)
+    assert result.client_rect(2)[3] == 30
+    assert result.client_rect(5)[1] == 20

@@ -179,10 +179,10 @@ async def _chrome_log(reference, steps):
         (await page.close())
 
 
-async def _here_log(steps):
+async def _here_log(steps, platform):
     from pyv8c.async_api import Browser
 
-    browser = (await Browser(stub_logging="off").__aenter__())
+    browser = (await Browser(stub_logging="off", environment={"platform": platform}).__aenter__())
     try:
         page = browser.new_profile().new_page()
         (await page.set_content(PAGE.replace("__RECORDER__", RECORDER), url=URL, wait_until="commit"))
@@ -193,7 +193,16 @@ async def _here_log(steps):
 
 
 @pytest.fixture(scope="module")
-async def compared(request, reference):
+async def input_platform(reference):
+    page = await reference.browser.new_page()
+    try:
+        return await page.evaluate("navigator.platform")
+    finally:
+        await page.close()
+
+
+@pytest.fixture(scope="module")
+async def compared(request, reference, input_platform):
     """Both browsers' logs for one scenario, or a skip when Chrome cannot run.
 
     Move events are dropped for every scenario that is not only about moving:
@@ -203,7 +212,7 @@ async def compared(request, reference):
     """
     name = request.param
     steps = SCENARIOS[name]
-    chrome, here = (await _chrome_log(reference, steps)), (await _here_log(steps))
+    chrome, here = (await _chrome_log(reference, steps)), (await _here_log(steps, input_platform))
     if name in MOVE_SCENARIOS:
         return chrome, here
     return ([row for row in chrome if row[0] not in COALESCED_MOVES],
@@ -224,10 +233,10 @@ async def test_the_same_scenarios_agree_on_the_coordinates_too(compared):
 
 
 @pytest.fixture(scope="module")
-async def timestamped(reference):
+async def timestamped(reference, input_platform):
     """One scenario's logs, for the question the sequence comparison does not ask."""
     steps = SCENARIOS["click-a-button"]
-    return (await _chrome_log(reference, steps)), (await _here_log(steps))
+    return (await _chrome_log(reference, steps)), (await _here_log(steps, input_platform))
 
 
 async def test_both_browsers_stamp_events_on_the_documents_own_clock(timestamped):

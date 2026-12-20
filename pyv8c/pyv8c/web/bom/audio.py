@@ -89,10 +89,13 @@ class AudioParam:
         self._fixed_automation_rate = None
         #: ``(time, value, kind, time constant)``, in time order.
         self._events = []
+        #: Whether the attribute setter has run; Blink schedules an event at the current time.
+        self._value_assigned = False
 
     def get_value(self): return self._value
     def set_value(self, value):
         self._value = min(self._maximum, max(self._minimum, _float32(value, "AudioParam.value")))
+        self._value_assigned = True
     def get_defaultValue(self): return self._default
     def get_minValue(self): return self._minimum
     def get_maxValue(self): return self._maximum
@@ -206,8 +209,11 @@ def _target(event, start, seconds):
 #: How many points one period of a waveform is sampled into.
 _WAVE_POINTS = 4096
 
-# Blink uses four float lanes for ordinary k-rate oscillators on x86.
+# Blink uses four float lanes for ordinary k-rate oscillators on x86 and NEON
+# ARM; the two kernels differ slightly in how they form each lane's index.
 _OSCILLATOR_X86 = platform.machine().lower() in ('amd64', 'x86_64', 'x86', 'i386', 'i686')
+_OSCILLATOR_ARM = platform.machine().lower() in ('arm64', 'aarch64')
+_OSCILLATOR_SIMD = _OSCILLATOR_X86 or _OSCILLATOR_ARM
 
 
 #: The tables built so far, keyed by the waveform and the harmonics it may carry.
@@ -215,21 +221,20 @@ _WAVE_TABLES = {}
 
 
 @lru_cache(maxsize=1024)
-def _chrome_wave_bands(frequency, rate):
-    f = lambda x: _float32(x, 'oscillator band')
-    ratio = f(frequency / f(rate / _WAVE_POINTS))
-    cents = f(f(math.log2(ratio)) * 1200.)
-    pitch = min(35., max(0., f(1. + f(cents / 400.))))
-    index = int(pitch)
-    return index, min(index + 1, 35), f(pitch - index)
+def _chrome_wave_bands(frequency, rate, sample_accurate=False):
+    from ..._native import audio as native_audio
+    return native_audio.oscillator_bands(
+        _float32(frequency, 'oscillator band'), _float32(rate, 'oscillator band'),
+        sample_accurate)
 
 
-def _chrome_waveform(kind, phase, frequency, rate):
+def _chrome_waveform(kind, phase, frequency, rate, scalar, increment, sample_accurate=False):
     """Read FFT bands using the same interpolation as the batch renderer."""
     from ..._native import audio as native_audio
-    high, low, mix = _chrome_wave_bands(frequency, rate)
+    high, low, mix = _chrome_wave_bands(frequency, rate, sample_accurate)
     return native_audio.oscillator_waveform(
-        ('sine', 'square', 'sawtooth', 'triangle').index(kind), phase, high, low, mix)
+        ('sine', 'square', 'sawtooth', 'triangle').index(kind),
+        phase, high, low, mix, scalar, increment)
 
 
 def _coefficients(kind, limit):
@@ -309,16 +314,18 @@ def _wave_table(kind, partials):
     return table
 
 
-def _waveform(kind, phase, frequency, rate):
+def _waveform(kind, phase, frequency, rate, scalar=False, increment=0.0,
+              sample_accurate=False):
     """One sample of the waveform, band-limited to the harmonics *frequency* can carry."""
     if kind == "custom":
         return 0.0
     limit = int(rate / 2 / frequency) if frequency > 0 else 0
     if limit < 1:
         return 0.0
-    if (_OSCILLATOR_X86 and 24000 < rate <= 88200
-            and frequency * (_WAVE_POINTS / rate) >= .3 and frequency <= rate / 2):
-        return _chrome_waveform(kind, phase, frequency, rate)
+    if (_OSCILLATOR_SIMD and 24000 < rate <= 88200
+            and 0 < frequency <= rate / 2):
+        return _chrome_waveform(kind, phase, frequency, rate, scalar, increment,
+                                sample_accurate)
     # Chromium creates three band-limited tables per octave and blends the
     # adjacent tables. A hard Nyquist cutoff changes low-frequency waveforms.
     if 24000 < rate <= 88200 and frequency <= rate / 2:
@@ -482,18 +489,30 @@ class OscillatorNode(AudioScheduledSourceNode):
         frequency = self._frequency.value_at(seconds) * 2.0 ** (detune / 1200.0)
         rate_scale = _float32(_WAVE_POINTS / rate, "OscillatorNode rate scale")
         increment = _float32(frequency * rate_scale, "OscillatorNode phase increment")
-        # Chromium's x86 k-rate path advances four float indices within each
+        # Chromium's SIMD k-rate path advances four float indices within each
         # render quantum, while preserving a double-precision phase across it.
-        # Keep changing automation and nonzero-start oscillators on the general
-        # path. A setValueAtTime at zero is constant for the whole render.
+        # A value assignment or zero-time setValueAtTime event puts the first
+        # quantum on the sample-accurate path, which uses the four-lane wave
+        # band lookup with double-precision indices. Keep changing automation
+        # and nonzero-start oscillators on the general path.
         frequency_constant = all(event[0] <= 0 and event[2] == 'value'
                                  for event in self._frequency._events)
         detune_constant = all(event[0] <= 0 and event[2] == 'value'
                               for event in self._detune._events)
+        has_start_event = (
+            self._frequency._value_assigned or self._detune._value_assigned
+            or any(event[0] <= 0 for event in self._frequency._events)
+            or any(event[0] <= 0 for event in self._detune._events))
         frame = round(seconds * rate)
-        vector = (_OSCILLATOR_X86 and self._start == 0 and self._type != 'custom'
-                  and frequency_constant and detune_constant
-                  and frame >= RENDER_QUANTUM and 24000 < rate <= 88200 and increment >= .3)
+        simd = (_OSCILLATOR_SIMD and self._start == 0 and self._type != 'custom'
+                and frequency_constant and detune_constant
+                and 24000 < rate <= 88200)
+        if simd and has_start_event and frame < RENDER_QUANTUM:
+            arate_first = True
+            vector = False
+        else:
+            arate_first = False
+            vector = simd and increment >= .3 and (frame >= RENDER_QUANTUM or not has_start_event)
         from ..._native import audio as native_audio
         phase, next_phase, lanes, lane, previous_increment = native_audio.oscillator_phase_step(
             self._phase, self._vector_lanes, self._vector_lane,
@@ -502,7 +521,8 @@ class OscillatorNode(AudioScheduledSourceNode):
             sample = self._periodic.sample(phase, frequency, rate)
         else:
             sample = _waveform("sine" if self._type == "custom" else self._type,
-                               phase, frequency, rate)
+                               phase, frequency, rate, not vector, increment,
+                               arate_first)
         # Blink computes the wavetable rate scale and increment as floats,
         # then accumulates the read index in double precision.
         self._phase = next_phase
@@ -514,7 +534,7 @@ class OscillatorNode(AudioScheduledSourceNode):
 
 def _constant_oscillator_batch(node, length, rate):
     """Render a supported constant oscillator ahead of the sample loop."""
-    if (not _OSCILLATOR_X86 or not length or not 24000 < rate <= 88200
+    if (not _OSCILLATOR_SIMD or not length or not 24000 < rate <= 88200
             or node._start != 0 or node._stop < length / rate or node._phase != 0
             or node._vector_lanes is not None or node._type == 'custom'):
         return None
@@ -527,15 +547,19 @@ def _constant_oscillator_batch(node, length, rate):
         if not math.isfinite(frequency) or not 0 < frequency <= rate / 2:
             return None
         increment = _float32(frequency * _float32(_WAVE_POINTS / rate, 'rate'), 'increment')
-        if increment < .3 or frequency * (_WAVE_POINTS / rate) < .3:
-            return None
         high, low, mix = _chrome_wave_bands(frequency, rate)
     except (OverflowError, ValueError):
         return None
+    has_start_event = (
+        node._frequency._value_assigned or node._detune._value_assigned
+        or any(event[0] <= 0 for event in node._frequency._events)
+        or any(event[0] <= 0 for event in node._detune._events))
+    arate_bands = (_chrome_wave_bands(frequency, rate, True)
+                   if has_start_event else None)
     from ..._native import audio as native_audio
     payload, phase, lanes, lane = native_audio.oscillator_block(
         ('sine', 'square', 'sawtooth', 'triangle').index(node._type),
-        length, increment, high, low, mix)
+        length, increment, high, low, mix, arate_bands, not has_start_event)
     values = array.array('f')
     values.frombytes(payload)
     if sys.byteorder != 'little':
@@ -679,6 +703,7 @@ class AudioBuffer:
 
     def get_length(self): return self._length
     def get_sampleRate(self): return self._sample_rate
+    get_sampleRate.__v8_native__ = "constant"
     def get_numberOfChannels(self): return self._channels
     def get_duration(self):
         return self._length / self._sample_rate if self._sample_rate else 0.0
@@ -765,6 +790,7 @@ class BaseAudioContext(EventTarget):
     def get_destination(self): return self._destination
     def get_listener(self): return self._listener
     def get_sampleRate(self): return self._sample_rate
+    get_sampleRate.__v8_native__ = "constant"
     def get_currentTime(self):
         if self._rendered is not None:
             return self._rendered

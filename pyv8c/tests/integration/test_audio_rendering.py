@@ -4,7 +4,7 @@ import sys
 import pytest
 
 from pyv8c.async_api import Browser
-from pyv8c.web.bom.audio import _OSCILLATOR_X86
+from pyv8c.web.bom.audio import _OSCILLATOR_ARM, _OSCILLATOR_SIMD
 
 RATE = 44100
 LENGTH = 512
@@ -105,7 +105,7 @@ async def test_a_waveform_keeps_the_amplitude_of_the_harmonics_it_has_left():
         (await browser.close())
 
 
-@pytest.mark.skipif(not _OSCILLATOR_X86, reason='Chrome reference uses x86 vector interpolation')
+@pytest.mark.skipif(not _OSCILLATOR_SIMD, reason='Chrome reference uses vector interpolation')
 @pytest.mark.parametrize('frequency_setting', ['o.frequency.value = 10000;',
                                                'o.frequency.setValueAtTime(10000, 0);'])
 async def test_triangle_phase_matches_chrome_across_render_quanta(frequency_setting):
@@ -122,18 +122,30 @@ async def test_triangle_phase_matches_chrome_across_render_quanta(frequency_sett
         """))
     finally:
         (await browser.close())
-    assert samples == pytest.approx([
-        0.25547096133232117, 0.1832147240638733, -0.28270959854125977,
-        0.3775476813316345, -0.08072683960199356, -0.512229323387146,
-        -0.3517583906650543, 0.12653622031211853, 0.8106836676597595,
-        0.44241952896118164, -0.6077620387077332, -0.6193006634712219,
-        0.4275202751159668, 0.7437264323234558, -0.21106889843940735,
-        -0.8051546812057495, -0.02326374314725399, 0.7983841300010681,
-        0.25562307238578796, -0.7239880561828613, -0.4663325846195221,
-    ], abs=5e-7)
+    if _OSCILLATOR_ARM:
+        expected = [
+            0.2554709017276764, 0.18321475386619568, -0.28270959854125977,
+            0.3775477409362793, -0.08072679489850998, -0.5122293829917908,
+            -0.3517584204673767, 0.1265362799167633, 0.8106836676597595,
+            0.44241955876350403, -0.6077619791030884, -0.6193006634712219,
+            0.4275202453136444, 0.7437264323234558, -0.21106886863708496,
+            -0.80515456199646, -0.023263785988092422, 0.7983842492103577,
+            0.2556230127811432, -0.7239881157875061, -0.4663326144218445,
+        ]
+    else:
+        expected = [
+            0.25547096133232117, 0.1832147240638733, -0.28270959854125977,
+            0.3775476813316345, -0.08072683960199356, -0.512229323387146,
+            -0.3517583906650543, 0.12653622031211853, 0.8106836676597595,
+            0.44241952896118164, -0.6077620387077332, -0.6193006634712219,
+            0.4275202751159668, 0.7437264323234558, -0.21106889843940735,
+            -0.8051546812057495, -0.02326374314725399, 0.7983841300010681,
+            0.25562307238578796, -0.7239880561828613, -0.4663325846195221,
+        ]
+    assert samples == pytest.approx(expected, abs=5e-7)
 
 
-@pytest.mark.skipif(sys.platform != 'win32' or not _OSCILLATOR_X86,
+@pytest.mark.skipif(sys.platform != 'win32' or not _OSCILLATOR_SIMD,
                     reason='reference vector is from Chrome 157 on Windows x86')
 async def test_offline_triangle_compressor_matches_chrome_float32_sum():
     browser, page = (await _open())
@@ -153,7 +165,7 @@ async def test_offline_triangle_compressor_matches_chrome_float32_sum():
     assert total == 124.04347776696522
 
 
-@pytest.mark.skipif(sys.platform != 'win32' or not _OSCILLATOR_X86,
+@pytest.mark.skipif(sys.platform != 'win32' or not _OSCILLATOR_SIMD,
                     reason='reference samples are from Chrome 157 on Windows x86')
 async def test_compressor_automation_clamps_after_interpolation_at_render_quanta():
     browser, page = (await _open())

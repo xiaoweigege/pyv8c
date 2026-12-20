@@ -37,16 +37,13 @@ from .devices import HID, USB, XRSystem
 from .keyboard import Keyboard
 from .locks import LockManager, WakeLock
 from .storage import StorageBucketManager
+from .webgpu import (GPU, GPUAdapter, GPUAdapterInfo, GPUDevice, GPUQueue,
+                     GPUSupportedFeatures, GPUSupportedLimits, WGSLLanguageFeatures,
+                     GPUTexture, GPUTextureView, GPUBuffer, GPUShaderModule,
+                     GPURenderPipeline, GPUCommandEncoder, GPURenderPassEncoder,
+                     GPUCommandBuffer)
 
 
-#: The WGSL extensions Chrome reports, which the feature list is measured from.
-_WGSL_LANGUAGE_FEATURES = (
-    "buffer_view", "immediate_address_space", "linear_indexing",
-    "packed_4x8_integer_dot_product", "pointer_composite_access",
-    "readonly_and_readwrite_storage_textures", "subgroup_id", "subgroup_uniformity",
-    "swizzle_assignment", "texture_and_sampler_let", "texture_formats_tier1",
-    "uniform_buffer_standard_layout", "unrestricted_pointer_parameters",
-)
 from .url import URLSearchParams
 from .utils import (is_secure_context, promise_receiver_error,
                     promise_rejected_in_caller_realm, settled as _settled,
@@ -949,9 +946,14 @@ class StorageManager:
 
     def fn_estimate(self, *_extra):
         temporary = self._environment.storage.temporary
-        return _settled(self._services, value={"quota": temporary.quota,
-                                               "usage": temporary.usage,
-                                               "usageDetails": {}})
+        from .opfs import bucket_usage
+        file_system = bucket_usage(self._services) if self._services is not None else 0
+        usage = temporary.usage + file_system
+        # Chrome adds origin filesystem usage to both the reported usage and quota.
+        details = {"fileSystem": file_system} if file_system else {}
+        return _settled(self._services, value={"quota": temporary.quota + file_system,
+                                               "usage": usage,
+                                               "usageDetails": details})
 
     def fn_persisted(self, *_extra):
         return _settled(self._services, value=False)
@@ -1100,8 +1102,8 @@ class Navigator:
         if not cores: return 0
         return 1 if cores <= 2 else 2 if cores <= 4 else 3 if cores <= 8 else 4
     def fn_getGamepads(self, *_extra):
-        """Four slots, all null until a device connects."""
-        return [pyv8.Null] * 4
+        """Eight slots, all null until a device connects."""
+        return [pyv8.Null] * 8
     def get_deviceMemory(self): return self._environment.device_memory
     def get_maxTouchPoints(self): return self._environment.max_touch_points
     def get_vendor(self): return self._environment.vendor
@@ -1240,116 +1242,16 @@ class Navigator:
         return realm.promise_resolve(battery) if realm is not None else battery
 
 
-@interface('WGSLLanguageFeatures', None)
-class WGSLLanguageFeatures:
-    """The WGSL extensions this build understands, measured from Chrome.
-
-    Set iteration publishes each extension name as both key and value.
-    """
-
-    def __init__(self, names=_WGSL_LANGUAGE_FEATURES, **_):
-        self._names = tuple(str(name) for name in names)
-
-    def get_size(self): return len(self._names)
-
-    def fn_has(self, name=MISSING, *_extra):
-        if name is MISSING:
-            raise missing_error('WGSLLanguageFeatures', 'has', 1, 0, constructor=False)
-        return str(dom_string(name)) in self._names
-
-    def __v8_iteration_source__(self):
-        items = iter(tuple((name, name) for name in self._names))
-        return lambda: next(items, None)
-
-
-
-@interface('GPU', None)
-class GPU:
-    """The entry point to WebGPU, as a browser without a backend reports it."""
-
-    def __init__(self, services=None, **_):
-        self._services = services
-        self._features = None
-
-    def get_wgslLanguageFeatures(self):
-        if self._features is None:
-            environment = environment_of(self._services)
-            gpu = getattr(environment, "gpu", None) if environment is not None else None
-            names = gpu.wgsl_features if gpu is not None and gpu.wgsl_features else None
-            self._features = WGSLLanguageFeatures(names=names or _WGSL_LANGUAGE_FEATURES)
-        return self._features
-
-    def fn_getPreferredCanvasFormat(self, *_extra):
-        """The spec's default, and what Chrome reports on this platform."""
-        return "bgra8unorm"
-
-    def fn_requestAdapter(self, *_extra):
-        """The adapter the reference machine reports, shaped as the API describes one."""
-        invalid = promise_receiver_error(self, GPU, 'requestAdapter')
-        if invalid is not None:
-            return invalid
-        realm = getattr(self._services, "realm_services", None)
-        if realm is None:
-            return pyv8.Null
-        if not getattr(self._services, 'gpu_enabled', True):
-            return realm.promise_resolve(pyv8.Null)
-        environment = environment_of(self._services)
-        gpu = getattr(environment, "gpu", None) if environment is not None else None
-        adapter_data = getattr(gpu, "adapter", None) or {}
-        features = adapter_data.get("features") or _GPU_ADAPTER_FEATURES
-        limits = adapter_data.get("limits") or _GPU_ADAPTER_LIMITS
-        info = adapter_data.get("info") or _GPU_ADAPTER_INFO
-        context = realm.v8_context
-        adapter = context.freeze({
-            "features": set(features),
-            "limits": context.freeze(dict(limits)),
-            "info": context.freeze(dict(info)),
-            "isFallbackAdapter": False,
-        })
-        return realm.promise_resolve(adapter)
-
-
-#: What chrome-win64 154's adapter reports; captured from a real context.
-_GPU_ADAPTER_FEATURES = (
-    "depth32float-stencil8", "rg11b10ufloat-renderable", "texture-formats-tier1",
-    "bgra8unorm-storage", "texture-compression-bc", "dual-source-blending",
-    "core-features-and-limits", "float32-filterable", "indirect-first-instance",
-    "float32-blendable", "depth-clip-control", "texture-compression-bc-sliced-3d",
-    "shader-f16", "texture-formats-tier2", "timestamp-query", "clip-distances",
-    "primitive-index", "texture-component-swizzle", "subgroups",
-)
-_GPU_ADAPTER_LIMITS = {
-    "maxTextureDimension1D": 16384, "maxTextureDimension2D": 16384,
-    "maxTextureDimension3D": 2048, "maxTextureArrayLayers": 2048, "maxBindGroups": 4,
-    "maxBindGroupsPlusVertexBuffers": 24, "maxBindingsPerBindGroup": 1000,
-    "maxDynamicUniformBuffersPerPipelineLayout": 10,
-    "maxDynamicStorageBuffersPerPipelineLayout": 8,
-    "maxSampledTexturesPerShaderStage": 48, "maxSamplersPerShaderStage": 16,
-    "maxStorageBuffersPerShaderStage": 16, "maxStorageTexturesPerShaderStage": 8,
-    "maxUniformBuffersPerShaderStage": 12, "maxUniformBufferBindingSize": 65536,
-    "maxStorageBufferBindingSize": 2147483644, "minUniformBufferOffsetAlignment": 256,
-    "minStorageBufferOffsetAlignment": 256, "maxVertexBuffers": 8,
-    "maxBufferSize": 2147483648, "maxVertexAttributes": 30,
-    "maxVertexBufferArrayStride": 2048, "maxInterStageShaderVariables": 28,
-    "maxColorAttachments": 8, "maxColorAttachmentBytesPerSample": 128,
-    "maxComputeWorkgroupStorageSize": 32768, "maxComputeInvocationsPerWorkgroup": 1024,
-    "maxComputeWorkgroupSizeX": 1024, "maxComputeWorkgroupSizeY": 1024,
-    "maxComputeWorkgroupSizeZ": 64, "maxComputeWorkgroupsPerDimension": 65535,
-    "maxImmediateSize": 64, "maxStorageBuffersInFragmentStage": 16,
-    "maxStorageTexturesInFragmentStage": 8, "maxStorageBuffersInVertexStage": 16,
-    "maxStorageTexturesInVertexStage": 8,
-}
-_GPU_ADAPTER_INFO = {
-    "vendor": "nvidia", "architecture": "ampere", "device": "", "description": "",
-    "subgroupMinSize": 32, "subgroupMaxSize": 32, "isFallbackAdapter": False,
-}
-
 __all__ = [
     "Navigator", "NavigatorUAData", "Geolocation", "Plugin", "PluginArray", "MimeType",
     "MimeTypeArray", "NetworkInformation", "BatteryManager", "DeprecatedStorageQuota",
     "MediaDeviceInfo", "MediaDevices", "Permissions", "PermissionStatus", "MediaMetadata",
     "MediaSession", "ServiceWorkerContainer", "CredentialsContainer", "Bluetooth",
-    "StorageManager", "GPU", "WGSLLanguageFeatures",
+    "StorageManager", "GPU", "GPUAdapter", "GPUAdapterInfo", "GPUDevice", "GPUQueue",
+    "GPUSupportedFeatures", "GPUSupportedLimits", "WGSLLanguageFeatures",
+    "GPUTexture", "GPUTextureView", "GPUBuffer", "GPUShaderModule",
+    "GPURenderPipeline", "GPUCommandEncoder", "GPURenderPassEncoder",
+    "GPUCommandBuffer",
 ]
 
 
@@ -1365,7 +1267,21 @@ FEATURE = FeatureImplementation(
         "DeprecatedStorageQuota": DeprecatedStorageQuota,
         "Navigator": Navigator,
         "GPU": GPU,
+        "GPUAdapter": GPUAdapter,
+        "GPUAdapterInfo": GPUAdapterInfo,
+        "GPUDevice": GPUDevice,
+        "GPUQueue": GPUQueue,
+        "GPUSupportedFeatures": GPUSupportedFeatures,
+        "GPUSupportedLimits": GPUSupportedLimits,
         "WGSLLanguageFeatures": WGSLLanguageFeatures,
+        "GPUTexture": GPUTexture,
+        "GPUTextureView": GPUTextureView,
+        "GPUBuffer": GPUBuffer,
+        "GPUShaderModule": GPUShaderModule,
+        "GPURenderPipeline": GPURenderPipeline,
+        "GPUCommandEncoder": GPUCommandEncoder,
+        "GPURenderPassEncoder": GPURenderPassEncoder,
+        "GPUCommandBuffer": GPUCommandBuffer,
         "NavigatorUAData": NavigatorUAData,
         "MediaDeviceInfo": MediaDeviceInfo,
         "InputDeviceInfo": InputDeviceInfo,

@@ -114,6 +114,26 @@ async def test_draw_buffers_limit_follows_the_enabled_extension():
     ]
 
 
+async def test_extension_gated_parameters_match_chrome():
+    assert (await evaluate("""['webgl','webgl2'].map(kind=>{
+        const gl=document.createElement('canvas').getContext(kind);
+        const before=[35723,36795,37445].map(p=>[gl.getParameter(p),gl.getError()]);
+        gl.getExtension('OES_standard_derivatives');
+        gl.getExtension('EXT_disjoint_timer_query');
+        const after=[gl.getParameter(35723),gl.getParameter(36795),gl.getError()];
+        const info=gl.getExtension('WEBGL_debug_renderer_info');
+        const debug=[gl.getParameter(info.UNMASKED_VENDOR_WEBGL).length>0,gl.getError()];
+        const other=document.createElement('canvas').getContext(kind);
+        const isolated=[other.getParameter(37445),other.getError()];
+        return {before,after,debug,isolated};
+    })""")) == [
+        {"before": [[None, 1280], [None, 1280], [None, 1280]],
+         "after": [4352, False, 0], "debug": [True, 0], "isolated": [None, 1280]},
+        {"before": [[4352, 0], [None, 1280], [None, 1280]],
+         "after": [4352, None, 1280], "debug": [True, 0], "isolated": [None, 1280]},
+    ]
+
+
 @pytest.mark.parametrize('offscreen', [False, True])
 async def test_path_coercion_order_defaults_and_exception_short_circuit(offscreen):
     canvas = "new OffscreenCanvas(32,32)" if offscreen else "document.createElement('canvas')"

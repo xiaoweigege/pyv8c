@@ -2,7 +2,8 @@
 class ResourceCompletion:
     HANDLERS = {"script": "script", "style": "common", "link": "common",
                 "img": "image", "audio": "media", "video": "media",
-                "source": "media", "preload": "common", "iframe": "common"}
+                "source": "media", "preload": "common", "iframe": "common",
+                "font": "font"}
 
     def __init__(self, page):
         self.page = page
@@ -37,6 +38,12 @@ class ResourceCompletion:
             page.lifecycle.maybe_fire_document_load()
             return
 
+    def font(self, node, kind, response, error, response_length):
+        # The stylesheet already reported its own load. A font file, hit or miss,
+        # only has to release the document load it was holding.
+        del node, kind, response, error, response_length
+        self.page.lifecycle.maybe_fire_document_load()
+
     def image(self, node, kind, response, error, response_length):
         if kind == "img":
             # ``complete`` turns true when a load settles, and the bytes are kept: the declared
@@ -52,6 +59,9 @@ class ResourceCompletion:
                 if document is not None:
                     document.layout_version += 1
                     document._layout_snapshot = None
+            settle = getattr(node, "_settle_decode", None)
+            if settle is not None:
+                settle()
         self.common(node, kind, response, error, response_length)
 
     def common(self, node, kind, response, error, response_length):
@@ -64,6 +74,8 @@ class ResourceCompletion:
                 # A ``<link rel=stylesheet>`` is tracked under its own tag so that its
                 # timing entry reports ``link``, which is the kind it arrives as here.
                 node._stylesheet_text = response.body_text()
+                # Relative ``@font-face`` URLs resolve against the sheet's final URL.
+                node._stylesheet_response_url = str(getattr(response, "url", "") or "")
                 # The cascade caches the rules a document's sheets give, so a sheet
                 # that arrives after the first layout has to invalidate that cache.
                 document = getattr(node, "ownerDocument", None)
@@ -78,4 +90,6 @@ class ResourceCompletion:
             )
             page.lifecycle.dispatch_page_event("load", node, {"bubbles": False})
             page.lifecycle.dispatch_progress_event(node, "loadend")
+            if kind in ("style", "link"):
+                page.document_resources.load_css_fonts()
         page.lifecycle.maybe_fire_document_load()

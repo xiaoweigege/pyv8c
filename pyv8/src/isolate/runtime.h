@@ -15,7 +15,10 @@
 
 #include "platform_state.h"
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 class IsolateState;
@@ -81,10 +84,20 @@ private:
     std::unique_ptr<IsolateState> default_isolate_;
     std::unordered_set<IsolateState*> custom_isolates_;
 
+    void publish_startup();
+
     PyObject* default_icu_path_ = nullptr;    // owned
     PyObject* configured_icu_path_ = nullptr; // owned
     PyObject* configured_params_ = nullptr;   // owned
-    bool initializing_ = false; // guards re-entry; V8 startup happens under the GIL
+    // IsolateLockScope drops the GIL while the first isolate comes up, so a second
+    // Python thread can enter ensure_initialized mid-start. startup_mu_ waits that
+    // out. The same thread still fails: waiting would deadlock on itself.
+    std::mutex startup_mu_;
+    std::condition_variable startup_cv_;
+    std::thread::id startup_owner_;
+    bool initializing_ = false;
+    // custom_isolates_ is mutated after initialize(), which has released the GIL.
+    std::mutex isolates_mu_;
 };
 
 extern RuntimeManager runtime_manager;

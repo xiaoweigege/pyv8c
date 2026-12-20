@@ -44,11 +44,6 @@ _TAG_FILE = 0x66
 _TAG_DOM_EXCEPTION = 0x78
 _TAG_MESSAGE_PORT = 0x4d
 
-def _is_host(value):
-    """Native wrapper identity; never run page getters to classify a value."""
-    return not isinstance(value._host_value(), pyv8.JSObject)
-
-
 def _write_text(writer, text):
     data = text.encode("utf-8")
     writer.write_uint32(len(data))
@@ -203,8 +198,11 @@ def structured_clone(value, context=None, *, caller=None, transfer=None):
         return _host_copy(value, set())
     try:
         wasm_modules = []
+        # Host identity is the embedder magic field, answered in the serializer
+        # without a Python call per object. The writer still runs for a Blob,
+        # a File, a MessagePort or a DOMException.
         result = Wire(pyv8.Serializer(context).serialize(
-            value, host_check=_is_host,
+            value,
             host_writer=lambda value, writer: _write_host(value, writer, transfer),
             wasm_modules=wasm_modules))
         result.wasm_modules = wasm_modules

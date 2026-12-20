@@ -462,6 +462,7 @@ dependencies = [
  "pyo3",
  "rustfft",
  "sha2",
+ "skia-bindings",
  "skia-safe",
  "taffy",
  "unicode-linebreak",

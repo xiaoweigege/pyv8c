@@ -1,4 +1,5 @@
 """Convert between resource payloads and the Web Response on their owner."""
+from ...foundation.arguments import is_nullish
 from ...foundation.host_errors import LoadFailure
 from ...network.models import NetworkResponse
 from ...web.fetch.response import Response
@@ -42,10 +43,19 @@ def plain_response(value, url, *, allow_stream=False):
         if not isinstance(name, str):
             raise LoadFailure('resource response headers are not plain data')
         normalized[name.lower()] = item
+    extra = {}
+    if isinstance(value, dict):
+        for field in ('download_size', 'header_size', 'response_size', 'http_version'):
+            if field in value:
+                extra[field] = value[field]
+    elif value is not None and not isinstance(value, (str, bytes)):
+        for field in ('download_size', 'header_size', 'response_size', 'http_version'):
+            if hasattr(value, field):
+                extra[field] = getattr(value, field)
     return NetworkResponse(url=str(url), body=body, status=int(status), status_text=str(status_text),
                            headers=normalized,
                            redirected=bool(redirected), type=str(kind),
-                           redirect_crossed=bool(redirect_crossed))
+                           redirect_crossed=bool(redirect_crossed), **extra)
 
 
 def loader_response(value, target, *, allow_stream=False):
@@ -55,6 +65,92 @@ def loader_response(value, target, *, allow_stream=False):
         return NetworkResponse(url=target, body=str(value) if value is None else value,
                                status_text='', type='default')
     return plain_response(value, target, allow_stream=allow_stream)
+
+
+def header_value(headers, name, default=""):
+    if headers is None:
+        return default
+    getter = getattr(headers, "fn_get", None)
+    if getter is not None:
+        try:
+            value = getter(name)
+        except Exception:
+            return default
+    elif isinstance(headers, dict):
+        value = headers.get(name)
+    else:
+        try:
+            value = headers.get(name)
+        except Exception:
+            return default
+    return default if is_nullish(value) else str(value)
+
+
+def server_timing(headers):
+    """The ``Server-Timing`` header as Chrome's PerformanceServerTiming fields."""
+    raw = header_value(headers, "server-timing", "")
+    if not raw:
+        return ()
+    entries = []
+    for metric in raw.split(","):
+        parts = [part.strip() for part in metric.split(";") if part.strip()]
+        if not parts:
+            continue
+        name, duration, description = parts[0], 0.0, ""
+        for part in parts[1:]:
+            key, _, value = part.partition("=")
+            key = key.strip().lower()
+            value = value.strip().strip('"')
+            if key == "dur":
+                try:
+                    duration = float(value)
+                except ValueError:
+                    duration = 0.0
+            elif key == "desc":
+                description = value
+        entries.append({"name": name, "duration": duration, "description": description})
+    return tuple(entries)
+
+
+#: MIME types Fetch treats as JavaScript; Chrome reports them all as ``text/javascript``.
+_JAVASCRIPT_MIME_TYPES = frozenset({
+    "application/ecmascript", "application/javascript", "application/x-ecmascript",
+    "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
+    "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+    "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript",
+    "text/x-javascript",
+})
+
+
+def response_resource_facts(response):
+    """Chrome resource timing fields derived from a response's transfer."""
+    headers = getattr(response, "headers", None)
+    body = getattr(response, "body", None)
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        decoded = len(body)
+    elif isinstance(body, str):
+        decoded = len(body.encode("utf-8"))
+    else:
+        decoded = 0
+    download = int(getattr(response, "_download_size", 0) or getattr(response, "download_size", 0) or 0)
+    header_size = int(getattr(response, "_header_size", 0) or getattr(response, "header_size", 0) or 0)
+    response_size = int(getattr(response, "_response_size", 0) or getattr(response, "response_size", 0) or 0)
+    encoded = download or decoded
+    transfer = response_size or (encoded + header_size if header_size else 0)
+    content_type = header_value(headers, "content-type", "").split(";", 1)[0].strip().lower()
+    if content_type in _JAVASCRIPT_MIME_TYPES:
+        content_type = "text/javascript"
+    return {
+        "nextHopProtocol": str(getattr(response, "_http_version", "")
+                               or getattr(response, "http_version", "") or ""),
+        "contentType": content_type,
+        "contentEncoding": header_value(headers, "content-encoding", ""),
+        "transferSize": transfer,
+        "encodedBodySize": encoded,
+        "decodedBodySize": decoded,
+        "responseStatus": int(getattr(response, "status", 0) or 0),
+        "serverTiming": server_timing(headers),
+    }
 
 
 def web_response(raw, services):
@@ -67,4 +163,7 @@ def web_response(raw, services):
     response._redirect_hops = raw.redirect_hops
     response._redirect_span = raw.redirect_span
     response._local_extension = isinstance(raw, LocalExtensionResponse)
+    for field in ("download_size", "header_size", "response_size", "http_version"):
+        if hasattr(raw, field):
+            setattr(response, "_" + field, getattr(raw, field))
     return response

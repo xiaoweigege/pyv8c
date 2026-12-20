@@ -29,8 +29,8 @@ async def test_style_identity_cssom_and_initial_parse(page):
             e.style.item(99), e.style.parentRule === null];
     })()""") == [
         True, "[object CSSStyleDeclaration]",
-        "color: blue !important; margin-top: 2px;", 2, "blue", "important",
-        "color", "", True,
+        "margin-top: 2px; color: blue !important;", 2, "blue", "important",
+        "margin-top", "", True,
     ]
 
 
@@ -92,14 +92,14 @@ async def test_style_named_properties_and_custom_properties(page):
         const s = target.style;
         s.backgroundColor = 'white';
         s['margin-left'] = '3px';
-        s['--theme-color'] = '  red   blue ';
+        s.setProperty('--theme-color', 'red blue');
         return [s.backgroundColor, s.getPropertyValue('margin-left'),
-            s['--theme-color'], s.cssText, target.getAttribute('style')];
+            s.getPropertyValue('--theme-color'), s.cssText, target.getAttribute('style')];
     })()""") == [
         "white", "3px", "red blue",
-        "color: blue !important; margin-top: 2px; background-color: white; "
+        "margin-top: 2px; color: blue !important; background-color: white; "
         "margin-left: 3px; --theme-color: red blue;",
-        "color: blue !important; margin-top: 2px; background-color: white; "
+        "margin-top: 2px; color: blue !important; background-color: white; "
         "margin-left: 3px; --theme-color: red blue;",
     ]
 
@@ -114,7 +114,7 @@ async def test_style_methods_priority_removal_and_css_text(page):
         return [old, missing, s.cssText, s.getPropertyPriority('opacity'),
             s.getPropertyValue('border'), s.length];
     })()""") == [
-        "2px", "", "border: 1px; opacity: .5 !important;", "important",
+        "2px", "", "border: 1px; opacity: 0.5 !important;", "important",
         "1px", 2,
     ]
     # Chromium leaves the attribute behind and empties it; only an element that never
@@ -382,3 +382,36 @@ async def test_shadow_font_lengths_follow_root_size_and_shorthand_variables(page
         ["30px", "10px", "30px", "20px"],
         ["36px", "12px", "36px", "24px"],
     ]
+
+
+async def test_computed_display_blockifies_inline_boxes(page):
+    await page.set_content("""
+        <div id="flex" style="display:flex">
+          <span id="a" style="display:inline-block">a</span>
+          <span id="b" style="display:inline">b</span>
+          <span id="c" style="display:inline-flex">c</span>
+          <span id="d" style="display:inline-grid">d</span>
+          <span id="e" style="display:inline-table">e</span>
+          <span id="f" style="display:contents"><span id="g" style="display:inline-block">g</span></span>
+        </div>
+        <div style="display:grid"><span id="h" style="display:inline-flex">h</span></div>
+        <span id="i" style="display:inline-block;position:absolute">i</span>
+        <span id="j" style="display:inline-block;float:left">j</span>
+        <span id="k" style="display:inline-block">k</span>
+        <span id="l" style="display:inline">l</span>
+        <span id="m" style="display:contents;position:absolute">m</span>
+    """, wait_until="commit")
+    assert page.evaluate("""(() => {
+        const display = id => getComputedStyle(document.getElementById(id)).display;
+        const initial = [...'abcdefghijklm'].map(display);
+        document.getElementById('flex').style.display = 'block';
+        return [initial, display('a'), display('g')];
+    })()""") == [
+        ['block', 'block', 'flex', 'grid', 'table', 'contents', 'block',
+         'flex', 'block', 'block', 'inline-block', 'inline', 'contents'],
+        'inline-block', 'inline-block',
+    ]
+    assert page.evaluate("""(() => {
+        document.documentElement.style.display = 'inline';
+        return getComputedStyle(document.documentElement).display;
+    })()""") == 'block'

@@ -12,8 +12,8 @@ import uuid
 from pyv8c import pyv8
 
 from ...idl import interface
-from ...foundation.arguments import (MISSING, dictionary, integer, missing_error,
-                                     sequence)
+from ...foundation.arguments import (MISSING, dictionary, dom_string, integer,
+                                     missing_error, sequence)
 from ..page_errors import PageTypeError, dom_exception
 from ..page_errors import js_error_value
 from .utils import promise_receiver_error
@@ -180,15 +180,56 @@ class SubtleCrypto:
         invalid = promise_receiver_error(self, SubtleCrypto, 'digest')
         if invalid is not None:
             return invalid
-        if algorithm is MISSING:
-            raise missing_error('SubtleCrypto', 'digest', 2, 0, constructor=False)
-        if data is MISSING:
-            raise missing_error('SubtleCrypto', 'digest', 2, 1, constructor=False)
-        name = _name_of(algorithm)
+        if algorithm is MISSING or data is MISSING:
+            present = 0 if algorithm is MISSING else 1
+            return self._settle(error=PageTypeError(
+                "Failed to execute 'digest' on 'SubtleCrypto': 2 arguments required, "
+                f"but only {present} present."))
+        missing_name = False
+        name = ""
+        try:
+            if isinstance(algorithm, pyv8.JSObject):
+                settings = dictionary(algorithm)
+                value = settings.get("name")
+                if value is None or value is pyv8.Undefined:
+                    missing_name = True
+                else:
+                    name = dom_string(value).upper()
+            elif isinstance(algorithm, str):
+                name = algorithm.upper()
+            elif algorithm is None or algorithm is pyv8.Null:
+                name = "NULL"
+            elif algorithm is pyv8.Undefined:
+                name = "UNDEFINED"
+            elif algorithm is True:
+                name = "TRUE"
+            elif algorithm is False:
+                name = "FALSE"
+            else:
+                name = dom_string(algorithm).upper()
+        except Exception as exc:  # noqa: BLE001 - a getter failure rejects the promise
+            if not isinstance(exc, (pyv8.JSException, PageTypeError)):
+                raise
+            return self._settle(error=exc)
+        try:
+            data_bytes = _bytes_of(data, 'digest', 2)
+        except PageTypeError as exc:
+            if "must not be shared" not in str(exc):
+                exc = PageTypeError(
+                    "Failed to execute 'digest' on 'SubtleCrypto': The provided value is "
+                    "not of type '(ArrayBuffer or ArrayBufferView)'.")
+            return self._settle(error=exc)
+        if missing_name:
+            return self._settle(error=PageTypeError(
+                "Failed to execute 'digest' on 'SubtleCrypto': Algorithm: name: "
+                "Missing or not a string"))
         if name not in _HASHES:
             return self._settle(error=dom_exception(
-                "NotSupportedError", f"Unrecognized algorithm name '{name}'."))
-        return self._settle(hashlib.new(_HASHES[name], _bytes_of(data, 'digest', 2)).digest())
+                "NotSupportedError",
+                "Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Unrecognized name"))
+        return self._settle(hashlib.new(_HASHES[name], data_bytes).digest())
+
+    fn_digest.__v8_native__ = "digest"
 
     # -- keys ------------------------------------------------------------------
     def fn_generateKey(self, algorithm=MISSING, extractable=False, usages=MISSING, *_extra):
@@ -552,6 +593,8 @@ class Crypto:
         if self._subtle is None:
             self._subtle = SubtleCrypto(services=self._services)
         return self._subtle
+
+    get_subtle.__v8_native__ = "same_object"
 
     def fn_randomUUID(self, *_extra):
         return str(uuid.uuid4()) if self._secure else pyv8.Undefined

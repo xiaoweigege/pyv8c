@@ -57,7 +57,7 @@ static PyObject* isolate_foreground_wait(isolate_c* self, PyObject* arg) {
     if (PyErr_Occurred()) return nullptr;
     auto notifications = runtime_manager.foreground_notifications();
     if (!notifications) { PyErr_SetString(PyExc_RuntimeError, "V8 platform is closed"); return nullptr; }
-    auto next = without_gil([&] { return notifications->wait(version); });
+    auto next = without_gil_blocking([&] { return notifications->wait(version); });
     return PyLong_FromUnsignedLongLong(next);
 }
 

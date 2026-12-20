@@ -105,6 +105,23 @@ async def test_onmessage_non_object_becomes_null(page, value):
     assert page.evaluate('onmessage = ' + value + '; onmessage === null')
 
 
+async def test_post_message_data_stays_one_object_and_clones_a_blob(page):
+    page.evaluate('''
+        window.received = null;
+        window.same = false;
+        onmessage = (event) => {
+            const first = event.data;
+            window.same = first === event.data;
+            window.received = first;
+        };
+        postMessage({n: 1, blob: new Blob(["hi"], {type: "text/plain"})}, "*");
+    ''')
+    (await page.run_until_idle(timeout=1))
+    assert page.evaluate('same') is True
+    assert page.evaluate('received.n') == 1
+    assert page.evaluate('received.blob instanceof Blob && received.blob.size') == 2
+
+
 async def test_post_message_target_filter(page):
     page.evaluate('window.received = []; onmessage = e => received.push(e.data); '
                   'postMessage("drop", {targetOrigin:"http://other.test"})')

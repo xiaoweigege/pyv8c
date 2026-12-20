@@ -37,6 +37,32 @@ class _Bucket:
         self.lock = threading.RLock()
 
 
+#: Chrome accounts each entry as a fixed header plus its UTF-16 name and file bytes.
+_ENTRY_HEADER = 146
+_ENTRY_NAME_UNIT = 2
+
+
+def bucket_usage(services):
+    """Bytes Chrome reports as ``usageDetails.fileSystem`` for this origin."""
+    try:
+        bucket = services.resource_services.file_system_state(_Bucket)
+    except Exception:
+        return 0
+    with bucket.lock:
+        pending = list(bucket.root.children.values())
+        total = 0
+        while pending:
+            entry = pending.pop()
+            if entry.removed:
+                continue
+            total += _ENTRY_HEADER + _ENTRY_NAME_UNIT * len(entry.name)
+            if entry.kind == 'file':
+                total += len(entry.data)
+            else:
+                pending.extend(entry.children.values())
+        return total
+
+
 def bucket_directory(services):
     origin = services.realm_services.origin
     document = getattr(services, 'document_services', None)

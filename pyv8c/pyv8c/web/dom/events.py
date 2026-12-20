@@ -1,4 +1,5 @@
 """DOM event model: events, event-handler slots and the target dispatch pipeline."""
+import math
 import time
 
 from pyv8c import pyv8
@@ -171,6 +172,7 @@ class Event:
         self.target = self.currentTarget = None; self.eventPhase = 0; self.defaultPrevented = False
         self._stop = self._immediate = False; self._path = []; self._passive = False
         self._dispatching = False
+        self._initialized = True
         self._legacy_target_override = None
         self._composed = boolean(init.get("composed", False))
         self._services = None if services is pyv8.Undefined else (services or _realm)
@@ -241,6 +243,7 @@ class Event:
         self.type = dom_string(event_type)
         self.bubbles = boolean(bubbles)
         self.cancelable = boolean(cancelable)
+        self._initialized = True
 
     def get_srcElement(self): return self.get_target()
 
@@ -260,16 +263,16 @@ class UIEvent(Event):
     def get_view(self): return self.view
     def get_detail(self): return self.detail
     def get_sourceCapabilities(self): return self.sourceCapabilities
-    def get_which(self): return self.detail
+    def get_which(self):
+        if isinstance(self, MouseEvent):
+            return self.button + 1
+        if isinstance(self, KeyboardEvent):
+            return self.keyCode
+        return self.detail
 
 
 @interface('MouseEvent', 'UIEvent')
 class MouseEvent(UIEvent):
-    __idl_overrides__ = {
-        "which": {
-            "side_effect": 1
-        }
-    }
 
     def __init__(self, event_type=MISSING, options=None, *_extra, **kw):
         event_type, options = event_constructor_arguments('MouseEvent', event_type, options)
@@ -319,7 +322,6 @@ class MouseEvent(UIEvent):
     # Legacy aliases: Blink exposes relatedTarget only for the matching type.
     def get_fromElement(self): return self.relatedTarget if self.type == "mouseover" else pyv8.Null
     def get_toElement(self): return self.relatedTarget if self.type == "mouseout" else pyv8.Null
-    def get_which(self): return self.button + 1
     def fn_getModifierState(self, key=MISSING, *_extra):
         if key is MISSING:
             raise missing_error('MouseEvent', 'getModifierState', 1, 0, constructor=False)
@@ -335,7 +337,7 @@ class MouseEvent(UIEvent):
                 style = computed_style(node)
                 if style.get('position', 'static') != 'static':
                     box = layout(node)
-                    return int(self.clientX-box.left), int(self.clientY-box.top)
+                    return math.floor(self.clientX - box.left), math.floor(self.clientY - box.top)
             parent = getattr(node, 'parentNode', None)
             node = parent if parent is not None else getattr(node, '_host', None)
         return int(self._document_x), int(self._document_y)
@@ -350,11 +352,6 @@ class MouseEvent(UIEvent):
 
 @interface('KeyboardEvent', 'UIEvent')
 class KeyboardEvent(UIEvent):
-    __idl_overrides__ = {
-        "which": {
-            "side_effect": 1
-        }
-    }
 
     def __init__(self, event_type=MISSING, options=None, *_extra, **kw):
         event_type, options = event_constructor_arguments('KeyboardEvent', event_type, options)
@@ -384,7 +381,6 @@ class KeyboardEvent(UIEvent):
     def get_isComposing(self): return self.isComposing
     def get_charCode(self): return self.charCode
     def get_keyCode(self): return self.keyCode
-    def get_which(self): return self.keyCode
     def fn_getModifierState(self, key=MISSING, *_extra):
         if key is MISSING:
             raise missing_error('KeyboardEvent', 'getModifierState', 1, 0, constructor=False)
@@ -477,7 +473,7 @@ class PointerEvent(MouseEvent):
         self.tiltX = integer(init.get("tiltX", 0), signed=True)
         self.tiltY = integer(init.get("tiltY", 0), signed=True)
         self.azimuthAngle = number(init.get("azimuthAngle", 0))
-        self.altitudeAngle = number(init.get("altitudeAngle", 0))
+        self.altitudeAngle = number(init.get("altitudeAngle", math.pi / 2))
         self.tangentialPressure = number(init.get("tangentialPressure", 0))
         self.twist = integer(init.get("twist", 0), signed=True)
         self.pointerType = dom_string(init.get("pointerType", ""))
@@ -911,6 +907,10 @@ class EventTarget:
         event = interface_value(event, 'Event', 'EventTarget', 'dispatchEvent', 1, nullable=False)
         if not isinstance(event, Event):
             raise PageTypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.")
+        if not event._initialized:
+            raise dom_exception(
+                "InvalidStateError",
+                "Failed to execute 'dispatchEvent' on 'EventTarget': The event provided is uninitialized.")
         if event._dispatching:
             raise dom_exception("InvalidStateError", "The event is already being dispatched.")
         #: The public DOM method always clears trust, including when script redispatches an
@@ -932,14 +932,18 @@ class EventTarget:
             event._services = self._services
         if event._dispatching:
             raise dom_exception("InvalidStateError", "The event is already being dispatched.")
+        timeline = None
+        input_started = None
         if event._trusted:
-            from ..bom.performance import EVENT_COUNT_NAMES
-            if event.type in EVENT_COUNT_NAMES:
-                timeline = getattr(getattr(self._services, "realm_services", None),
-                                   "performance", None)
-                if timeline is not None:
+            from ..bom.performance import EVENT_COUNT_NAMES, FIRST_INPUT_EVENT_TYPES
+            timeline = getattr(getattr(self._services, "realm_services", None),
+                               "performance", None)
+            if timeline is not None:
+                if event.type in EVENT_COUNT_NAMES:
                     counts = timeline.event_counts
                     counts[event.type] = counts.get(event.type, 0) + 1
+                if event.type in FIRST_INPUT_EVENT_TYPES:
+                    input_started = timeline.input_start()
         if event._trusted:
             kind = event.type
             activation_input = (
@@ -965,6 +969,13 @@ class EventTarget:
             if getattr(document, "_computed_style_snapshot", None) is not None:
                 document._computed_style_snapshot = None
         event._dispatching = True
+        services = getattr(self, "_services", None)
+        window = getattr(services, "window", None)
+        if window is None:
+            window = getattr(getattr(services, "document_services", None), "window", None)
+        previous_event = getattr(window, "_current_event", None)
+        if window is not None:
+            window._current_event = event
         try:
             original_target = event._legacy_target_override or self
             event.target = original_target
@@ -1028,6 +1039,13 @@ class EventTarget:
                     event.target = _retarget_event(original_target, last_bubble)
             return not event.defaultPrevented
         finally:
+            if input_started is not None and timeline is not None:
+                timeline.note_input(event.type, start=input_started,
+                                    processing_start=input_started,
+                                    processing_end=timeline.clock.now_ms(),
+                                    cancelable=bool(getattr(event, "cancelable", False)))
+            if window is not None:
+                window._current_event = previous_event if previous_event is not None else pyv8.Undefined
             event.eventPhase, event.currentTarget = 0, None
             event._dispatching = False
             event._legacy_target_override = None
@@ -1157,6 +1175,7 @@ _HANDLER_SLOTS = (
     "ononline", "onoffline", "onlanguagechange",
     "onafterprint", "onbeforeprint", "onbeforetoggle", "onbeforematch",
     "onbeforeinstallprompt", "onappinstalled", "onpageswap", "onpagereveal",
+    "oninstallresult",
     "oncommand", "oncomplete",
     "onresize", "onscrollend", "onscrollsnapchange", "onscrollsnapchanging",
     "ongamepadconnected", "ongamepaddisconnected",

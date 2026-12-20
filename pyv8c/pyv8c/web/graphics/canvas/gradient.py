@@ -10,8 +10,8 @@ from .colors import number_text, parses_as_color, canvas_color
 class CanvasGradient:
     """What ``createRadialGradient`` and ``createLinearGradient`` hand back."""
 
-    def __init__(self, coordinates, transform, **_):
-        self._coordinates, self._transform = coordinates, transform
+    def __init__(self, coordinates, **_):
+        self._coordinates = coordinates
         self._stops = []
 
     def fn_addColorStop(self, offset=MISSING, color=MISSING, *_extra):

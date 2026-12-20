@@ -82,6 +82,7 @@ SQLite 文件中的 Cookie 和站点存储可能含有登录凭据。请放在�
 | `set_content(html, url="about:blank")` | 注入 HTML 并等待 wait_until（默认 load）；commit 可观察未完成的解析 |
 | `goto(url, timeout=30, wait_until="load")` | 导航并等待 `commit`、`domcontentloaded` 或 `load`；`None` 按提交阶段处理 |
 | `evaluate(script, filename=None, timeout=30)` | 执行源码并物化可返回的数据，不自动等待 Promise |
+| `await evaluate_async(script, filename=None, timeout=30)` | 异步入口。返回值与 `evaluate` 相同，启用 `threaded_pages` 后在页面线程执行 |
 | `evaluate_handle(script, filename=None)` | 返回基本值或活 JS 句柄，不进行数据快照转换 |
 | `wait_for(expression, timeout=30)` | 等待 JS 条件成立；条件应无副作用 |
 | `wait_for_load_state(state="load", timeout=30)` | 等待当前文档代次的加载状态，文档替换或关闭会失败 |
@@ -101,6 +102,8 @@ await page.wait_for('ready === true', timeout=2)
 `run_until_idle(timeout=0)` 只查询状态。远期 timer、在途网络、长连接和存活 Worker 不直接阻止空闲；不要用空闲等待代替业务条件等待。owner 线程内部不得同步等待未完成的导航或网络操作。
 
 `page.sleep(seconds)` 与宿主的 `time.sleep()` 不同：它让页面的事件循环继续运转，timer、网络回调和 CDP 驱动等可运行任务会在等待期间推进。它不执行任何 JS，因此不参与条件判断，也不会抛出 `JavaScriptTerminated`。给页面一点时间推进时用 `sleep`，等待某个业务条件成立时仍用 `wait_for` / `wait_for_selector`，不要把 `sleep` 当成条件等待的替代品。异步 API 中它等价于 `await asyncio.sleep(seconds)`，提供该方法只为保持同步/异步接口一致。
+
+使用 `Browser(threaded_pages=True)` 时，`evaluate_async()` 的超时包括排队时间和脚本执行时间。取消等待会移除尚未执行的命令，或请求中止这次调用正在执行的 JavaScript。已经发生的副作用不会回滚。传入 `timeout=None` 可以取消这次求值的时限。同步的 Python 回调需要自行返回，V8 无法强行中断它。关闭顶层页面时会先停止该页面及其子框架的脚本，再回收执行线程。
 
 ## 返回值与句柄
 
@@ -158,6 +161,7 @@ assert values["viewport.width"] == 1280
 | `geoip_db` | None；GeoLite2-City.mmdb 路径，否则读 `PYV8C_GEOIP_DB`。都没有时，`geoip=True` 下载到本机缓存。需要可选依赖 `pyv8c[geoip]` |
 | `default_headers` | 宿主 `page.net` 请求的默认头 |
 | `resource_loader` / `resource_interceptor` | None；资源来源和拦截回调 |
+| `threaded_pages` | False。启用后，每个顶层页面及其子框架共用一个独立的执行线程 |
 | `threaded_loaders` | False；是否将宿主回调放入有界线程池 |
 | `cache` / `cache_dir` | True / None；只有指定目录才有持久资源响应缓存 |
 | `frame_rate` | 60.0；页面树的虚拟帧时钟频率，必须为有限正数 |

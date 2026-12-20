@@ -8,6 +8,8 @@ from threading import Event
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from pyv8c.foundation import profile_path
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'pyv8c'))
 
@@ -16,10 +18,11 @@ from pyv8c import NetworkResponse, pyv8, register_transport
 from pyv8c.async_api import Browser
 from pyv8c.network.curl_cffi import CurlCffiTransport
 
-URL = 'https://www.neimanmarcus.com/'
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
-CHALLENGE_HOSTS = {'ct.captcha-delivery.com', 'geo.captcha-delivery.com',
-                   'static.captcha-delivery.com'}
+# URL = 'https://www.neimanmarcus.com/'
+# URL = 'https://www.cma-cgm.com.cn/'
+URL = 'https://www.cma-cgm.com/'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
+CHALLENGE_HOSTS = {'ct.captcha-delivery.com', 'geo.captcha-delivery.com', 'static.captcha-delivery.com'}
 REQUIRED = ('payload', 'plv3')
 
 
@@ -65,9 +68,10 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=60):
             return {'status': 400, 'body': '{"error":"request captured"}',
                     'headers': {'content-type': 'application/json'}}
         if target.path.startswith('/captcha/'):
-            captured['error'] = '站点改为交互验证码，本例仅处理 interstitial'
-            ready.set()
-            return False
+            logger.warning(target.path)
+        #     captured['error'] = '站点改为交互验证码，本例仅处理 interstitial'
+        #     ready.set()
+        #     return False
 
     class Transport(CurlCffiTransport):
         async def _single_call(self, request):
@@ -85,12 +89,20 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=60):
 
     register_transport('datadome-demo', Transport, proxy=True)
     async with asyncio.timeout(timeout), Browser(
-        proxy=proxy, cache=False, resource_interceptor=intercept,
-        http_engine='datadome-demo',
-        http_options={'impersonate': 'chrome150', 'timeout': 20},
+            environment=profile_path("darwin"),
+            geoip=True,
+            proxy=proxy, cache=False, resource_interceptor=intercept,
+            http_engine='datadome-demo',
+            webgl_backend='angle',
+            http_options={'impersonate': 'chrome150', 'timeout': 20, 'verify': False},
+
     ) as browser:
-        profile = browser.new_profile()
-        page = profile.new_page()
+        # profile = browser.new_profile()
+        # page = profile.new_page()
+
+        page = (await browser.new_profile_async()).new_page()
+
+
         await page.goto(URL, wait_until='domcontentloaded', timeout=timeout)
         while not ready.is_set():
             await page.sleep(.1)
@@ -105,8 +117,11 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=60):
         logger.info('plv3: {}', plv3)
         response = await page.net.post(captured['url'], data=captured['body'],
                                        headers=captured['headers'], timeout=20)
+        # print(response.text)
+        info = response.json()
+        view = info['view']
         datadome = datadome_value(response)
-        logger.info('datadome: {}', datadome)
+        logger.info(f'view: {view} datadome: {datadome}')
         return {'payload': payload, 'plv3': plv3, 'datadome': datadome,
                 'elapsed': round(time.monotonic() - started, 2)}
 

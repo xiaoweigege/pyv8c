@@ -1,5 +1,7 @@
 """Script execution, inline handlers and JS helpers for a Page."""
 
+import os
+import threading
 from collections import deque
 
 from pyv8c import pyv8
@@ -8,6 +10,32 @@ from ..foundation.host_errors import HostStateError
 from ..foundation.tasks import TaskSource
 from ..foundation.error_policy import control_exceptions
 from .modules import ModuleFetchError, ModuleLoader
+
+#: V8 code-cache bytes per source, shared by every realm in the process. A miss compiles
+#: as before. ``PYV8C_PROGRAM_CACHE=0`` turns the share off.
+_PROGRAM_CACHE: dict = {}
+_PROGRAM_CACHE_BYTES = 0
+_PROGRAM_CACHE_LIMIT = 64 * 1024 * 1024
+_PROGRAM_CACHE_LOCK = threading.Lock()
+_PROGRAM_CACHE_ENABLED = os.environ.get('PYV8C_PROGRAM_CACHE', '1') != '0'
+
+
+def _cached_program(key):
+    return _PROGRAM_CACHE.get(key)
+
+
+def _remember_program(key, data):
+    global _PROGRAM_CACHE_BYTES
+    if not data:
+        return
+    with _PROGRAM_CACHE_LOCK:
+        if key in _PROGRAM_CACHE or _PROGRAM_CACHE_BYTES + len(data) > _PROGRAM_CACHE_LIMIT:
+            return
+        _PROGRAM_CACHE[key] = data
+        _PROGRAM_CACHE_BYTES += len(data)
+        while _PROGRAM_CACHE_BYTES > _PROGRAM_CACHE_LIMIT and _PROGRAM_CACHE:
+            _, oldest = _PROGRAM_CACHE.popitem()
+            _PROGRAM_CACHE_BYTES -= len(oldest)
 
 
 class ScriptController:
@@ -96,7 +124,12 @@ class ScriptController:
         if compiled is not None:
             self._compiled[key] = compiled
             return compiled
-        compiled = pyv8.Script(self.page.v8_context, str(script), filename)
+        # The source alone keys the shared cache. V8 checks the source against it.
+        shared_key = str(script)
+        cached = _cached_program(shared_key) if _PROGRAM_CACHE_ENABLED else None
+        compiled = pyv8.Script(self.page.v8_context, str(script), filename, compile_cache=cached)
+        if cached is None and _PROGRAM_CACHE_ENABLED:
+            _remember_program(shared_key, compiled.compile_cache)
         self._compiled[key] = compiled
         if len(self._compiled) > self.COMPILE_CACHE_LIMIT:
             self._compiled.pop(next(iter(self._compiled)))

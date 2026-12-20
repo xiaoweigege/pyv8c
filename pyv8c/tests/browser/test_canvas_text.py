@@ -168,14 +168,13 @@ async def test_an_empty_run_has_the_face_box_and_no_ink():
     assert answer["fontAscent"] > 0, answer
 
 
-async def test_the_baselines_are_the_known_zero():
-    """The surface publishes ten members; the em-height pair and the three baselines stay
-    zero because that is what a page reads from Chrome 155 as well."""
+async def test_the_baselines_follow_the_font_metrics():
+    """Chrome 159 reports hanging at 0.8 of the ascent, alphabetic at zero and the
+    ideographic baseline at the font's own descent; the em-height pair stays undefined."""
     answer = (await _boxes('16px "Arial"'))
-    assert answer["hanging"] == 0 and answer["alphabetic"] == 0, answer
-    assert answer["ideographic"] == 0, answer
-    # The em-height pair is not one of the ten members this surface publishes, and Chrome
-    # 155 answers undefined for it as well -- so the reading is not a number, here or there.
+    assert answer["hanging"] == pytest.approx(11.2, abs=1e-6), answer
+    assert answer["alphabetic"] == 0, answer
+    assert answer["ideographic"] == -3, answer
     assert not isinstance(answer["emAscent"], (int, float)), answer
     assert not isinstance(answer["emDescent"], (int, float)), answer
 
@@ -256,3 +255,19 @@ async def test_a_canvas_font_reads_back_serialized():
             "14px Arial", 'bold 14px "Times New Roman"', "10px sans-serif"]
     finally:
         (await browser.close())
+
+
+@pytest.mark.parametrize(('styles', 'weight', 'slant', 'expected'), [
+    (['UltraLight', 'Light', 'Regular', 'Medium'], '400', 'normal', 'Regular'),
+    (['Condensed Bold', 'Bold', 'ExtraBold', 'Black'], '700', 'normal', 'Bold'),
+    (['Light Italic', 'Regular', 'Italic'], '400', 'italic', 'Italic'),
+    (['Regular', 'Medium', 'Bold'], '450', 'normal', 'Medium'),
+    (['Light', 'Regular', 'Bold'], '500', 'normal', 'Regular'),
+    (['Light', 'Regular', 'Bold'], '600', 'normal', 'Bold'),
+    (['Bold', 'Regular', 'Italic'], '700', 'italic', 'Italic'),
+])
+def test_font_subfamily_matches_weight_slant_and_normal_stretch(styles, weight, slant, expected):
+    table = tuple(system_fonts.FontRecord(name, name, 'Example', name, '') for name in styles)
+    selected = font_measurement._face_in(table, 'Example', weight, slant)
+    assert selected.style == expected
+    assert font_measurement._face_in(tuple(reversed(table)), 'Example', weight, slant) == selected

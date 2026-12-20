@@ -554,6 +554,7 @@ class Browser:
                  resource_loader: Callable | None = None,
                  resource_interceptor: Callable | None = None,
                  threaded_loaders: bool = False,
+                 threaded_pages: bool = False,
                  frame_rate: float = 60.0,
                  http_engine: Literal["cronet", "curl_cffi"] | HttpEngineName | HttpTransport | Callable | None = "curl_cffi",
                  http_options: dict | None = None,
@@ -605,6 +606,11 @@ class Browser:
             owner thread, so a callback blocked on its own I/O does not freeze the
             realm.  A callback running there may not touch the page, ``page.evaluate``
             and this host's own cache included.
+        :param threaded_pages: give each top-level page its own driver thread.
+            The default keeps every page of one event loop on that loop's thread,
+            so their JavaScript runs one page at a time. ``True`` lets those pages
+            advance together. Synchronous ``page.evaluate`` still waits on the
+            caller; concurrent tasks should use ``evaluate_async``.
         :param frame_rate: virtual rendering clock frequency in Hz; defaults to
             60. Iframes share their page tree's clock; workers drive their own.
         :param http_engine: the HTTP engine -- a registered name (built with
@@ -707,6 +713,7 @@ class Browser:
         self.resource_loader = resource_loader
         self.resource_interceptor = resource_interceptor
         self.threaded_loaders = bool(threaded_loaders)
+        self.threaded_pages = bool(threaded_pages)
         self.frame_rate = float(frame_rate)
         if not math.isfinite(self.frame_rate) or self.frame_rate <= 0:
             raise ValueError('frame_rate must be finite and positive')

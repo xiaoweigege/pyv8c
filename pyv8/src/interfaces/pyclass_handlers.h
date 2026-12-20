@@ -4,6 +4,7 @@
 #include "pyclass.h"
 #include "bridge_base.h"
 #include "runtime.h"
+#include "native_members.h"
 
 #define SETUP                                                          \
     v8::Isolate* isolate = info.GetIsolate();                          \
@@ -91,8 +92,13 @@ get_handler_self(const Info& info, bool cross_origin)
     if (isolate_state == nullptr)
         return Py_None;
     v8::Local<v8::Data> magic = js_self->GetInternalField(PYTHON_MAGIC_FIELD);
-    if (magic != isolate_state->v8_string(V8StringId::PythonObjectMagic))
-        return Py_None;
+    if (magic != isolate_state->v8_string(V8StringId::PythonObjectMagic)) {
+        if (!native_attach_host_facade(js_self, context))
+            return Py_None;
+        magic = js_self->GetInternalField(PYTHON_MAGIC_FIELD);
+        if (magic != isolate_state->v8_string(V8StringId::PythonObjectMagic))
+            return Py_None;
+    }
     return IsolateState::python_object(js_self);
 }
 

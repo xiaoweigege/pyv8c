@@ -14,6 +14,7 @@
 #include "wasm_streaming.h"
 
 #include <cassert>
+#include <cstring>
 #include <new>
 #include <limits>
 
@@ -22,6 +23,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 using namespace v8;
@@ -42,6 +45,7 @@ IsolateState::IsolateState(bool thread_bound)
 IsolateState::~IsolateState()
 {
     Py_CLEAR(wasm_response_handler_);
+    clear_native_classes();
     clear_aborted_failure();
     // Avoid V8 teardown during arbitrary extension-module unloading.
     if (isolate_ != nullptr)
@@ -163,6 +167,14 @@ IsolateState::initialize()
     if (GlobalMemoryStatusEx(&memory_status))
         create_params.constraints.ConfigureDefaults(memory_status.ullTotalPhys,
                                                     memory_status.ullTotalVirtual);
+#elif defined(__APPLE__)
+    // Chromium configures V8 from physical memory on macOS too, which sizes
+    // the old generation and semi-space limits the same way as Chrome.
+    uint64_t physical_memory = 0;
+    size_t memory_size = sizeof(physical_memory);
+    if (sysctlbyname("hw.memsize", &physical_memory, &memory_size, nullptr, 0) == 0
+            && physical_memory > 0)
+        create_params.constraints.ConfigureDefaults(physical_memory, 0);
 #endif
     isolate_ = Isolate::New(create_params);
     if (isolate_ == nullptr)
@@ -282,6 +294,7 @@ IsolateState::shutdown(bool report_error)
         shared_interfaces_.clear();
         drain_deferred();
     }
+    clear_native_classes();
 
     if (live_v8_handles_ != 0)
     {
@@ -356,4 +369,33 @@ bool IsolateState::set_wasm_response_handler(PyObject* handler)
     Py_XDECREF(wasm_response_handler_);
     wasm_response_handler_ = handler;
     return true;
+}
+
+void IsolateState::remember_native_class(const char* name, PyObject* templ)
+{
+    if (name == nullptr || templ == nullptr) return;
+    PyObject** slot = nullptr;
+    if (std::strcmp(name, "CSSStyleDeclaration") == 0)
+        slot = &css_style_declaration_templ_obj_;
+    else if (std::strcmp(name, "DOMRect") == 0)
+        slot = &dom_rect_templ_obj_;
+    if (slot == nullptr) return;
+    if (*slot == templ) return;
+    Py_INCREF(templ);
+    Py_XDECREF(*slot);
+    *slot = templ;
+}
+
+PyObject* IsolateState::native_class(const char* name) const
+{
+    if (name == nullptr) return nullptr;
+    if (std::strcmp(name, "CSSStyleDeclaration") == 0) return css_style_declaration_templ_obj_;
+    if (std::strcmp(name, "DOMRect") == 0) return dom_rect_templ_obj_;
+    return nullptr;
+}
+
+void IsolateState::clear_native_classes()
+{
+    Py_CLEAR(css_style_declaration_templ_obj_);
+    Py_CLEAR(dom_rect_templ_obj_);
 }

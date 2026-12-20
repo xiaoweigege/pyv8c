@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 flate2 = "=1.1.9"
+skia-bindings = { version = "=0.156.0", default-features = false }
 pyo3 = { version = "=0.27.2", features = ["extension-module", "abi3-py312"] }
 rustfft = "=6.4.1"
 taffy = { version = "=0.11.0", default-features = false, features = ["std", "block_layout", "flexbox", "grid", "content_size", "calc"] }

@@ -12,14 +12,14 @@ from ...foundation.sites import site_domain
 
 #: What Chrome asks for, per request destination (``blink/common/loader/network_utils.cc``).
 NAVIGATION_ACCEPT = (
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,"
-    "image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,"
+    "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
 )
 ACCEPT_BY_DESTINATION = {
     "document": NAVIGATION_ACCEPT,
     "iframe": NAVIGATION_ACCEPT,
     "style": "text/css,*/*;q=0.1",
-    "image": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "image": "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "script": "*/*",
     "audio": "*/*",
     "video": "*/*",
@@ -31,19 +31,35 @@ DEFAULT_ACCEPT = "*/*"
 ACCEPT_ENCODING = "gzip, deflate, br, zstd"
 
 #: A media element takes its bytes uncompressed and by range, so a player can seek.
-MEDIA_ACCEPT_ENCODING = "identity;q=1, *;q=0"
+MEDIA_ACCEPT_ENCODING = "identity"
 MEDIA_RANGE = "bytes=0-"
 MEDIA_DESTINATIONS = frozenset({"audio", "video"})
 
 NAVIGATION_DESTINATIONS = frozenset({"document", "iframe"})
 
 #: The three orders Chrome uses; each differs in more than the headers it carries.
+_HINT_TAIL = (
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-full-version-list",
+)
 _NAVIGATION_ORDER = (
     "Connection",
     "Cache-Control",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-arch",
     "sec-ch-ua-platform",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-model",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-wow64",
+    "sec-ch-ua-full-version-list",
     "Upgrade-Insecure-Requests",
     "Content-Type",
     "User-Agent",
@@ -53,9 +69,11 @@ _NAVIGATION_ORDER = (
     "Sec-Fetch-Mode",
     "Sec-Fetch-User",
     "Sec-Fetch-Dest",
+    "Sec-Fetch-Storage-Access",
     "Referer",
     "Accept-Encoding",
     "Accept-Language",
+    "Priority",
 )
 _RESOURCE_ORDER = (
     "Connection",
@@ -63,29 +81,35 @@ _RESOURCE_ORDER = (
     "User-Agent",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
+    *_HINT_TAIL,
     "Accept",
     "Origin",
     "Sec-Fetch-Site",
     "Sec-Fetch-Mode",
     "Sec-Fetch-Dest",
+    "Sec-Fetch-Storage-Access",
     "Referer",
     "Accept-Encoding",
     "Accept-Language",
+    "Priority",
 )
 _MEDIA_ORDER = (
     "Connection",
     "sec-ch-ua-platform",
-    "Accept-Encoding",
     "User-Agent",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
+    *_HINT_TAIL,
     "Accept",
     "Origin",
     "Sec-Fetch-Site",
     "Sec-Fetch-Mode",
     "Sec-Fetch-Dest",
+    "Sec-Fetch-Storage-Access",
     "Referer",
+    "Accept-Encoding",
     "Accept-Language",
+    "Priority",
     "Range",
 )
 
@@ -127,6 +151,12 @@ def client_hint_headers(client_hints, accepted=()) -> dict:
         headers["sec-ch-ua-full-version-list"] = ", ".join(
             f'"{brand.brand}";v="{brand.version}"' for brand in full
         )
+    if "sec-ch-ua-full-version" in wanted:
+        version = next((brand.version for brand in full
+                        if brand.brand in ("Google Chrome", "Chromium") and brand.version),
+                       full[0].version if full else "")
+        if version:
+            headers["sec-ch-ua-full-version"] = f'"{version}"'
     for name, attribute in (("sec-ch-ua-arch", "architecture"),
                             ("sec-ch-ua-bitness", "bitness"),
                             ("sec-ch-ua-model", "model"),
@@ -248,7 +278,8 @@ def include_origin(url, current_url, mode, method, current_origin=None) -> bool:
 def browser_headers(environment, *, destination="empty", mode=None, method="GET",
                     url="", current_url="", browser_initiated=False,
                     user_activated=False, content_type=None, http_version=1,
-                    extra=None, current_origin=None, accepted_hints=(), referrer_policy='strict-origin-when-cross-origin') -> dict:
+                    extra=None, current_origin=None, accepted_hints=(), referrer_policy='strict-origin-when-cross-origin',
+                    third_party=False) -> dict:
     """The headers Chromium would send for one request, in Chromium's order.
 
     ``browser_initiated`` marks a browser-started navigation, which has no
@@ -266,6 +297,15 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
     media = destination in MEDIA_DESTINATIONS
     navigation = destination in NAVIGATION_DESTINATIONS
     unsafe = str(method).upper() not in _SAFE_METHODS
+    priority = ""
+    if int(http_version or 1) >= 2:
+        if navigation:
+            priority = "u=0, i"
+        elif destination == "empty":
+            priority = "u=1, i"
+        elif destination == "image":
+            priority = "i"
+    storage_access = "active" if third_party else ""
     values = {
         "Accept": ACCEPT_BY_DESTINATION.get(destination, DEFAULT_ACCEPT),
         "Accept-Encoding": MEDIA_ACCEPT_ENCODING if media else ACCEPT_ENCODING,
@@ -281,6 +321,8 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
         "Upgrade-Insecure-Requests": "1" if navigation else "",
         "Sec-Fetch-User": ("?1" if resolved_mode == "navigate"
                            and (browser_initiated or user_activated) else ""),
+        "Sec-Fetch-Storage-Access": storage_access,
+        "Priority": priority,
         "Origin": (origin
                    if include_origin(url, current_url, resolved_mode, method, current_origin) else ""),
         "Connection": "keep-alive" if int(http_version or 1) < 2 else "",

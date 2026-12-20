@@ -13,7 +13,7 @@ pub struct Calculation {
 pub fn resolve_calc(handle: *const (), basis: f32) -> f32 {
     // The style's owning node keeps this immutable allocation alive during the solve.
     let calc = unsafe { &*handle.cast::<Calculation>() };
-    let result = ((calc.pixels + calc.ratio * f64::from(basis)) * 64.0).trunc() / 64.0;
+    let result = ((calc.pixels + calc.ratio * f64::from(basis)) * 128.0).trunc() / 128.0;
     result.clamp(0.0, f64::from(f32::MAX)) as f32
 }
 
@@ -29,6 +29,12 @@ pub fn number(value: &str) -> Option<f32> {
         .filter(|value| value.is_finite())
 }
 
+fn scaled_pixels(value: &str, scale: f32) -> Option<f32> {
+    number(value)
+        .map(|v| (v * scale * 128.0).trunc() / 128.0)
+        .filter(|v| v.is_finite())
+}
+
 pub fn pixels(value: &str, font: f32, root: f32) -> Option<f32> {
     let value = value.trim();
     for (suffix, scale) in [
@@ -38,9 +44,7 @@ pub fn pixels(value: &str, font: f32, root: f32) -> Option<f32> {
         ("pt", 96.0 / 72.0),
     ] {
         if let Some(value) = value.strip_suffix(suffix) {
-            return number(value)
-                .map(|v| (v * scale * 64.0).trunc() / 64.0)
-                .filter(|v| v.is_finite());
+            return scaled_pixels(value, scale);
         }
     }
     number(value)
@@ -48,6 +52,23 @@ pub fn pixels(value: &str, font: f32, root: f32) -> Option<f32> {
 
 fn percentage(value: &str) -> Option<f32> {
     number(value.trim().strip_suffix('%')?).map(|v| v / 100.0)
+}
+
+/// A length the viewport sizes: ``vw``/``vh`` from one axis, ``vmin``/``vmax`` from the
+/// smaller or larger one. Everything else falls through to ``pixels``.
+pub fn viewport_pixels(value: &str, font: f32, root: f32, viewport: (f32, f32)) -> Option<f32> {
+    let value = value.trim();
+    for (suffix, scale) in [
+        ("vmin", viewport.0.min(viewport.1) / 100.0),
+        ("vmax", viewport.0.max(viewport.1) / 100.0),
+        ("vh", viewport.1 / 100.0),
+        ("vw", viewport.0 / 100.0),
+    ] {
+        if let Some(value) = value.strip_suffix(suffix) {
+            return scaled_pixels(value, scale);
+        }
+    }
+    pixels(value, font, root)
 }
 
 fn alignment(value: &str) -> Option<AlignItems> {
@@ -139,16 +160,21 @@ fn components(value: &str) -> impl Iterator<Item = &str> {
         .filter(|part| !part.is_empty())
 }
 
-fn tracks(value: &str, font: f32, root: f32) -> Vec<GridTemplateComponent<String>> {
-    fn track(value: &str, font: f32, root: f32) -> TrackSizingFunction {
+fn tracks(
+    value: &str,
+    font: f32,
+    root: f32,
+    viewport: (f32, f32),
+) -> Vec<GridTemplateComponent<String>> {
+    fn track(value: &str, font: f32, root: f32, viewport: (f32, f32)) -> TrackSizingFunction {
         if let Some((min, max)) = value
             .strip_prefix("minmax(")
             .and_then(|v| v.strip_suffix(')'))
             .and_then(|v| v.split_once(','))
         {
             return minmax(
-                track(min.trim(), font, root).min,
-                track(max.trim(), font, root).max,
+                track(min.trim(), font, root, viewport).min,
+                track(max.trim(), font, root, viewport).max,
             );
         }
         if let Some(ratio) = value.strip_suffix("fr").and_then(number) {
@@ -157,7 +183,7 @@ fn tracks(value: &str, font: f32, root: f32) -> Vec<GridTemplateComponent<String
         if let Some(ratio) = percentage(value) {
             return percent(ratio);
         }
-        if let Some(size) = pixels(value, font, root) {
+        if let Some(size) = viewport_pixels(value, font, root, viewport) {
             return length(size.max(0.0));
         }
         match value {
@@ -176,7 +202,7 @@ fn tracks(value: &str, font: f32, root: f32) -> Vec<GridTemplateComponent<String
             {
                 let count = count.trim().parse::<usize>().unwrap_or(1).min(256);
                 let values: Vec<_> = components(values)
-                    .map(|v| GridTemplateComponent::Single(track(v, font, root)))
+                    .map(|v| GridTemplateComponent::Single(track(v, font, root, viewport)))
                     .collect();
                 return values
                     .iter()
@@ -185,7 +211,9 @@ fn tracks(value: &str, font: f32, root: f32) -> Vec<GridTemplateComponent<String
                     .take(count * values.len())
                     .collect();
             }
-            vec![GridTemplateComponent::Single(track(value, font, root))]
+            vec![GridTemplateComponent::Single(track(
+                value, font, root, viewport,
+            ))]
         })
         .take(1024)
         .collect()
@@ -212,20 +240,29 @@ pub fn layout_style(
     root: f32,
     aspect_ratio: Option<f32>,
     calculations: &mut Vec<Box<Calculation>>,
+    viewport: (f32, f32),
 ) -> Style {
     let read = |name: &str| get(values, name);
-    let font = pixels(read("font-size"), 16.0, root).unwrap_or(16.0);
+    let font = viewport_pixels(read("font-size"), 16.0, root, viewport).unwrap_or(16.0);
     let length_auto = |value: &str| {
         percentage(value)
             .map(percent)
-            .or_else(|| pixels(value, font, root).map(length))
+            .or_else(|| viewport_pixels(value, font, root, viewport).map(length))
             .unwrap_or_else(auto)
     };
     let edge = |value: &str| {
         percentage(value)
             .map(percent)
-            .or_else(|| pixels(value, font, root).map(|v| length(v.max(0.0))))
+            .or_else(|| viewport_pixels(value, font, root, viewport).map(|v| length(v.max(0.0))))
             .unwrap_or_else(zero)
+    };
+    let border_edge = |value: &str| {
+        let width = viewport_pixels(value, font, root, viewport).unwrap_or(0.0);
+        if width <= 0.0 {
+            zero()
+        } else {
+            length(((width * 2.0).floor() / 2.0).max(0.5))
+        }
     };
     let mut dimension = |name: &str, value: &str| {
         if value.contains('%')
@@ -242,7 +279,7 @@ pub fn layout_style(
         }
         percentage(value)
             .map(percent)
-            .or_else(|| pixels(value, font, root).map(|v| length(v.max(0.0))))
+            .or_else(|| viewport_pixels(value, font, root, viewport).map(|v| length(v.max(0.0))))
             .unwrap_or_else(auto)
     };
     let gap = shorthand(read("gap"));
@@ -287,7 +324,10 @@ pub fn layout_style(
         let offset = |value: &str| {
             percentage(value)
                 .map(percent)
-                .or_else(|| pixels(value, font, root).map(|v| length((v * 64.0).trunc() / 64.0)))
+                .or_else(|| {
+                    viewport_pixels(value, font, root, viewport)
+                        .map(|v| length((v * 128.0).trunc() / 128.0))
+                })
                 .unwrap_or_else(auto)
         };
         Rect {
@@ -306,6 +346,7 @@ pub fn layout_style(
             "flex" | "inline-flex" => Display::Flex,
             _ => Display::Block,
         },
+        item_is_table: read("display") == "table",
         position: if matches!(read("position"), "absolute" | "fixed") {
             Position::Absolute
         } else {
@@ -337,7 +378,7 @@ pub fn layout_style(
             .or(aspect_ratio),
         margin: edges(values, "margin", "", length_auto),
         padding: edges(values, "padding", "", edge),
-        border: edges(values, "border", "-width", edge),
+        border: edges(values, "border", "-width", border_edge),
         overflow: Point {
             x: overflow(
                 values
@@ -374,8 +415,8 @@ pub fn layout_style(
         justify_self: alignment(read("justify-self")),
         align_content: justification(read("align-content")),
         justify_content: justification(read("justify-content")),
-        grid_template_columns: tracks(read("grid-template-columns"), font, root),
-        grid_template_rows: tracks(read("grid-template-rows"), font, root),
+        grid_template_columns: tracks(read("grid-template-columns"), font, root, viewport),
+        grid_template_rows: tracks(read("grid-template-rows"), font, root, viewport),
         grid_auto_flow: match read("grid-auto-flow") {
             "column" => GridAutoFlow::Column,
             "dense" | "row dense" => GridAutoFlow::RowDense,

@@ -45,15 +45,21 @@ fn mul(a: f64, b: f64) -> f64 {
 fn div(a: f64, b: f64) -> f64 {
     f(a / b)
 }
+fn powf(a: f64, b: f64) -> f64 {
+    f((f(a) as f32).powf(f(b) as f32) as f64)
+}
+fn asinf(x: f64) -> f64 {
+    f((f(x) as f32).asin() as f64)
+}
 fn db(x: f64) -> f64 {
     if x > 0.0 {
-        mul(20.0, f(x.log10()))
+        mul(20.0, f((f(x) as f32).log10() as f64))
     } else {
         f64::NEG_INFINITY
     }
 }
 fn linear(x: f64) -> f64 {
-    f(10.0f64.powf(mul(f(0.05), x)))
+    powf(10.0, mul(f(0.05), x))
 }
 fn polynomial(terms: &[(f64, f64)]) -> f64 {
     let mut result = mul(f(terms[0].0), terms[0].1);
@@ -158,7 +164,7 @@ impl CompressorDSP {
         }
         self.k = k;
         self.knee_y_db = db(self.knee_curve(self.knee_threshold, k));
-        self.makeup = f(div(1.0, self.saturate(1.0)).powf(f(0.6)));
+        self.makeup = powf(div(1.0, self.saturate(1.0)), f(0.6));
     }
     fn division(&mut self, parameters: Params) {
         // AudioParam automation is interpolated first; Blink then clamps each
@@ -177,7 +183,7 @@ impl CompressorDSP {
         }
         self.parameters = Some(parameters);
         let desired = self.detector.max(0.0).min(1.0);
-        self.scaled_gain = div(f(desired.asin()), f(std::f64::consts::PI / 2.0));
+        self.scaled_gain = div(asinf(desired), f(std::f64::consts::PI / 2.0));
         let releasing = self.scaled_gain > self.gain;
         let mut difference = if self.scaled_gain != 0.0 {
             db(div(self.gain, self.scaled_gain))
@@ -208,7 +214,7 @@ impl CompressorDSP {
             let frames = mul(self.sample_rate, attack.max(f(0.001)));
             self.envelope_rate = sub(
                 1.0,
-                f(div(0.25, self.max_attack.max(0.5)).powf(div(1.0, frames))),
+                powf(div(0.25, self.max_attack.max(0.5)), div(1.0, frames)),
             );
         }
     }

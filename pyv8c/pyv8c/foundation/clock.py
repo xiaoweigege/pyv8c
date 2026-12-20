@@ -3,6 +3,20 @@
 import time
 
 
+def _new_cell():
+    """Where the origin and resolution live: a ``pyv8.ClockCell`` when the extension is
+    there, so ``performance.now()`` is answered in C++ without the GIL from the same two
+    numbers (pyv8/src/interfaces/native_members.cpp); a plain object otherwise."""
+    try:
+        from pyv8c import pyv8
+        return pyv8.ClockCell()
+    except (ImportError, AttributeError):
+        class _Cell:
+            origin = 0.0
+            resolution = 0.0
+        return _Cell()
+
+
 class Clock:
     """One document's timeline: an epoch a page can compare against ``Date.now()``,
     and the monotonic reading the entry offsets count from.  A navigation resets both."""
@@ -12,9 +26,31 @@ class Clock:
     RESOLUTION_MS = 0.1
 
     def __init__(self):
+        self._cell = _new_cell()
         self.resolution_ms = self.RESOLUTION_MS
         self._epoch = time.time() * 1000.0
         self._monotonic = time.perf_counter()
+
+    @property
+    def resolution_ms(self):
+        return self._cell.resolution
+
+    @resolution_ms.setter
+    def resolution_ms(self, value):
+        self._cell.resolution = float(value)
+
+    @property
+    def _monotonic(self):
+        return self._cell.origin
+
+    @_monotonic.setter
+    def _monotonic(self, value):
+        self._cell.origin = float(value)
+
+    @property
+    def native_cell(self):
+        """The cell C++ reads ``performance.now()`` from; see :func:`_new_cell`."""
+        return self._cell
 
     def time_origin(self):
         """The epoch milliseconds ``performance.timeOrigin`` reports."""

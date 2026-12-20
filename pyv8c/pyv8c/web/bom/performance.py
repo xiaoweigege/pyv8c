@@ -6,7 +6,9 @@ from pyv8c import pyv8
 from pyv8c.pyv8 import AttributeSpec
 
 from ...idl import interface
-from ...foundation.arguments import MISSING, dictionary, dom_string, is_nullish, missing_error
+from ...foundation.arguments import (
+    MISSING, IdlArgumentError, dictionary, dom_string, is_nullish, missing_error, sequence,
+)
 from ...foundation.clock import clock_of
 from ..page_errors import PageTypeError, dom_exception
 from ..dom.events import EventTarget
@@ -53,6 +55,11 @@ EVENT_COUNT_TYPES = (
     "touchcancel", "click", "contextmenu", "mouseout", "pointerleave",
 )
 EVENT_COUNT_NAMES = frozenset(EVENT_COUNT_TYPES)
+
+#: Trusted inputs whose first delivery becomes the document's ``first-input`` entry.
+FIRST_INPUT_EVENT_TYPES = frozenset((
+    "keydown", "mousedown", "mouseup", "pointerdown", "pointerup", "touchend",
+))
 
 
 @interface('EventCounts', None)
@@ -174,37 +181,39 @@ class MemoryInfo:
     def get_usedJSHeapSize(self): return self._statistics().get("used", 0)
 
 
-#: Resource timing fields with the value a phase takes when it never happened: the
-#: specification has a skipped phase read as ``fetchStart`` (or 0, for a secure one).
+#: Resource timing fields in the order Chrome's toJSON writes them, with the value a
+#: phase takes when it never happened.
 _RESOURCE_DEFAULTS = {
     "initiatorType": "",
-    "nextHopProtocol": "http/1.1",
     "deliveryType": "",
+    "nextHopProtocol": "",
+    "renderBlockingStatus": "non-blocking",
+    "contentType": "",
+    "contentEncoding": "",
     "workerStart": 0.0,
+    "workerRouterEvaluationStart": 0.0,
+    "workerCacheLookupStart": 0.0,
+    "workerMatchedRouterSource": "",
+    "workerFinalRouterSource": "",
+    "workerMatchedSourceType": "",
+    "workerFinalSourceType": "",
     "redirectStart": 0.0,
     "redirectEnd": 0.0,
     "fetchStart": 0.0,
     "domainLookupStart": 0.0,
     "domainLookupEnd": 0.0,
     "connectStart": 0.0,
-    "connectEnd": 0.0,
     "secureConnectionStart": 0.0,
+    "connectEnd": 0.0,
     "requestStart": 0.0,
     "responseStart": 0.0,
+    "firstInterimResponseStart": 0.0,
+    "finalResponseHeadersStart": 0.0,
     "responseEnd": 0.0,
     "transferSize": 0.0,
     "encodedBodySize": 0.0,
     "decodedBodySize": 0.0,
     "responseStatus": 0.0,
-    "contentType": "",
-    "contentEncoding": "",
-    "renderBlockingStatus": "non-blocking",
-    "finalResponseHeadersStart": 0.0,
-    "firstInterimResponseStart": 0.0,
-    "workerCacheLookupStart": 0.0,
-    "workerMatchedSourceType": "",
-    "workerFinalSourceType": "",
-    "workerRouterEvaluationStart": 0.0,
     "serverTiming": (),
 }
 
@@ -221,11 +230,36 @@ _NAVIGATION_DEFAULTS = {
     "loadEventEnd": 0.0,
     "type": "navigate",
     "redirectCount": 0,
-    "criticalCHRestart": 0.0,
     "activationStart": 0.0,
-    "confidence": "low",
+    "criticalCHRestart": 0.0,
     "notRestoredReasons": pyv8.Null,
+    "confidence": None,
 }
+
+
+def _confidence(record_value):
+    """The navigation confidence object Chrome reports, with its default shape."""
+    if isinstance(record_value, dict) and "value" in record_value:
+        return record_value
+    return {"randomizedTriggerRate": 0.4994798, "value": "high"}
+
+
+@interface('PerformanceServerTiming', None)
+class PerformanceServerTiming:
+    """One metric from the document's ``Server-Timing`` response header."""
+
+    def __init__(self, name="", duration=0.0, description="", **_):
+        self._name = str(name)
+        self._duration = float(duration)
+        self._description = str(description)
+
+    def get_name(self): return self._name
+    def get_duration(self): return self._duration
+    def get_description(self): return self._description
+
+    def fn_toJSON(self, *_extra):
+        return {"name": self._name, "duration": self._duration,
+                "description": self._description}
 
 
 @interface('PerformanceEntry', None)
@@ -283,6 +317,21 @@ class VisibilityStateEntry(PerformanceEntry):
     """A document visibility transition in the performance timeline."""
 
 
+@interface('PerformancePaintTiming', 'PerformanceEntry')
+class PerformancePaintTiming(PerformanceEntry):
+    """A first-paint or first-contentful-paint milestone."""
+
+    fields = ("paintTime", "presentationTime")
+    serialized = ("paintTime", "presentationTime")
+
+    def _defaults(self):
+        return {"paintTime": self._start_time, "presentationTime": self._start_time}
+
+
+for _paint_field in ("paintTime", "presentationTime"):
+    setattr(PerformancePaintTiming, "get_" + _paint_field, _field_reader(_paint_field))
+
+
 @interface('PerformanceMark', 'PerformanceEntry')
 class PerformanceMark(PerformanceEntry):
     """A mark a page made, with whatever detail it attached."""
@@ -326,6 +375,26 @@ class PerformanceMeasure(PerformanceEntry):
                          {"detail": detail})
 
     def get_detail(self): return self._value("detail")
+
+
+@interface('PerformanceEventTiming', 'PerformanceEntry')
+class PerformanceEventTiming(PerformanceEntry):
+    """One user input, from its dispatch through the end of its handlers."""
+
+    fields = ("processingStart", "processingEnd", "cancelable", "target", "interactionId")
+    #: Chrome serializes the interaction fields but not the event's target.
+    serialized = ("interactionId", "processingStart", "processingEnd", "cancelable")
+
+    def _defaults(self):
+        return {"processingStart": 0.0, "processingEnd": 0.0, "cancelable": False,
+                "target": pyv8.Null, "interactionId": 0}
+
+    def get_target(self):
+        return self._value("target")
+
+
+for _event_field in ("processingStart", "processingEnd", "cancelable", "interactionId"):
+    setattr(PerformanceEventTiming, "get_" + _event_field, _field_reader(_event_field))
 
 
 @interface('PerformanceResourceTiming', 'PerformanceEntry')
@@ -393,9 +462,11 @@ class PerformanceObserverEntryList:
 
 @interface('Performance', 'EventTarget')
 class Performance(EventTarget):
-    #: The navigation id every entry reports.  Private: a bare class attribute becomes page
-    #: surface, and Chrome's ``performance`` has no ``navigation_id``.
-    _navigation_id = 1
+    @property
+    def _navigation_id(self):
+        """The random id Chrome stamps on every entry of this document."""
+        timeline = self._timeline()
+        return int(getattr(timeline, "navigation_id", 1)) if timeline is not None else 1
 
     def __init__(self, *_extra, services=pyv8.Undefined, _realm=None, **_):
         resolved_services = _realm if services is pyv8.Undefined else (services or _realm)
@@ -468,47 +539,71 @@ class Performance(EventTarget):
     def _entry_from_record(self, record):
         if record.get("kind") == "navigation":
             return self._navigation_entry(record)
+        if record.get("kind") == "paint":
+            values = {key: record[key] for key in ("paintTime", "presentationTime")
+                      if key in record}
+            return PerformancePaintTiming(record.get("name", ""), "paint",
+                                          record.get("start", 0.0), 0.0,
+                                          self._navigation_id, values)
         if record.get("kind") == "visibility-state":
             return VisibilityStateEntry(record.get("name", "visible"), "visibility-state",
                                         record.get("start", 0.0), 0.0, self._navigation_id)
+        if record.get("kind") == "first-input":
+            values = {key: record[key] for key in ("interactionId", "processingStart",
+                                                   "processingEnd", "cancelable")
+                      if key in record}
+            values["target"] = pyv8.Null
+            return PerformanceEventTiming(record.get("name", ""), "first-input",
+                                          record.get("start", 0.0),
+                                          record.get("duration", 0.0),
+                                          self._navigation_id, values)
         start = float(record.get("start", 0.0))
         end = float(record.get("end", record.get("start", 0.0)))
-        size = record.get("decodedBodySize", 0)
         initiator = str(record.get("initiator", ""))
-        values = {
-            "initiatorType": initiator,
-            "fetchStart": start,
-            "domainLookupStart": start,
-            "domainLookupEnd": start,
-            "connectStart": start,
-            "connectEnd": start,
-            "requestStart": start,
-            "responseStart": end,
-            "responseEnd": end,
-            "finalResponseHeadersStart": end,
-            "transferSize": size,
-            "encodedBodySize": size,
-            "decodedBodySize": size,
-            "contentType": str(record.get("contentType", "")),
-            "responseStatus": record.get("responseStatus", 0),
-            "serverTiming": [],
-            "renderBlockingStatus": "blocking" if initiator in ("script", "style") else "non-blocking",
-        }
+        values = {}
+        for field, default in _RESOURCE_DEFAULTS.items():
+            if field in record:
+                values[field] = record[field]
+            elif field == "serverTiming":
+                values[field] = []
+            elif field in ("redirectStart", "redirectEnd", "fetchStart", "domainLookupStart",
+                           "domainLookupEnd", "connectStart", "secureConnectionStart",
+                           "connectEnd", "requestStart", "responseStart",
+                           "firstInterimResponseStart", "finalResponseHeadersStart",
+                           "responseEnd"):
+                if field in ("fetchStart", "domainLookupStart", "domainLookupEnd",
+                             "connectStart", "connectEnd", "requestStart"):
+                    values[field] = start
+                elif field in ("responseStart", "responseEnd", "finalResponseHeadersStart"):
+                    values[field] = end
+        values["initiatorType"] = initiator
+        values.setdefault("renderBlockingStatus",
+                          "blocking" if initiator in ("script", "style") else "non-blocking")
+        timing = values.get("serverTiming", [])
+        values["serverTiming"] = [item if isinstance(item, PerformanceServerTiming)
+                                  else PerformanceServerTiming(**item) for item in timing]
         return PerformanceResourceTiming(record.get("name", ""), "resource", start,
                                         end - start, self._navigation_id, values)
 
     def _navigation_entry(self, record):
         start = float(record.get("start", 0.0))
-        values = {field: float(record[field]) for field in _NAVIGATION_DEFAULTS
-                  if field in record and isinstance(_NAVIGATION_DEFAULTS[field], float)}
-        for field in ("type", "redirectCount", "confidence", "notRestoredReasons"):
+        values = {}
+        for field, default in _RESOURCE_DEFAULTS.items():
             if field in record:
                 values[field] = record[field]
-        ended = values.get("loadEventEnd") or 0.0
+            elif field == "serverTiming":
+                values[field] = []
+        for field, default in _NAVIGATION_DEFAULTS.items():
+            if field in record:
+                values[field] = record[field]
+        values["initiatorType"] = "navigation"
+        values["confidence"] = _confidence(record.get("confidence"))
         values.setdefault("fetchStart", start)
         values.setdefault("requestStart", start)
-        # The document is its own resource, and says so.
-        values.setdefault("initiatorType", "navigation")
+        timing = values.get("serverTiming", [])
+        values["serverTiming"] = [item if isinstance(item, PerformanceServerTiming)
+                                  else PerformanceServerTiming(**item) for item in timing]
+        ended = values.get("loadEventEnd") or 0.0
         return PerformanceNavigationTiming(record.get("name", ""), "navigation", start,
                                            max(ended - start, 0.0), self._navigation_id, values)
 
@@ -533,6 +628,13 @@ class Performance(EventTarget):
 
     def fn_now(self, *_extra):
         return clock_of(self._services).now_ms()
+
+    # C++ answers later calls from the clock cell. The first call, and any call it
+    # cannot prove, still comes here.
+    fn_now.__v8_native__ = "performance_now"
+
+    def _native_clock_cell(self):
+        return clock_of(self._services).native_cell
 
     def fn_mark(self, name=MISSING, options=pyv8.Undefined, *_extra):
         if name is MISSING:
@@ -730,19 +832,24 @@ class PerformanceObserver:
                           f"cannot perform observe({{{style}:...}})")
         self._registration = style
         if like_types:
-            if isinstance(entry_types, str) or not hasattr(entry_types, "__iter__"):
-                raise PageTypeError(message + "The provided value is not of type 'sequence'.")
-            self._types = tuple(dom_string(item) for item in entry_types)
+            try:
+                self._types = tuple(sequence(entry_types, dom_string))
+            except IdlArgumentError as exc:
+                raise PageTypeError(message + "The provided value is not of type 'sequence'.") from exc
         else:
             self._types = (dom_string(typed),)
         performance = self._performance
         if performance is None:
             return None
         performance.add_observer(self)
+        entries = performance._all_entries()
         if options.get("buffered", pyv8.Undefined) is True and like_type:
             # ``buffered`` reaches back: everything already in the buffer is delivered.
-            self.offer([entry for entry in performance._all_entries()
+            self.offer([entry for entry in entries
                         if self.wants(entry.get_entryType())])
+        else:
+            # A plain observer hears only what is measured after it starts watching.
+            self._watermark = max((entry._sequence for entry in entries), default=0)
         return None
 
     def fn_disconnect(self, *_extra):
@@ -781,5 +888,5 @@ class PerformanceObserver:
 __all__ = [
     "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
     "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming",
-    "PerformanceNavigationTiming", "VisibilityStateEntry",
+    "PerformanceNavigationTiming", "PerformanceEventTiming", "VisibilityStateEntry",
 ]

@@ -9,6 +9,7 @@ from ..css.cascade import _cascade, _document_style, computed_style, document_ru
 from ..css.values import affine_length
 from .character_data import Text
 from .element import Element
+from .flat_tree import flat_children
 from .font_measurement import _cached_face_path, _environment_for, _face_chain, _families
 
 
@@ -20,6 +21,7 @@ _DEFAULT_OBJECT_SIZE = {
 }
 
 _DIMENSION_HINT = re.compile(r'\s*([0-9]+)')
+_SVG_LENGTH = re.compile(r'\s*([0-9]+)(?:px)?\s*')
 _ROTATION = re.compile(
     r'(?:^|;)\s*transform\s*:\s*rotate\(\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))deg\s*\)\s*(?:;|$)',
     re.IGNORECASE,
@@ -32,7 +34,8 @@ _PROPERTIES = frozenset((
     'word-spacing', 'white-space', 'word-break', 'overflow-wrap', 'text-align', 'direction',
     'vertical-align', 'order', 'align-items', 'align-self', 'align-content', 'justify-items',
     'visibility', 'pointer-events', 'z-index', 'transform', 'transform-origin',
-    'justify-self', 'justify-content', 'appearance',
+    'justify-self', 'justify-content', 'appearance', 'writing-mode',
+    'list-style-type', 'list-style-position', 'border-spacing',
 ))
 _PREFIXES = ('margin', 'padding', 'border', 'flex', 'grid')
 _CALCULATED_SIZES = ('width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'flex-basis')
@@ -70,9 +73,7 @@ def _viewport_width(element):
 
 
 def _child_elements(element):
-    root = getattr(element, '_shadow_root', None)
-    parent = root if root is not None else element
-    return [child for child in getattr(parent, "_children", ())
+    return [child for child in flat_children(element)
             if isinstance(child, (Element, Text))]
 
 
@@ -97,6 +98,36 @@ def document_has_layout(document):
         parent = getattr(getattr(frame, '_services', None), 'window', None)
         frame = getattr(parent, '_frame_element', None)
     return True
+
+
+def clear_frame_layout_stamps(root):
+    """Drop cached geometry for frame documents under *root*.
+
+    The native fast paths answer a frame's rect from its geometry stamp without
+    consulting the embedding document, so a parent style or DOM change must
+    invalidate those stamps too.
+    """
+    from .nodes import _subtree_nodes
+
+    stack = [root]
+    seen = set()
+    while stack:
+        current = stack.pop()
+        frames = []
+        if str(getattr(current, "localName", "")).lower() == "iframe":
+            frames.append(current)
+        frames.extend(node for node in _subtree_nodes(current)
+                      if str(getattr(node, "localName", "")).lower() == "iframe")
+        for frame in frames:
+            services = getattr(frame, "_child_services", None)
+            child = getattr(getattr(services, "document_services", None), "document", None)
+            if child is None or id(child) in seen:
+                continue
+            seen.add(id(child))
+            if getattr(child, "_layout_snapshot", None) is not None or (
+                    child.__dict__.get("_native_layout_document") is not None):
+                child._layout_snapshot = None
+            stack.append(child)
 
 
 def layout_snapshot(document, *, element=None):
@@ -175,6 +206,13 @@ class NativeBoxes(Mapping):
     def elements_at(self, x, y):
         return [self.nodes_by_key[key] for key in self.snapshot.hit_ids(x, y)]
 
+    def used_css_size(self, node, name):
+        key = self.keys_by_node.get(node)
+        lookup = getattr(self.snapshot, 'used_css_size', None)
+        if key is None or lookup is None:
+            return None
+        return lookup(key, name)
+
 
 class DocumentLayout:
     def __init__(self):
@@ -194,6 +232,40 @@ class DocumentLayout:
         self.full = True
         self.dirty = set()
         self.capturing = False
+        self._layout_cells = {}
+        try:
+            from pyv8c import pyv8
+            self.geometry_stamp = pyv8.GeometryStamp()
+        except (ImportError, AttributeError):
+            self.geometry_stamp = None
+
+    def publish_stamp(self, snapshot):
+        stamp = self.geometry_stamp
+        if stamp is None:
+            return
+        geometry = getattr(getattr(snapshot, 'boxes', None), 'snapshot', None)
+        if geometry is None:
+            stamp.clear()
+            return
+        from ..._native._native import used_css_abi
+        try:
+            from ..._native._native import client_rect_abi
+        except ImportError:
+            client_rect_abi = None
+        stamp.publish(geometry, used_css_abi, client_rect_abi)
+        from pyv8c import pyv8
+        cells = self._layout_cells
+        attach = getattr(stamp, "attach", None)
+        for node, key in snapshot.boxes.keys_by_node.items():
+            cell = cells.get(key)
+            if cell is None:
+                try:
+                    cell = pyv8.ComputedSizeCell(stamp, key)
+                except (AttributeError, TypeError):
+                    continue
+                cells[key] = cell
+            if attach is not None:
+                attach(node, cell)
 
     def invalidate(self, node, previous, scalar):
         if self.journal_end != previous:
@@ -253,6 +325,8 @@ class DocumentLayout:
                      if name in _PROPERTIES or name in _PREFIXES or name.startswith(
                          ('margin-', 'padding-', 'border-', 'flex-', 'grid-'))}
         tag = getattr(node, 'localName', '')
+        if tag == 'noscript':
+            props['display'] = 'none'
         text = node.nodeValue if isinstance(node, Text) else None
         if not isinstance(node, Text):
             for name in _CALCULATED_SIZES:
@@ -268,7 +342,21 @@ class DocumentLayout:
                     props['-transform-rotate'] = angle[1]
         intrinsic = _DEFAULT_OBJECT_SIZE.get(tag)
         faces = []
-        if text and style.get('display') != 'none':
+        if tag == 'option' and getattr(parent, 'localName', '') == 'select':
+            # The UA gives option a block box, but a menulist renders its option text itself.
+            props['display'] = 'none'
+        if tag == 'select':
+            options = [child for child in flat_children(node)
+                       if getattr(child, 'localName', '') == 'option']
+            chosen = next((option for option in options
+                           if 'selected' in option.attributes), options[0] if options else None)
+            value = str(chosen.get_textContent() or '') if chosen is not None else ''
+            props['-control-type'] = 'select'
+            props['-control-value'] = value
+            faces = self._fonts(element, style, fonts, value)
+        elif tag == 'progress':
+            props['-control-type'] = 'progress'
+        elif text and style.get('display') != 'none':
             faces = self._fonts(element, style, fonts, text)
         elif tag == 'br':
             faces = self._fonts(element, style, fonts)
@@ -280,6 +368,31 @@ class DocumentLayout:
                 match = _DIMENSION_HINT.match(node.attributes.get(name, ''))
                 if props.get(name, 'auto') in ('', 'auto') and match is not None:
                     props[name] = match[1] + 'px'
+        elif tag == 'svg':
+            size = [
+                float(match[1]) if match is not None else None
+                for match in (_SVG_LENGTH.fullmatch(node.attributes.get(name, ''))
+                              for name in ('width', 'height'))
+            ]
+            box = None
+            view_box = node.attributes.get('viewBox') or node.attributes.get('viewbox') or ''
+            parts = [part for part in re.split(r'[\s,]+', view_box.strip()) if part]
+            if len(parts) == 4:
+                try:
+                    numbers = [float(part) for part in parts]
+                except ValueError:
+                    numbers = []
+                if len(numbers) == 4 and numbers[2] > 0 and numbers[3] > 0:
+                    box = (numbers[2], numbers[3])
+            width, height = size
+            if width is not None and width > 0 and height is not None and height > 0:
+                intrinsic = (width, height)
+            elif width is not None and width > 0 and box is not None:
+                intrinsic = (width, width * box[1] / box[0])
+            elif height is not None and height > 0 and box is not None:
+                intrinsic = (height * box[0] / box[1], height)
+            elif box is not None:
+                intrinsic = box
         elif tag == 'input':
             control = node.get_type()
             if control in ('checkbox', 'radio', 'color', 'range'):
@@ -305,6 +418,8 @@ class DocumentLayout:
                     if environment is not None and style.get('font-family') == 'monospace':
                         style = dict(style, **{'font-family': getattr(environment, 'form_controls.time_font_family')})
                 faces = self._fonts(element, style, fonts, str(value))
+        if not isinstance(node, Text) and not faces and style.get('display') != 'none':
+            faces = self._fonts(element, style, fonts)
         return (self._key(node), self._key(parent) if parent is not None else 0, slot,
                 tag, text, props, intrinsic, faces)
 

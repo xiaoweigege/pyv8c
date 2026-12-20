@@ -200,6 +200,7 @@ PyObject* context_install(context_c* self, PyObject* names);
 PyObject* context_install_ordered(context_c* self, PyObject* names);
 PyObject* context_define_global(context_c* self, PyObject* args, PyObject* kwargs);
 PyObject* context_gc(context_c* self);
+PyObject* context_set_security_token(context_c* self, PyObject* token);
 PyObject* context_close(context_c* self, PyObject* ignored);
 PyObject* context_enqueue_microtask(context_c* self, PyObject* function);
 PyObject* context_set_error_hooks(context_c* self, PyObject* args, PyObject* kwargs);

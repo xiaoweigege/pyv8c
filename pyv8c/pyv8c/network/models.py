@@ -128,6 +128,10 @@ class NetworkResponse:
     redirect_crossed: bool = False
     redirect_hops: int = 0
     redirect_span: float = 0.0
+    download_size: int = 0
+    header_size: int = 0
+    response_size: int = 0
+    http_version: str = ""
 
     @property
     def ok(self): return 200 <= int(self.status) < 300

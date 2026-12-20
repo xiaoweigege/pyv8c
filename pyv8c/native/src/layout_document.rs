@@ -1,3 +1,4 @@
+mod computed;
 mod css;
 mod text;
 
@@ -45,13 +46,13 @@ unsafe impl Send for Node {}
 unsafe impl Sync for Node {}
 
 impl Node {
-    fn new(row: Row, root_font: f32) -> Self {
+    fn new(row: Row, root_font: f32, viewport: (f32, f32)) -> Self {
         let ratio = row
             .6
-            .filter(|&(w, h)| row.3 == "img" && w > 0.0 && h > 0.0)
+            .filter(|&(w, h)| matches!(row.3.as_str(), "img" | "svg") && w > 0.0 && h > 0.0)
             .map(|(w, h)| w / h);
         let mut calculations = Vec::new();
-        let style = layout_style(&row.5, root_font, ratio, &mut calculations);
+        let style = layout_style(&row.5, root_font, ratio, &mut calculations, viewport);
         Self {
             style,
             calculations,
@@ -164,6 +165,7 @@ impl GeometryBox {
 #[pyclass(frozen)]
 struct DocumentGeometry {
     boxes: HashMap<Key, GeometryBox>,
+    used: HashMap<Key, computed::UsedCssSize>,
     transforms: HashMap<Key, Transform>,
     metadata: Arc<GeometryMetadata>,
     #[pyo3(get)]
@@ -248,18 +250,28 @@ impl DocumentGeometry {
         }
         let (l, t, r, b) = corners.iter().fold(
             (
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
             ),
-            |(l, t, r, b), &(x, y)| (l.min(x), t.min(y), r.max(x), b.max(y)),
+            |(l, t, r, b), &(x, y)| {
+                (l.min(x as f32), t.min(y as f32), r.max(x as f32), b.max(y as f32))
+            },
         );
-        Some((l, t, (r - l) as f32, (b - t) as f32))
+        Some((f64::from(l), f64::from(t), r - l, b - t))
     }
 
     fn offset_parent(&self, key: Key) -> Option<Key> {
         self.metadata.offsets.get(&key).copied()
+    }
+
+    fn used_css_size(&self, key: Key, name: &str) -> Option<String> {
+        self.used.get(&key)?.css(name, 12)
+    }
+
+    fn native_ptr(&self) -> usize {
+        self as *const Self as usize
     }
 
     fn frame_point(&self, key: Key, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -319,33 +331,71 @@ impl DocumentGeometry {
 }
 
 struct Transform {
-    matrix: [f64; 6],
+    matrix: [f64; 16],
     origin: (f64, f64),
+}
+
+fn clamp_geometry(value: f64) -> f32 {
+    // gfx::ClampFloatGeometry saturates to float::max() / 2e6 on Chrome 159.
+    let limit = f64::from(f32::from_bits(0x750637bc));
+    if value.is_nan() {
+        0.0
+    } else if value > limit {
+        limit as f32
+    } else if value < -limit {
+        -limit as f32
+    } else {
+        value as f32
+    }
 }
 
 impl Transform {
     fn new(style: &css::Properties, b: &GeometryBox) -> Option<Self> {
-        let components = get(style, "transform")
-            .strip_prefix("matrix(")?
-            .strip_suffix(')')?;
-        let mut parts = components.split(',');
-        let mut matrix = [0.0; 6];
-        for item in &mut matrix {
-            *item = parts
-                .next()?
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())?;
-        }
-        if parts.next().is_some() {
-            return None;
-        }
-        if let Ok(angle) = get(style, "-transform-rotate").parse::<f64>() {
-            let (sin, cos) = angle.to_radians().sin_cos();
-            if (matrix[0] - cos).abs() < 1e-5 && (matrix[1] - sin).abs() < 1e-5 {
-                matrix = [cos, sin, -sin, cos, 0.0, 0.0];
+        let text = get(style, "transform");
+        let mut matrix = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        if let Some(components) = text
+            .strip_prefix("matrix(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let mut parts = components.split(',');
+            let mut values = [0.0; 6];
+            for item in &mut values {
+                *item = parts
+                    .next()?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())?;
             }
+            if parts.next().is_some() {
+                return None;
+            }
+            let [a, b, c, d, e, f] = values;
+            matrix = [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0];
+            if let Ok(angle) = get(style, "-transform-rotate").parse::<f64>() {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                if (a - cos).abs() < 1e-5 && (b - sin).abs() < 1e-5 {
+                    matrix = [cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+                }
+            }
+        } else if let Some(components) = text
+            .strip_prefix("matrix3d(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
+            let mut parts = components.split(',');
+            for item in &mut matrix {
+                *item = parts
+                    .next()?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())?;
+            }
+            if parts.next().is_some() {
+                return None;
+            }
+        } else {
+            return None;
         }
         let mut origin = get(style, "transform-origin").split_ascii_whitespace();
         let mut x = origin.next().unwrap_or("50%");
@@ -389,23 +439,38 @@ impl Transform {
     }
 
     fn point(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.matrix;
+        let m = &self.matrix;
         let (cx, cy) = self.origin;
+        let (dx, dy) = (x - cx, y - cy);
+        let mut px = m[0] * dx + m[4] * dy + m[12];
+        let mut py = m[1] * dx + m[5] * dy + m[13];
+        let w = m[3] * dx + m[7] * dy + m[15];
+        if w != 1.0 && w.is_normal() {
+            px /= w;
+            py /= w;
+        }
         (
-            cx + a * (x - cx) + c * (y - cy) + e,
-            cy + b * (x - cx) + d * (y - cy) + f,
+            f64::from(clamp_geometry(cx + px)),
+            f64::from(clamp_geometry(cy + py)),
         )
     }
 
     fn inverse_point(&self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
-        let [a, b, c, d, e, f] = self.matrix;
-        let det = a * d - b * c;
-        if det == 0.0 {
+        let m = &self.matrix;
+        let (cx, cy) = self.origin;
+        let xr = x - cx;
+        let yr = y - cy;
+        let a = m[0] - xr * m[3];
+        let b = m[4] - xr * m[7];
+        let c = xr * m[15] - m[12];
+        let d = m[1] - yr * m[3];
+        let e = m[5] - yr * m[7];
+        let f = yr * m[15] - m[13];
+        let det = a * e - b * d;
+        if det == 0.0 || !det.is_finite() {
             return None;
         }
-        let (cx, cy) = self.origin;
-        let (x, y) = (x - cx - e, y - cy - f);
-        Some((cx + (d * x - c * y) / det, cy + (a * y - b * x) / det))
+        Some((cx + (c * e - b * f) / det, cy + (a * f - c * d) / det))
     }
 }
 
@@ -426,9 +491,65 @@ pub(crate) struct LayoutDocument {
     geometry_metadata: Option<Arc<GeometryMetadata>>,
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyv8c_geometry_used_css(
+    geometry: *const (),
+    key: u64,
+    name: *const u8,
+    name_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if geometry.is_null() || name.is_null() || (out.is_null() && out_cap != 0) {
+        return -1;
+    }
+    unsafe {
+        let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(name, name_len)) else {
+            return -1;
+        };
+        let geometry = geometry.cast::<DocumentGeometry>();
+        let Some(text) = (*geometry).used.get(&key).and_then(|size| size.css(name, 6)) else {
+            return -1;
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() > out_cap {
+            return -1;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        bytes.len() as isize
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pyv8c_geometry_client_rect(
+    geometry: *const (),
+    key: u64,
+    out: *mut f64,
+) -> isize {
+    if geometry.is_null() || out.is_null() {
+        return -1;
+    }
+    unsafe {
+        let geometry = geometry.cast::<DocumentGeometry>();
+        let Some((x, y, w, h)) = (*geometry).client_rect(key) else {
+            return -1;
+        };
+        *out.add(0) = x;
+        *out.add(1) = y;
+        *out.add(2) = f64::from(w);
+        *out.add(3) = f64::from(h);
+        1
+    }
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<LayoutDocument>()?;
     module.add("EMPTY_BOX", Py::new(module.py(), GeometryBox::default())?)?;
+    module.add("used_css_abi", pyv8c_geometry_used_css as *const () as usize)?;
+    module.add(
+        "client_rect_abi",
+        pyv8c_geometry_client_rect as *const () as usize,
+    )?;
     Ok(())
 }
 
@@ -583,7 +704,7 @@ impl LayoutDocument {
             self.nodes.remove(&key);
         }
         for row in rows {
-            let mut node = Node::new(row, root_font);
+            let mut node = Node::new(row, root_font, viewport);
             let id = node.row.0;
             if let Some(previous) = self.nodes.get(&id) {
                 reformat |= previous.inline() != node.inline()
@@ -598,12 +719,12 @@ impl LayoutDocument {
                         .row
                         .5
                         .get("transform")
-                        .is_some_and(|v| v.starts_with("matrix("))
+                        .is_some_and(|v| v.starts_with("matrix"))
                         != node
                             .row
                             .5
                             .get("transform")
-                            .is_some_and(|v| v.starts_with("matrix("))
+                            .is_some_and(|v| v.starts_with("matrix"))
                     || [
                         "order",
                         "font-size",
@@ -634,21 +755,26 @@ impl LayoutDocument {
                 self.mark_dirty(id);
             }
         }
-        if root_font != self.root_font {
-            for node in self.nodes.values_mut() {
-                let mut calculations = Vec::new();
-                let replacement = layout_style(
-                    &node.row.5,
-                    root_font,
-                    node.style.aspect_ratio,
-                    &mut calculations,
-                );
-                node.style = replacement;
-                node.calculations = calculations;
+        if !replace && (root_font != self.root_font || self.viewport != viewport) {
+            for (&id, node) in &mut self.nodes {
+                // Re-resolve lengths on document nodes. Synthetic nodes have
+                // formatting-tree styles, e.g. a zero-sized absolute anchor.
+                if id < ANONYMOUS {
+                    let mut calculations = Vec::new();
+                    node.style = layout_style(
+                        &node.row.5,
+                        root_font,
+                        node.style.aspect_ratio,
+                        &mut calculations,
+                        viewport,
+                    );
+                    node.calculations = calculations;
+                }
                 node.cache.clear();
             }
         }
         self.root_font = root_font;
+        self.viewport = viewport;
         self.root = root;
         self.depth = depth;
         if reformat {
@@ -657,12 +783,6 @@ impl LayoutDocument {
         if reformat || refresh_metadata {
             self.geometry_metadata = None;
         }
-        if self.viewport != viewport {
-            for node in self.nodes.values_mut() {
-                node.cache.clear();
-            }
-        }
-        self.viewport = viewport;
         let available = Size {
             width: AvailableSpace::Definite(viewport.0),
             height: AvailableSpace::Definite(viewport.1),
@@ -690,6 +810,7 @@ impl LayoutDocument {
     }
 
     fn rebuild_formatting_tree(&mut self) {
+        let viewport = self.viewport;
         self.nodes.retain(|&id, _| id < ANONYMOUS);
         let mut composed: HashMap<Key, Vec<(usize, Key)>> = HashMap::new();
         for (&id, node) in &mut self.nodes {
@@ -752,8 +873,18 @@ impl LayoutDocument {
                         })
                         .collect();
                         let mut line = Node::new(
-                            (id, parent, 0, String::new(), None, props, None, vec![]),
+                            (
+                                id,
+                                parent,
+                                0,
+                                String::new(),
+                                None,
+                                props,
+                                None,
+                                parent_node.row.7.clone(),
+                            ),
                             self.root_font,
+                            viewport,
                         );
                         line.style.display = Display::Block;
                         self.nodes.insert(id, line);
@@ -785,6 +916,7 @@ impl LayoutDocument {
                             vec![],
                         ),
                         self.root_font,
+                        viewport,
                     );
                     placeholder.style.position = Position::Absolute;
                     placeholder.style.size = Size {
@@ -814,6 +946,7 @@ impl LayoutDocument {
                                 vec![],
                             ),
                             self.root_font,
+                            viewport,
                         )
                     });
                 }
@@ -847,7 +980,7 @@ impl LayoutDocument {
                     if node.style.display == Display::None {
                         return ancestor;
                     }
-                    if get(&node.row.5, "transform").starts_with("matrix(")
+                    if get(&node.row.5, "transform").starts_with("matrix")
                         || position == "absolute"
                             && !matches!(get(&node.row.5, "position"), "" | "static")
                     {
@@ -865,6 +998,7 @@ impl LayoutDocument {
 
     fn geometry(&mut self) -> DocumentGeometry {
         let mut boxes = HashMap::with_capacity(self.nodes.len());
+        let mut used = HashMap::with_capacity(self.nodes.len());
         let mut origins = HashMap::new();
         let mut stack = vec![(NodeId::from(self.root), Point::<f32>::ZERO)];
         if self.nodes.contains_key(&VIEWPORT_CONTAINER) {
@@ -894,6 +1028,10 @@ impl LayoutDocument {
                     overflow_right: b.content_size.width.max(b.size.width - b.border.right),
                     overflow_bottom: b.content_size.height.max(b.size.height - b.border.bottom),
                 };
+                if let Some(size) = computed::UsedCssSize::from_node(&node.row.3, &node.row.5, &geometry)
+                {
+                    used.insert(key, size);
+                }
                 boxes.insert(key, geometry);
             }
             stack.extend(node.children.iter().map(|&child| (child, location)));
@@ -915,6 +1053,7 @@ impl LayoutDocument {
             .collect();
         DocumentGeometry {
             boxes,
+            used,
             transforms,
             metadata,
             version: self.version,
@@ -967,7 +1106,7 @@ impl LayoutDocument {
             if let Some(offset) = self.offset_parent(node, body) {
                 offsets.insert(key, offset);
             }
-            if get(&node.row.5, "transform").starts_with("matrix(") {
+            if get(&node.row.5, "transform").starts_with("matrix") {
                 transformed.push(key);
             }
         }
@@ -1080,7 +1219,7 @@ impl LayoutDocument {
                     value.size
                 } else if let Some((width, height)) = node.row.6 {
                     Size { width, height }
-                } else if node.row.3 == "input" {
+                } else if matches!(node.row.3.as_str(), "input" | "select" | "progress") {
                     self.text
                         .control(&node.row.5, &node.row.7, self.root_font)
                         .unwrap_or(Size::ZERO)
@@ -1090,8 +1229,366 @@ impl LayoutDocument {
             });
         if let Some(metrics) = metrics {
             output.first_baselines.y = Some(metrics.baseline);
+        } else if node.row.3 == "select" {
+            output.first_baselines.y = Some(16.0);
+        } else if node.row.3 == "progress" {
+            output.first_baselines.y = Some(output.size.height);
+        } else if node.row.3 == "button" {
+            let border = resolved_edges(node.style.border, 0.0);
+            let padding = resolved_edges(node.style.padding, 0.0);
+            output.first_baselines.y = Some(border.top + padding.top);
         }
         output
+    }
+
+    fn table_layout(&mut self, id: NodeId, input: LayoutInput) -> LayoutOutput {
+        let key: Key = id.into();
+        let node = &self.nodes[&key];
+        let style = node.style.clone();
+        let props = node.row.5.clone();
+        let root_font = self.root_font;
+        let children = node.children.clone();
+        let font = pixels(get(&props, "font-size"), 16.0, root_font).unwrap_or(16.0);
+        let spacing = get(&props, "border-spacing").to_owned();
+        let mut spacing_parts = spacing.split_ascii_whitespace();
+        let h_spacing = pixels(spacing_parts.next().unwrap_or("0"), font, root_font)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let v_spacing = spacing_parts
+            .next()
+            .and_then(|value| pixels(value, font, root_font))
+            .unwrap_or(h_spacing)
+            .max(0.0);
+        compute_leaf_layout(input, &style, css::resolve_calc, |_known, _available| {
+            let mut captions = Vec::new();
+            let mut groups: Vec<(Option<Key>, Vec<(Key, Vec<Key>)>)> = Vec::new();
+            for &child in &children {
+                let child_key = Key::from(child);
+                let child_node = &self.nodes[&child_key];
+                if child_node.style.display == Display::None {
+                    continue;
+                }
+                let display = get(&child_node.row.5, "display");
+                if display == "table-caption" {
+                    captions.push(child_key);
+                } else if matches!(
+                    display,
+                    "table-row-group" | "table-header-group" | "table-footer-group"
+                ) {
+                    let mut rows = Vec::new();
+                    for &row in &child_node.children {
+                        let row_key = Key::from(row);
+                        let row_node = &self.nodes[&row_key];
+                        if row_node.style.display == Display::None {
+                            continue;
+                        }
+                        let cells = row_node
+                            .children
+                            .iter()
+                            .map(|&cell| Key::from(cell))
+                            .filter(|cell| {
+                                get(&self.nodes[cell].row.5, "display") == "table-cell"
+                            })
+                            .collect();
+                        rows.push((row_key, cells));
+                    }
+                    groups.push((Some(child_key), rows));
+                } else if display == "table-row" {
+                    let cells = child_node
+                        .children
+                        .iter()
+                        .map(|&cell| Key::from(cell))
+                        .filter(|cell| get(&self.nodes[cell].row.5, "display") == "table-cell")
+                        .collect();
+                    groups.push((None, vec![(child_key, cells)]));
+                }
+            }
+            let inline_input = |width: AvailableSpace,
+                                height: AvailableSpace,
+                                parent_width: Option<f32>| LayoutInput {
+                run_mode: RunMode::PerformLayout,
+                available_space: Size { width, height },
+                known_dimensions: Size::NONE,
+                parent_size: Size {
+                    width: parent_width,
+                    height: None,
+                },
+                ..LayoutInput::HIDDEN
+            };
+
+            let mut col_widths: Vec<f32> = Vec::new();
+            for (_, rows) in &groups {
+                for (_, cells) in rows {
+                    for (index, &cell) in cells.iter().enumerate() {
+                        let (padding, border) = table_cell_box(&self.nodes, cell);
+                        let max_width = table_inline_child(&self.nodes, cell).map_or(0.0, |child| {
+                            self.compute_child_layout(
+                                child.into(),
+                                inline_input(
+                                    AvailableSpace::MaxContent,
+                                    AvailableSpace::MaxContent,
+                                    None,
+                                ),
+                            )
+                            .size
+                            .width
+                        });
+                        let outer = max_width
+                            + padding.left
+                            + padding.right
+                            + border.left
+                            + border.right;
+                        if col_widths.len() <= index {
+                            col_widths.resize(index + 1, 0.0);
+                        }
+                        col_widths[index] = col_widths[index].max(outer);
+                    }
+                }
+            }
+            let columns = col_widths.len();
+            let columns_width: f32 = col_widths.iter().sum::<f32>()
+                + h_spacing * columns.saturating_sub(1) as f32;
+            let grid_width = columns_width + h_spacing * if columns > 0 { 2.0 } else { 0.0 };
+            let table_border = resolved_edges(style.border, 0.0);
+            let table_padding = resolved_edges(style.padding, 0.0);
+            let table_width = grid_width
+                + table_padding.left
+                + table_padding.right
+                + table_border.left
+                + table_border.right;
+
+            let mut caption_height = 0.0f32;
+            for &caption in &captions {
+                let caption_node = &self.nodes[&caption];
+                let padding = resolved_edges(caption_node.style.padding, 0.0);
+                let border = resolved_edges(caption_node.style.border, 0.0);
+                let margin = caption_node
+                    .style
+                    .margin
+                    .map(|value| resolve_auto(value, table_width).unwrap_or(0.0));
+                let box_width = (table_width - margin.left - margin.right).max(0.0);
+                let content_width = (box_width
+                    - padding.left
+                    - padding.right
+                    - border.left
+                    - border.right)
+                    .max(0.0);
+                let child = table_inline_child(&self.nodes, caption);
+                let (content_height, child_layout) = child.map_or((0.0, None), |child| {
+                    let output = self.compute_child_layout(
+                        child.into(),
+                        inline_input(
+                            AvailableSpace::Definite(content_width),
+                            AvailableSpace::MaxContent,
+                            Some(content_width),
+                        ),
+                    );
+                    (output.size.height, Some((child, output)))
+                });
+                let box_height = content_height
+                    + padding.top
+                    + padding.bottom
+                    + border.top
+                    + border.bottom;
+                let top = caption_height + margin.top;
+                if let Some((child, output)) = child_layout {
+                    let child_node = self.nodes.get_mut(&child).unwrap();
+                    child_node.layout = Layout {
+                        location: Point {
+                            x: border.left + padding.left,
+                            y: border.top + padding.top,
+                        },
+                        size: output.size,
+                        content_size: output.content_size,
+                        ..Layout::new()
+                    };
+                }
+                let caption_node = self.nodes.get_mut(&caption).unwrap();
+                caption_node.layout = Layout {
+                    location: Point {
+                        x: margin.left,
+                        y: top,
+                    },
+                    size: Size {
+                        width: box_width,
+                        height: box_height,
+                    },
+                    content_size: Size {
+                        width: content_width,
+                        height: content_height,
+                    },
+                    padding,
+                    border,
+                    margin,
+                    ..Layout::new()
+                };
+                caption_height = top + box_height + margin.bottom;
+            }
+
+            let grid_top = caption_height + table_border.top + table_padding.top + v_spacing;
+            let grid_left = table_border.left + table_padding.left + h_spacing;
+            let mut row_y = grid_top;
+            let mut rows_total = 0.0f32;
+            let mut row_count = 0usize;
+            let total_rows: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
+            let mut placed_rows = 0usize;
+            for (group, rows) in &groups {
+                let mut group_top = None;
+                let mut group_height = 0.0f32;
+                for (row_key, cells) in rows.iter() {
+                    let mut laid = Vec::with_capacity(cells.len());
+                    let mut row_height = 0.0f32;
+                    for (index, &cell) in cells.iter().enumerate() {
+                        let (padding, border) = table_cell_box(&self.nodes, cell);
+                        let column = col_widths.get(index).copied().unwrap_or(0.0);
+                        let content_width = (column
+                            - padding.left
+                            - padding.right
+                            - border.left
+                            - border.right)
+                            .max(0.0);
+                        let child = table_inline_child(&self.nodes, cell);
+                        let (content_height, child_layout) =
+                            child.map_or((0.0, None), |child| {
+                                let output = self.compute_child_layout(
+                                    child.into(),
+                                    inline_input(
+                                        AvailableSpace::Definite(content_width),
+                                        AvailableSpace::MaxContent,
+                                        Some(content_width),
+                                    ),
+                                );
+                                (output.size.height, Some((child, output)))
+                            });
+                        let outer_height = content_height
+                            + padding.top
+                            + padding.bottom
+                            + border.top
+                            + border.bottom;
+                        row_height = row_height.max(outer_height);
+                        laid.push((
+                            cell,
+                            index,
+                            padding,
+                            border,
+                            content_width,
+                            content_height,
+                            child_layout,
+                        ));
+                    }
+                    let mut cell_x = 0.0f32;
+                    for (cell, index, padding, border, content_width, content_height, child_layout) in laid {
+                        let column = col_widths.get(index).copied().unwrap_or(0.0);
+                        let cell_node = &self.nodes[&cell];
+                        let margin = cell_node
+                            .style
+                            .margin
+                            .map(|value| resolve_auto(value, 0.0).unwrap_or(0.0));
+                        let align = get(&cell_node.row.5, "vertical-align");
+                        if let Some((child, output)) = child_layout {
+                            let outer_height = content_height
+                                + padding.top
+                                + padding.bottom
+                                + border.top
+                                + border.bottom;
+                            let free = (row_height - outer_height).max(0.0);
+                            let extra = if align == "middle" {
+                                free / 2.0
+                            } else if align == "bottom" {
+                                free
+                            } else {
+                                0.0
+                            };
+                            let child_node = self.nodes.get_mut(&child).unwrap();
+                            child_node.layout = Layout {
+                                location: Point {
+                                    x: border.left + padding.left,
+                                    y: border.top + padding.top + extra,
+                                },
+                                size: output.size,
+                                content_size: output.content_size,
+                                ..Layout::new()
+                            };
+                        }
+                        let cell_node = self.nodes.get_mut(&cell).unwrap();
+                        cell_node.layout = Layout {
+                            location: Point { x: cell_x, y: 0.0 },
+                            size: Size {
+                                width: column,
+                                height: row_height,
+                            },
+                            content_size: Size {
+                                width: content_width,
+                                height: content_height,
+                            },
+                            padding,
+                            border,
+                            margin,
+                            ..Layout::new()
+                        };
+                        cell_x += column + h_spacing;
+                    }
+                    let row_x = if group.is_some() { 0.0 } else { grid_left };
+                    let row_top = if group.is_some() {
+                        row_y - group_top.unwrap_or(row_y)
+                    } else {
+                        row_y
+                    };
+                    let row_node = self.nodes.get_mut(row_key).unwrap();
+                    row_node.layout = Layout {
+                        location: Point {
+                            x: row_x,
+                            y: row_top,
+                        },
+                        size: Size {
+                            width: columns_width,
+                            height: row_height,
+                        },
+                        content_size: Size {
+                            width: columns_width,
+                            height: row_height,
+                        },
+                        ..Layout::new()
+                    };
+                    if group.is_some() {
+                        group_top.get_or_insert(row_y);
+                        group_height = row_y + row_height - group_top.unwrap();
+                    }
+                    rows_total += row_height;
+                    row_count += 1;
+                    placed_rows += 1;
+                    row_y += row_height;
+                    if placed_rows < total_rows {
+                        row_y += v_spacing;
+                    }
+                }
+                if let (Some(group_key), Some(top)) = (group, group_top) {
+                    let group_node = self.nodes.get_mut(group_key).unwrap();
+                    group_node.layout = Layout {
+                        location: Point {
+                            x: grid_left,
+                            y: top,
+                        },
+                        size: Size {
+                            width: columns_width,
+                            height: group_height,
+                        },
+                        content_size: Size {
+                            width: columns_width,
+                            height: group_height,
+                        },
+                        ..Layout::new()
+                    };
+                }
+            }
+            if row_count > 0 {
+                rows_total += v_spacing * (row_count.saturating_sub(1)) as f32;
+            }
+            Size {
+                width: grid_width,
+                height: caption_height + v_spacing * 2.0 + rows_total,
+            }
+        })
     }
 
     fn inline_layout(&mut self, id: NodeId, input: LayoutInput) -> LayoutOutput {
@@ -1120,6 +1617,21 @@ impl LayoutDocument {
             x: padding.left + border.left,
             y: padding.top + border.top,
         };
+        let parent = self.nodes[&id.into()].row.1;
+        let leading = if parent != 0 {
+            let parent = &self.nodes[&parent];
+            if parent.row.3 == "summary"
+                && get(&parent.row.5, "list-style-type").starts_with("disclosure")
+            {
+                let size = pixels(get(&parent.row.5, "font-size"), 16.0, self.root_font)
+                    .unwrap_or(16.0);
+                disclosure_width(size)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         let mut metrics = Metrics::default();
         let mut output =
             compute_leaf_layout(input, &style, css::resolve_calc, |known, available| {
@@ -1145,6 +1657,7 @@ impl LayoutDocument {
                         align: &align,
                         rtl,
                     },
+                    leading,
                 );
                 metrics.size
             });
@@ -1159,6 +1672,7 @@ impl LayoutDocument {
         children: &[NodeId],
         mode: RunMode,
         line: LineSpace<'_>,
+        leading: f32,
     ) -> Metrics {
         let limit = match line.space {
             AvailableSpace::Definite(width) => width,
@@ -1174,7 +1688,7 @@ impl LayoutDocument {
                     0.0
                 };
                 let shift = match line.align {
-                    "center" => unused / 2.0,
+                    "center" | "-webkit-center" => unused / 2.0,
                     "right" => unused,
                     "end" if !line.rtl => unused,
                     "start" | "" if line.rtl => unused,
@@ -1183,11 +1697,7 @@ impl LayoutDocument {
                 for item in items.drain(..) {
                     let node = tree.nodes.get_mut(&item.id.into()).unwrap();
                     let style = &node.style;
-                    let baseline = item
-                        .geometry
-                        .first_baselines
-                        .y
-                        .unwrap_or(item.geometry.size.height);
+                    let baseline = item.baseline;
                     let x = if line.rtl {
                         width - item.left - item.geometry.size.width
                     } else {
@@ -1224,8 +1734,9 @@ impl LayoutDocument {
             };
         let mut items = Vec::new();
         let (mut width, mut ascent, mut descent, mut top, mut widest) =
-            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            (leading, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let mut first = None;
+        let mut pending_space = 0.0f32;
         let joined = self.joined_inline_widths(children);
         for (index, &id) in children.iter().enumerate() {
             let node = &self.nodes[&id.into()];
@@ -1246,13 +1757,17 @@ impl LayoutDocument {
                         "pre" | "pre-wrap" | "pre-line" | "break-spaces"
                     )
                 {
-                    width += self
+                    pending_space += self
                         .text
                         .measure(value, &node.row.5, &node.row.7, self.root_font)
                         .untrimmed_width();
                     continue;
                 }
             }
+            if pending_space > 0.0 && !forced_break {
+                width += pending_space;
+            }
+            pending_space = 0.0;
             let space = if text && line.wraps && width == 0.0 {
                 line.space
             } else {
@@ -1265,6 +1780,13 @@ impl LayoutDocument {
             let atomic = get(&node.row.5, "display") != "inline"
                 || node.row.6.is_some()
                 || node.row.3 == "input";
+            let shift = if !text && atomic {
+                let font = pixels(get(&node.row.5, "font-size"), 16.0, self.root_font)
+                    .unwrap_or(16.0);
+                pixels(get(&node.row.5, "vertical-align"), font, self.root_font).unwrap_or(0.0)
+            } else {
+                0.0
+            };
             let output = self.compute_child_layout(
                 id,
                 LayoutInput {
@@ -1304,8 +1826,9 @@ impl LayoutDocument {
                 (width, ascent, descent) = (0.0, 0.0, 0.0);
             }
             if !forced_break {
-                let baseline = output.first_baselines.y.unwrap_or(output.size.height);
-                if !text && atomic && output.size.height == 0.0 {
+                let baseline =
+                    output.first_baselines.y.unwrap_or(output.size.height) + shift;
+                if !text && atomic {
                     ascent = ascent.max(line.strut.baseline);
                     descent = descent.max(line.strut.size.height - line.strut.baseline);
                 }
@@ -1316,6 +1839,7 @@ impl LayoutDocument {
                         id,
                         geometry: output,
                         left: width + margin.left,
+                        baseline,
                     });
                 }
                 width += outer_width;
@@ -1399,6 +1923,34 @@ struct InlineItem {
     id: NodeId,
     geometry: LayoutOutput,
     left: f32,
+    baseline: f32,
+}
+
+fn table_cell_box(
+    nodes: &HashMap<Key, Node>,
+    key: Key,
+) -> (Rect<f32>, Rect<f32>) {
+    let node = &nodes[&key];
+    (
+        resolved_edges(node.style.padding, 0.0),
+        resolved_edges(node.style.border, 0.0),
+    )
+}
+
+fn table_inline_child(nodes: &HashMap<Key, Node>, key: Key) -> Option<Key> {
+    let node = &nodes[&key];
+    let [child] = node.children.as_slice() else {
+        return None;
+    };
+    let child_key = Key::from(*child);
+    (child_key >= ANONYMOUS && nodes[&child_key].row.4.is_none()).then_some(child_key)
+}
+
+fn disclosure_width(font_size: f32) -> f32 {
+    let size = f64::from(font_size);
+    let symbol = (size * 0.66 * 128.0).trunc();
+    let space = (size * 0.2 * 128.0).trunc();
+    ((symbol + space) / 128.0) as f32
 }
 
 fn resolve_auto(value: LengthPercentageAuto, basis: f32) -> Option<f32> {
@@ -1442,7 +1994,13 @@ impl LayoutPartialTree for LayoutDocument {
             let node = &tree.nodes[&id.into()];
             match node.style.display {
                 Display::None => compute_hidden_layout(tree, id),
-                _ if node.children.is_empty() => tree.leaf(id, input),
+                _ if node.row.3 == "table" => tree.table_layout(id, input),
+                _ if node.children.is_empty()
+                    || node.row.3 == "svg"
+                    || node.row.3 == "select" =>
+                {
+                    tree.leaf(id, input)
+                }
                 Display::Flex => compute_flexbox_layout(tree, id, input),
                 Display::Grid => compute_grid_layout(tree, id, input),
                 _ if (ANONYMOUS..VIEWPORT_CONTAINER).contains(&Key::from(id))

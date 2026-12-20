@@ -1,6 +1,7 @@
 """Application-owned Runtime and cooperative resource lifetime."""
 
 import asyncio
+import itertools
 import threading
 from enum import Enum, auto
 
@@ -32,6 +33,10 @@ class Runtime:
         self._workers = set()
         self._close_task = None
         self._owner = None
+        # Names the per-page driver threads.
+        self._page_thread_seq = itertools.count(1)
+        # Thread ids admitted by check_thread while a page drives itself.
+        self._driver_idents = set()
 
     @property
     def state(self):
@@ -65,6 +70,15 @@ class Runtime:
 
     def check_owner(self, *, allow_closing=False):
         self.check_thread()
+        self.check_state(allow_closing=allow_closing)
+
+    def check_state(self, *, allow_closing=False):
+        """Whether the Runtime still accepts work, independent of the caller thread.
+
+        A threaded page's synchronous calls hop to its driver on their own, so the
+        caller does not have to be the Browser thread. Lifetime operations keep
+        using :meth:`check_owner`.
+        """
         allowed = (
             (RuntimeState.OPEN, RuntimeState.CLOSING, RuntimeState.CLOSE_FAILED)
             if allow_closing
@@ -74,13 +88,30 @@ class Runtime:
             raise HostStateError("Browser is closed or not accepting work")
 
     def check_thread(self):
-        if threading.get_ident() != self._owner:
+        ident = threading.get_ident()
+        # A page driver reads Page state while it runs (``page.url`` during navigation).
+        if ident != self._owner and ident not in self._driver_idents:
             raise HostStateError("Browser APIs belong to their owner thread")
 
-    def create_execution_group(self, frame_rate):
+    def create_execution_group(self, frame_rate, *, threaded=False):
+        """Build a page's execution group, optionally on a thread of its own.
+
+        Without *threaded* the group is driven by the caller's asyncio loop, so
+        every page of that loop shares one thread. With it the group gets its own
+        thread and the pages of one process advance together.
+        """
         self.check_owner()
-        executor = OwnerExecutor(self.loop, on_closed=self._executor_closed,
-                                 on_failed=self._executor_failed)
+        if threaded:
+            executor = RealmExecutor(
+                name=f"pyv8c-page-{next(self._page_thread_seq)}",
+                on_closed=self._executor_closed,
+                on_failed=self._executor_failed,
+            )
+            # Thread.ident is set once start() returns, before any work can check it.
+            self._driver_idents.add(executor._thread.ident)
+        else:
+            executor = OwnerExecutor(self.loop, on_closed=self._executor_closed,
+                                     on_failed=self._executor_failed)
         self._executors.add(executor)
         try:
             return WindowExecutionGroup(frame_rate=frame_rate, executor=executor)
@@ -99,6 +130,10 @@ class Runtime:
 
     def _executor_closed(self, executor):
         self._executors.discard(executor)
+        # The OS reuses thread ids, so a retired driver must stop being admitted.
+        thread = getattr(executor, "_thread", None)
+        if thread is not None:
+            self._driver_idents.discard(thread.ident)
 
     def _executor_failed(self, executor):
         with self._lifecycle_lock:

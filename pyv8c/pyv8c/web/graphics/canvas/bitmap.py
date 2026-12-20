@@ -3,7 +3,8 @@
 from pyv8c import pyv8
 from pyv8c._native import RasterCanvas, RasterImage
 from ....idl import interface
-from ....foundation.arguments import MISSING, IdlArgumentError, dictionary, integer, missing_error
+from ....foundation.arguments import (MISSING, IdlArgumentError, dictionary, dom_string, integer,
+                                      missing_error)
 
 
 def signature_error(interface, member):
@@ -13,31 +14,96 @@ def signature_error(interface, member):
         " No function was found that matched the signature provided.")
 
 
+_PIXEL_FORMATS = ("rgba-unorm8", "rgba-float16")
+
+
+def _image_data_settings(settings, color_space=None, pixel_format=None):
+    """Resolve ImageDataSettings, or Chrome's enum refusal for a bad value."""
+    options = {} if settings is None else dictionary(settings)
+    chosen_space = color_space
+    chosen_format = pixel_format
+    if chosen_space is None:
+        chosen_space = options.get("colorSpace", "srgb")
+    if chosen_format is None:
+        chosen_format = options.get("pixelFormat", "rgba-unorm8")
+    chosen_space = str(dom_string(chosen_space))
+    chosen_format = str(dom_string(chosen_format))
+    if chosen_space not in ("srgb", "display-p3"):
+        from .contexts import enum_error
+        raise enum_error('ImageData', 'ImageData', chosen_space, "PredefinedColorSpace")
+    if chosen_format not in _PIXEL_FORMATS:
+        from .contexts import enum_error
+        raise enum_error('ImageData', 'ImageData', chosen_format, "ImageDataPixelFormat")
+    return chosen_space, chosen_format
+
+
+def _typed_array_kind(value):
+    try:
+        return str(value._get("constructor")._get("name"))
+    except Exception:
+        return ""
+
+
+def _build_data(values, pixel_format):
+    kind = (pyv8.ArrayType.Float16Array if pixel_format == "rgba-float16"
+            else pyv8.ArrayType.Uint8ClampedArray)
+    prepared = [float(value) for value in values] if pixel_format == "rgba-float16" else list(values)
+    return pyv8.JSTypeArray(prepared, kind)
+
+
 @interface('ImageData', None)
 class ImageData:
     """A rectangle of RGBA pixels, as ``getImageData`` hands it back."""
 
-    def __init__(self, pixels=b"", width=0, height=0, **_):
+    def __init__(self, pixels=b"", width=0, height=0, settings=None, *,
+                 color_space=None, pixel_format=None, **_):
+        if isinstance(pixels, int) and not isinstance(pixels, bool):
+            # new ImageData(sw, sh, settings?)
+            sw, sh = int(pixels), int(width)
+            if isinstance(height, (dict, pyv8.JSObject)):
+                settings = height
+            if sw <= 0 or sh <= 0:
+                from ...page_errors import IndexSizeError
+                raise IndexSizeError(
+                    "Failed to construct 'ImageData': The source width or height is 0.")
+            chosen_space, chosen_format = _image_data_settings(
+                settings, color_space, pixel_format)
+            size = sw * sh * 4
+            zeros = [0.0] * size if chosen_format == "rgba-float16" else [0] * size
+            self._width, self._height = sw, sh
+            self._color_space, self._pixel_format = chosen_space, chosen_format
+            self._data = _build_data(zeros, chosen_format)
+            return
+        chosen_space, chosen_format = _image_data_settings(
+            settings, color_space, pixel_format)
+        if isinstance(pixels, pyv8.JSTypeArray):
+            kind = _typed_array_kind(pixels)
+            if color_space is None and pixel_format is None and kind in ("Float16Array", "Uint8ClampedArray"):
+                chosen_format = "rgba-float16" if kind == "Float16Array" else "rgba-unorm8"
+            self._data = pixels
+        else:
+            self._data = _build_data(pixels, chosen_format)
         self._width, self._height = int(width), int(height)
-        # A typed array passed to the Web constructor stays live and retains its
-        # identity. Iterating the Python wrapper yields indices, not pixel values.
-        self._data = (pixels if isinstance(pixels, pyv8.JSTypeArray)
-                      else pyv8.JSTypeArray(list(pixels), pyv8.ArrayType.Uint8ClampedArray))
+        self._color_space, self._pixel_format = chosen_space, chosen_format
 
     def get_width(self): return self._width
     def get_height(self): return self._height
     def get_data(self): return self._data
-    def get_colorSpace(self): return "srgb"
-    def get_pixelFormat(self): return "rgba-unorm8"
+    def get_colorSpace(self): return self._color_space
+    def get_pixelFormat(self): return self._pixel_format
 
 
 @interface('ImageBitmap', None)
 class ImageBitmap:
     """A decoded image: ``drawImage`` draws it, and ``close`` empties it."""
 
-    def __init__(self, image=None, width=0, height=0, **_):
+    def __init__(self, image=None, width=0, height=0, *, cpu_backed=True, **_):
         self._image = image
         self._width, self._height = int(width), int(height)
+        #: Whether Chrome keeps the bitmap in CPU raster memory (see
+        #: ``cpu_backed_image_source``); drawing it onto a CPU-raster target
+        #: then takes SkBitmapProcState's 4-bit bilinear path.
+        self._cpu_backed = bool(cpu_backed)
 
     def get_width(self): return self._width
     def get_height(self): return self._height
@@ -63,6 +129,23 @@ def raster_size_supported(width, height):
     return 0 < width <= 65535 and 0 < height <= 65535 and width * height <= 32768 * 8192
 
 
+def cpu_backed_image_source(source):
+    """Whether Chrome keeps this canvas image source in CPU raster memory.
+
+    A 2D canvas is CPU-backed only with ``willReadFrequently``; WebGL canvases
+    and ImageBitmaps made from GPU-backed canvases live on the GPU, while
+    decoded images and ImageData are CPU-side.
+    """
+    context = getattr(source, "_context2d", None)
+    if context is not None:
+        return bool(context._creation.get("willReadFrequently", False))
+    if isinstance(source, ImageBitmap):
+        return source._cpu_backed
+    if type(source).__name__ in ("HTMLCanvasElement", "OffscreenCanvas"):
+        return getattr(source, "_webgl", None) is None and getattr(source, "_webgl2", None) is None
+    return True
+
+
 def bitmap_source_image(source):
     """The pixels behind an image source, or ``None`` when the engine has none for it."""
     if isinstance(source, ImageBitmap):
@@ -84,7 +167,11 @@ def bitmap_source_image(source):
             return RasterCanvas(width, height).snapshot()
     if isinstance(source, ImageData):
         if source._width and source._height:
-            pixels = bytes(int(source._data[index]) for index in range(4 * source._width * source._height))
+            if source._pixel_format == "rgba-float16":
+                pixels = bytes(int(max(0.0, min(1.0, float(source._data[index]))) * 255 + 0.5)
+                               for index in range(4 * source._width * source._height))
+            else:
+                pixels = bytes(int(source._data[index]) for index in range(4 * source._width * source._height))
             return RasterImage.from_rgba(source._width, source._height, pixels)
     for name in ("_bytes", "_body", "_buffer", "_image_bytes"):
         data = getattr(source, name, None)
@@ -129,11 +216,17 @@ def create_image_bitmap(interface, image, arguments, services):
     else:
         sx = sy = 0
         sw = sh = None
+    cpu_backed = cpu_backed_image_source(image)
     bitmap = bitmap_source_image(image)
     if bitmap is None:
+        reason = "The image source is not usable."
+        if type(image).__name__ == "HTMLImageElement":
+            if getattr(image, "_image_complete", False) and image._natural_size() == (0, 0):
+                reason = "The HTMLImageElement provided is in the 'broken' state."
+            elif image._natural_size() != (0, 0):
+                reason = "The ImageBitmap could not be allocated."
         raise InvalidStateError(
-            f"Failed to execute 'createImageBitmap' on '{interface}':"
-            " The image source is not usable.")
+            f"Failed to execute 'createImageBitmap' on '{interface}': {reason}")
     if bitmap.size[0] <= 0 or bitmap.size[1] <= 0:
         raise InvalidStateError(
             f"Failed to execute 'createImageBitmap' on '{interface}':"
@@ -141,7 +234,7 @@ def create_image_bitmap(interface, image, arguments, services):
     if sw is not None: bitmap = bitmap.crop((sx, sy, sw, sh))
     size = _resize_size(options, bitmap.size)
     if size != bitmap.size: bitmap = bitmap.resize(size)
-    result = ImageBitmap(bitmap, bitmap.size[0], bitmap.size[1])
+    result = ImageBitmap(bitmap, bitmap.size[0], bitmap.size[1], cpu_backed=cpu_backed)
     realm = getattr(services, "realm_services", None)
     if realm is None: return result
     promise, resolve, _reject = realm.make_promise()

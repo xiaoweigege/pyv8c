@@ -27,6 +27,15 @@ CONTAINER_CODECS = {
 SELF_CONTAINED = ("audio/mpeg",)
 
 
+#: ``MediaCapabilities.decodingInfo`` for ``type: "file"`` reads what a media element
+#: plays, not what a media source carries: Ogg and FLAC files play while MSE refuses
+#: them.  ``container -> (bare_supported, single_codec_families)``.
+FILE_CONTAINERS = {
+    "audio/ogg": (False, ("vorbis", "opus", "flac")),
+    "audio/flac": (True, ()),
+}
+
+
 #: What ``canPlayType`` answers per container: the bare answer and the families it plays there.
 #: A looser table than ``isTypeSupported`` reads, which is why ``audio/wav; codecs="1"`` is
 #: "probably" yet not a media source.
@@ -272,6 +281,27 @@ def is_type_supported(text, facts=None):
     return True
 
 
+def is_file_supported(text, facts=None):
+    """Whether a media element decodes this type, as ``decodingInfo`` asks for files.
+
+    Containers whose file support differs from the media-source table use
+    :data:`FILE_CONTAINERS`; everything else answers like :func:`is_type_supported`.
+    """
+    container, codecs = parse_type(text)
+    if not _TYPE.match(container):
+        return False
+    spec = FILE_CONTAINERS.get(container)
+    if spec is None:
+        return is_type_supported(text, facts)
+    bare, families = spec
+    if not codecs:
+        return bare
+    if len(codecs) != 1:
+        return False
+    family, ambiguous = codec_family(codecs[0])
+    return family is not None and not ambiguous and family in families
+
+
 def can_play_type(text, facts=None):
     """``"probably"`` / ``"maybe"`` / ``""``: what ``canPlayType`` answers."""
     container, codecs = parse_type(text)
@@ -299,6 +329,6 @@ class MediaSource(EventTarget):
         return is_type_supported(dom_string(type), media_facts(_realm))
 
 __all__ = ["MediaSource", "WEBRTC_CONTENT_TYPES", "can_play_type", "codec_family", "device_kinds",
-           "families_in", "hardware_codecs", "hardware_encoders", "is_type_supported",
-           "media_facts", "parse_type", "probe_candidates", "probe_containers", "probe_families",
-           "webrtc_codec", "webrtc_supported"]
+           "families_in", "hardware_codecs", "hardware_encoders", "is_file_supported",
+           "is_type_supported", "media_facts", "parse_type", "probe_candidates",
+           "probe_containers", "probe_families", "webrtc_codec", "webrtc_supported"]

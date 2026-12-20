@@ -14,7 +14,11 @@ NAVIGATOR_INTERFACES = (
     "NavigatorUAData", "MediaDeviceInfo", "InputDeviceInfo", "MediaDevices", "Permissions",
     "PermissionStatus",
     "MediaMetadata", "MediaSession", "ServiceWorkerContainer", "CredentialsContainer",
-    "Bluetooth", "StorageManager", "Serial", "GPU", "WGSLLanguageFeatures",
+    "Bluetooth", "StorageManager", "Serial", "GPU", "GPUAdapter", "GPUAdapterInfo",
+    "GPUDevice", "GPUQueue", "GPUSupportedFeatures", "GPUSupportedLimits",
+    "WGSLLanguageFeatures", "GPUTexture", "GPUTextureView", "GPUBuffer",
+    "GPUShaderModule", "GPURenderPipeline", "GPUCommandEncoder",
+    "GPURenderPassEncoder", "GPUCommandBuffer",
 )
 FILESYSTEM_INTERFACES = (
     "DOMFileSystem", "Entry", "DirectoryEntry", "FileEntry", "DirectoryReader", "FileWriter", "File",

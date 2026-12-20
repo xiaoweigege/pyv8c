@@ -52,6 +52,42 @@ class PublicKeyCredential(Credential):
     def fn_isConditionalMediationAvailable(_realm=None, *_extra):
         return pyv8.JSPromise(resolve=False)
 
+    @staticmethod
+    def fn_getClientCapabilities(_realm=None, *_extra):
+        """The platform's WebAuthn capabilities, as Chrome reports them on macOS."""
+        capabilities = {
+            "conditionalCreate": True,
+            "conditionalGet": True,
+            "extension:appid": True,
+            "extension:appidExclude": True,
+            "extension:cmtgKey": False,
+            "extension:credBlob": True,
+            "extension:credProps": True,
+            "extension:credentialProtectionPolicy": True,
+            "extension:crossDeviceFallbackUrl": False,
+            "extension:enforceCredentialProtectionPolicy": True,
+            "extension:getCredBlob": True,
+            "extension:hmacCreateSecret": True,
+            "extension:largeBlob": True,
+            "extension:minPinLength": True,
+            "extension:payment": True,
+            "extension:prf": True,
+            "hybridTransport": True,
+            "immediateGet": True,
+            "passkeyPlatformAuthenticator": True,
+            "relatedOrigins": True,
+            "signalAllAcceptedCredentials": True,
+            "signalCurrentUserDetails": True,
+            "signalUnknownCredential": True,
+            "userVerifyingPlatformAuthenticator": True,
+        }
+        if _realm is None:
+            return pyv8.JSPromise(resolve=capabilities)
+        services = getattr(_realm, "realm_services", _realm)
+        promise, resolve, _reject = services.make_promise()
+        resolve(capabilities)
+        return promise
+
     def fn_getClientExtensionResults(self, *_extra):
         return {}
 

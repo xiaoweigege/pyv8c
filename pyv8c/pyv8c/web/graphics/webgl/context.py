@@ -4,7 +4,9 @@ import time
 
 from pyv8c import pyv8
 from ....idl import interface
-from ....foundation.arguments import MISSING, dom_string, is_nullish, missing_error
+from ....foundation.arguments import (IdlArgumentError, MISSING, boolean, dictionary,
+                                      dom_string, is_nullish, missing_error)
+from ....foundation.urls import serialize_origin
 from .constants import (PARAMETERS, ARRAY_PARAMETERS, STRINGS, WEBGL2_STRINGS, WEBGL2_PARAMETERS, WEBGL1_EXTENSION_MAP, WEBGL2_EXTENSION_MAP, UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL, VOID_MEMBERS, BOUND_PARAMETERS, ENUMS, COLOR_BUFFER_BIT, FLOAT)
 from .objects import (WebGLBuffer, WebGLFramebuffer, WebGLRenderbuffer, WebGLTexture, WebGLShader, WebGLProgram, WebGLVertexArrayObject, WebGLQuery, WebGLSampler, WebGLTransformFeedback, WebGLSync, WebGLShaderPrecisionFormat)
 from .extensions import EXTENSION_INTERFACES
@@ -40,6 +42,58 @@ def _clamped(value):
 
 
 _DRAWING_BUFFER_FORMAT = 32856
+_MAX_VERTEX_ATTRIBS = 16
+_VERTEX_ATTRIB_DEFAULTS = {
+    "enabled": False, "size": 4, "stride": 0, "type": FLOAT,
+    "normalized": False, "buffer": None, "offset": 0,
+}
+
+
+_ATTRIBUTE_DEFAULTS = {
+    "alpha": True, "antialias": True, "depth": True, "desynchronized": False,
+    "failIfMajorPerformanceCaveat": False, "powerPreference": "default",
+    "premultipliedAlpha": True, "preserveDrawingBuffer": False,
+    "stencil": False, "xrCompatible": False,
+}
+_POWER_PREFERENCES = ("default", "low-power", "high-performance")
+
+
+def _default_power_preference(canvas):
+    """Chrome answers ``low-power`` for a context in a third-party or opaque document."""
+    services = getattr(canvas, "_services", None)
+    realm = getattr(services, "realm_services", None)
+    ancestors = getattr(realm, "ancestor_origins", None)
+    if ancestors is None:
+        return "default"
+    try:
+        chain = ancestors()
+        origin = realm.origin
+    except Exception:
+        return "default"
+    if not chain:
+        return "default"
+    if origin is None or origin[0] == "opaque":
+        return "low-power"
+    return "default" if serialize_origin(origin) == chain[-1] else "low-power"
+
+
+def _context_attributes(interface, options, default_power="default"):
+    settings = dictionary(options)
+    attributes = dict(_ATTRIBUTE_DEFAULTS)
+    attributes["powerPreference"] = default_power
+    for key in _ATTRIBUTE_DEFAULTS:
+        if key != "powerPreference" and key in settings:
+            attributes[key] = boolean(settings[key])
+    if "powerPreference" in settings:
+        value = dom_string(settings["powerPreference"])
+        if value not in _POWER_PREFERENCES:
+            raise IdlArgumentError(
+                f"Failed to execute 'getContext' on '{interface}': Failed to read the"
+                " 'powerPreference' property from 'CanvasContextCreationAttributesModule':"
+                f" The provided value '{value}' is not a valid enum value of type"
+                " CanvasPowerPreference.")
+        attributes["powerPreference"] = value
+    return attributes
 
 
 @interface('WebGLRenderingContext', None)
@@ -52,8 +106,11 @@ class WebGLRenderingContext:
     _STRING_PARAMETERS = STRINGS
     _SCALAR_PARAMETERS = PARAMETERS
 
-    def __init__(self, canvas=None, *_extra, **_):
+    def __init__(self, canvas=None, options=None, *_extra, **_):
         self._canvas = canvas
+        self._attributes = _context_attributes(
+            type(canvas).__name__ if canvas is not None else type(self).__name__, options,
+            _default_power_preference(canvas))
         self._error = 0
         self._enabled = set()
         self._objects = []
@@ -69,6 +126,9 @@ class WebGLRenderingContext:
         self._extension_objects = {}
         self._color_space = "srgb"
         self._unpack_color_space = "srgb"
+        self._vertex_attribs = [dict(_VERTEX_ATTRIB_DEFAULTS)
+                                for _ in range(_MAX_VERTEX_ATTRIBS)]
+        self._current_vertex_attrib = (0.0, 0.0, 0.0, 1.0)
 
     def _require(self, member, required, *values):
         provided = sum(1 for value in values if value is not MISSING)
@@ -252,10 +312,7 @@ class WebGLRenderingContext:
     def fn_isContextLost(self, *_): return self._context_lost
 
     def fn_getContextAttributes(self, *_):
-        return {"alpha": True, "antialias": True, "depth": True, "desynchronized": False,
-                "failIfMajorPerformanceCaveat": False, "powerPreference": "default",
-                "premultipliedAlpha": True, "preserveDrawingBuffer": False, "stencil": False,
-                "xrCompatible": False}
+        return dict(self._attributes)
 
     def fn_getExtension(self, name=MISSING, *arguments):
         self._require('getExtension', 1, name)
@@ -301,10 +358,18 @@ class WebGLRenderingContext:
         if pname == self.COLOR_WRITEMASK:
             return list(self._color_mask)
         if pname in (UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL):
+            if "WebGLDebugRendererInfo" not in self._extension_objects:
+                self._error = self.INVALID_ENUM
+                return pyv8.Null
             _wait_gpu_string_query()
             return self._unmasked(pname)
         if pname == 34047 and "EXTTextureFilterAnisotropic" in self._extension_objects:
             return 16
+        # FRAGMENT_SHADER_DERIVATIVE_HINT is WebGL2-native, and extension-gated in WebGL1.
+        if pname == 35723 and "OESStandardDerivatives" in self._extension_objects:
+            return 4352
+        if pname == 36795 and "EXTDisjointTimerQuery" in self._extension_objects:
+            return False
         # MAX_DRAW_BUFFERS_WEBGL is not a WebGL1 pname until the extension is enabled.
         if pname == 34852 and "WebGLDrawBuffers" in self._extension_objects:
             return 8
@@ -398,14 +463,40 @@ class WebGLRenderingContext:
         self._require('uniform1f', 2, location, value)
         return self._backend().uniform1f(self, location, value, *arguments)
 
+    def _vertex_attrib(self, index):
+        index = int(index)
+        if 0 <= index < _MAX_VERTEX_ATTRIBS:
+            return self._vertex_attribs[index]
+        self._error = self.INVALID_VALUE
+        return None
+
     def fn_enableVertexAttribArray(self, index=MISSING, *arguments):
         self._require('enableVertexAttribArray', 1, index)
+        attrib = self._vertex_attrib(index)
+        if attrib is None:
+            return
+        attrib["enabled"] = True
         return self._backend().enable_vertex(self, index, *arguments)
+
+    def fn_disableVertexAttribArray(self, index=MISSING, *arguments):
+        self._require('disableVertexAttribArray', 1, index)
+        attrib = self._vertex_attrib(index)
+        if attrib is not None:
+            attrib["enabled"] = False
 
     def fn_vertexAttribPointer(self, index=MISSING, size=MISSING, kind=MISSING,
                                normalized=MISSING, stride=MISSING, offset=MISSING, *arguments):
         self._require('vertexAttribPointer', 6, index, size, kind, normalized, stride, offset)
-        return self._backend().vertex_pointer(self, index, size, kind, normalized, stride, offset, *arguments)
+        attrib = self._vertex_attrib(index)
+        if attrib is None:
+            return
+        self._backend().vertex_pointer(self, index, size, kind, normalized, stride, offset, *arguments)
+        attrib["size"] = int(size)
+        attrib["type"] = int(kind)
+        attrib["normalized"] = bool(normalized)
+        attrib["stride"] = int(stride)
+        attrib["offset"] = int(offset)
+        attrib["buffer"] = self._bound.get(0x8892)
 
     def fn_drawArrays(self, mode=MISSING, first=MISSING, count=MISSING, *arguments):
         self._require('drawArrays', 3, mode, first, count)
@@ -449,11 +540,38 @@ class WebGLRenderingContext:
 
     def fn_getVertexAttribOffset(self, index=MISSING, pname=MISSING, *arguments):
         self._require('getVertexAttribOffset', 2, index, pname)
-        return 0
+        attrib = self._vertex_attrib(index)
+        if attrib is None:
+            return 0
+        if pname != self.VERTEX_ATTRIB_ARRAY_POINTER:
+            self._error = self.INVALID_ENUM
+            return 0
+        return attrib["offset"]
 
     def fn_getVertexAttrib(self, index=MISSING, pname=MISSING, *arguments):
         self._require('getVertexAttrib', 2, index, pname)
-        return 0
+        attrib = self._vertex_attrib(index)
+        if attrib is None:
+            return pyv8.Null
+        if pname == self.VERTEX_ATTRIB_ARRAY_ENABLED:
+            return attrib["enabled"]
+        if pname == self.VERTEX_ATTRIB_ARRAY_SIZE:
+            return attrib["size"]
+        if pname == self.VERTEX_ATTRIB_ARRAY_STRIDE:
+            return attrib["stride"]
+        if pname == self.VERTEX_ATTRIB_ARRAY_TYPE:
+            return attrib["type"]
+        if pname == self.VERTEX_ATTRIB_ARRAY_NORMALIZED:
+            return attrib["normalized"]
+        if pname == self.CURRENT_VERTEX_ATTRIB:
+            return _typed(pyv8.ArrayType.Float32Array, self._current_vertex_attrib)
+        if pname == self.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING:
+            buffer = attrib["buffer"]
+            if buffer is None or getattr(buffer, "_deleted", False):
+                return pyv8.Null
+            return buffer
+        self._error = self.INVALID_ENUM
+        return pyv8.Null
 
     def fn_getTexParameter(self, target=MISSING, pname=MISSING, *arguments):
         self._require('getTexParameter', 2, target, pname)
@@ -519,23 +637,33 @@ class WebGL2RenderingContext(WebGLRenderingContext):
     def _extensions(self):
         return WEBGL2_EXTENSION_MAP
 
-    #: The internal formats WebGL 2 takes for a renderbuffer.
-    _RENDERBUFFER_FORMATS = (
-        "RGBA8", "RGBA4", "RGB5_A1", "RGB565", "DEPTH_COMPONENT16", "DEPTH_COMPONENT24",
-        "DEPTH24_STENCIL8", "STENCIL_INDEX8", "SRGB8_ALPHA8", "R8", "RG8", "RGB8", "R16F",
-        "RG16F", "RGB16F", "RGBA16F", "RGBA32F", "R11F_G11F_B10F",
-    )
+    #: Renderbuffer formats Chrome reports as multisampleable, and their sample counts.
+    _RENDERBUFFER_SAMPLES = {
+        33321: (4, 2), 33323: (4, 2), 32849: (4, 2), 32856: (4, 2), 35907: (4, 2),
+        32857: (4, 2), 33189: (4, 2), 33190: (4, 2), 36012: (4, 2), 36168: (4, 2),
+        35056: (4, 2), 36013: (4, 2), 32854: (4, 2), 32855: (4, 2), 36194: (4, 2),
+        33325: (4, 2), 33327: (4, 2), 34843: (4, 2), 34842: (4, 2), 34836: (4, 2),
+        35898: (4, 2),
+    }
+    #: Integer renderbuffer formats Chrome accepts, with no multisample support.
+    _RENDERBUFFER_EMPTY = frozenset((
+        33330, 33329, 33332, 33331, 33334, 33333, 33336, 33335, 33338, 33337,
+        33340, 33339, 36220, 36238, 36975, 36214, 36232, 36208, 36226,
+    ))
 
     def fn_getInternalformatParameter(self, target=MISSING, internalformat=MISSING, pname=MISSING,
                                       *arguments):
         """A format's sample counts, as an ``Int32Array``; a bad argument sets INVALID_ENUM."""
         self._require('getInternalformatParameter', 3, target, internalformat, pname)
-        allowed = {getattr(self, name) for name in self._RENDERBUFFER_FORMATS}
-        if target != self.RENDERBUFFER or internalformat not in allowed or pname != self.SAMPLES:
+        if target != self.RENDERBUFFER or pname != self.SAMPLES:
             self._error = self.INVALID_ENUM
             return pyv8.Null
-        # 4 is the count Chrome reports for these formats on ordinary hardware.
-        return _typed(pyv8.ArrayType.Int32Array, (4,))
+        if internalformat in self._RENDERBUFFER_SAMPLES:
+            return _typed(pyv8.ArrayType.Int32Array, self._RENDERBUFFER_SAMPLES[internalformat])
+        if internalformat in self._RENDERBUFFER_EMPTY:
+            return _typed(pyv8.ArrayType.Int32Array, ())
+        self._error = self.INVALID_ENUM
+        return pyv8.Null
 
     def fn_createVertexArray(self, *_):
         return self._remember(WebGLVertexArrayObject(context=self))

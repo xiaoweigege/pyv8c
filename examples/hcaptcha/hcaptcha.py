@@ -16,7 +16,7 @@ from pyv8c.async_api import Browser
 
 URL = 'https://dashboard.hcaptcha.com/login'
 SITEKEY = 'e4b28873-6852-49c0-9784-7231f004b96b'
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 
 
 def trim_resources(url, request):
@@ -25,11 +25,11 @@ def trim_resources(url, request):
     if target.scheme not in {'http', 'https'}:
         return None
     allowed = (
-        (host == 'js.hcaptcha.com' and path == '/1/api.js')
-        or (host == 'newassets.hcaptcha.com' and path.endswith(('/hcaptcha.html', '/hsw.js')))
-        or (host in {'api.hcaptcha.com', 'api2.hcaptcha.com'} and
-            (path == '/checksiteconfig' or path.startswith('/getcaptcha/')))
-        or (host.endswith('.w.hcaptcha.com') and path == '/logo.png')
+            (host == 'js.hcaptcha.com' and path == '/1/api.js')
+            or (host == 'newassets.hcaptcha.com' and path.endswith(('/hcaptcha.html', '/hsw.js')))
+            or (host in {'api.hcaptcha.com', 'api2.hcaptcha.com'} and
+                (path == '/checksiteconfig' or path.startswith('/getcaptcha/')))
+            or (host.endswith('.w.hcaptcha.com') and path == '/logo.png')
     )
     return None if allowed else False
 
@@ -38,9 +38,11 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=60):
     started = time.monotonic()
     logger.info('加载 hCaptcha SDK（代理：{}）', proxy or '直连')
     logger.info('hCaptcha sitekey: {}', SITEKEY)
+    from pyv8c.foundation import profile_path
     async with asyncio.timeout(timeout), Browser(
-        proxy=proxy, cache=False, threaded_loaders=True, resource_interceptor=trim_resources,
-        http_options={'impersonate': 'chrome150', 'timeout': 20},
+            environment=profile_path("darwin"),
+            proxy=proxy, cache=False, threaded_loaders=True, resource_interceptor=trim_resources,
+            http_options={'impersonate': 'chrome150', 'timeout': 20},
     ) as browser:
         page = browser.new_profile().new_page()
         await page.set_content('''<!doctype html><div id="captcha"></div><script>

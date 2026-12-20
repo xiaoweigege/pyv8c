@@ -61,6 +61,45 @@ PyUnicode_AsUTF8_abi3(PyObject* unicode) {
     return PyUnicode_AsUTF8AndSize(unicode, &size);
 }
 
+#include <string>
+#include <unordered_map>
+
+// Interned attribute names, one table per thread. CPython's type cache only hits
+// interned strings; PyObject_GetAttrString builds a fresh string every call.
+static inline PyObject*
+pyv8_interned(const char* name)
+{
+    thread_local std::unordered_map<std::string, PyObject*> table;
+    auto found = table.find(name);
+    if (found != table.end())
+        return found->second;
+    PyObject* key = PyUnicode_InternFromString(name);
+    if (key != nullptr)
+        table.emplace(name, key);
+    return key;
+}
+
+static inline PyObject*
+pyv8_GetAttrString(PyObject* object, const char* name)
+{
+    PyObject* key = pyv8_interned(name);
+    return key == nullptr ? nullptr : PyObject_GetAttr(object, key);
+}
+
+static inline int
+pyv8_HasAttrString(PyObject* object, const char* name)
+{
+    PyObject* key = pyv8_interned(name);
+    if (key == nullptr) {
+        PyErr_Clear();
+        return 0;
+    }
+    return PyObject_HasAttr(object, key);
+}
+
+#define PyObject_GetAttrString(object, name) pyv8_GetAttrString((object), (name))
+#define PyObject_HasAttrString(object, name) pyv8_HasAttrString((object), (name))
+
 
 extern PyObject* g_func_type;
 extern PyObject* g_method_type;

@@ -10,11 +10,15 @@ from ...foundation.font_sizes import (font_size_px as _font_size_px,
                                      px_text as _px_text)
 from ...foundation.system_fonts import normalize
 from ..page_errors import PageSyntaxError
-from ..dom.utils import MATHML_NAMESPACE
+from ..dom.flat_tree import element_parent, in_flat_tree
+from ..dom.utils import MATHML_NAMESPACE, XHTML_NAMESPACE
+from .computed_defaults import COMPUTED_NAMES
 from .cssom import CSSStyleDeclaration
-from .properties import INHERITED_PROPERTIES, initial_values_for
+from .properties import INHERITED_PROPERTIES, TAG_INHERITED_DEFAULTS, initial_values_for
 from .colors import SYSTEM_COLORS
-from .parser import _box_values, parse_declarations, valid_color
+from .parser import (_box_values, _space_parts, parse_border_radius_shorthand,
+                     parse_declarations, parse_outline_shorthand, valid_color,
+                     OUTLINE_LONGHAND_NAMES, _BORDER_RADIUS_CORNERS)
 from .stylesheet import stylesheet_source
 from .colors import NAMED_COLORS
 from .selectors import parse as parse_selector, matches_group
@@ -23,6 +27,18 @@ from .values import resolve as resolve_computed_values, length_math, absolute_le
 
 def _environment_for(element):
     return environment_of(getattr(element, "_services", None))
+
+
+_CSS_WIDE_KEYWORDS = frozenset(('inherit', 'initial', 'unset', 'revert', 'revert-layer'))
+
+#: Blink's UA stylesheet isolates these block containers in the bidi algorithm.
+_ISOLATE_DEFAULT_TAGS = frozenset((
+    'address', 'article', 'aside', 'blockquote', 'center', 'dd', 'dir', 'div', 'dl', 'dt',
+    'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header',
+    'hgroup', 'hr', 'legend', 'li', 'listing', 'main', 'menu', 'nav', 'ol', 'output', 'p',
+    'plaintext', 'pre', 'search', 'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th',
+    'thead', 'tr', 'ul', 'xmp',
+))
 
 
 def _number(value, base=0.0):
@@ -59,7 +75,9 @@ def _root_font_size(element, cache=None):
 
 def _inline_declarations(element):
     text = str(element.attributes.get("style", ""))
-    declarations = _parsed_inline(text)
+    exact = getattr(element, '_inline_exact_declarations', None)
+    declarations = (exact[1] if exact is not None and exact[0] == text
+                    else _parsed_inline(text))
     precise = getattr(element, '_inline_math_values', None)
     if precise is None or precise[0] != text or not precise[1]:
         return declarations
@@ -88,7 +106,7 @@ def _font_longhands(value):
                                  or re.fullmatch(r'\d{1,4}', token)), '400'),
             'font-variant': 'small-caps' if 'small-caps' in prefix else 'normal',
             'font-stretch': next((token for token in prefix if token.endswith('condensed')
-                                 or token.endswith('expanded')), 'normal')}
+                                 or token.endswith('expanded')), '100%')}
 
 
 def _specificity(group):
@@ -98,7 +116,7 @@ def _specificity(group):
     for simple in compounds:
         counts[0] += len(simple.ids)
         counts[1] += len(simple.classes) + len(simple.attrs)
-        counts[2] += simple.tag != '*'
+        counts[2] += (simple.tag != '*') + bool(simple.pseudo)
         for name, argument in simple.pseudos:
             if name in ('is', 'not', 'where'):
                 nested = tuple(_specificity(part) for part in parse_selector(argument or ''))
@@ -214,18 +232,18 @@ class StyleRules:
 
 
 _EMPTY_RULES = StyleRules(())
+_HTML_DIMENSION = re.compile(r"^[\t\n\f\r ]*([0-9]+(?:\.[0-9]*)?)(%?)")
 
 
 def _cascade(element, rules, cache=None):
     if cache is not None and element in cache:
         return cache[element]
-    values = initial_values_for(element)
+    initial_values = initial_values_for(element)
+    values = dict(initial_values)
     if 'hidden' in element.attributes and str(element.attributes.get('hidden', '')).lower() != 'until-found':
         values['display'] = 'none'
-    parent = getattr(element, "parentElement", None)
-    if parent is None:
-        root = element.root_node()
-        parent = getattr(root, '_host', None)
+    parent = element_parent(element)
+    inherited = None
     if parent is None:
         environment = _environment_for(element)
         family = getattr(getattr(environment, 'fonts', None), 'default_family', None)
@@ -242,14 +260,33 @@ def _cascade(element, rules, cache=None):
         })
         values.update({name: value for name, value in inherited.items() if name.startswith("--")})
         parent_size = _px(inherited.get("font-size", "16px"), 16) or 16
+    tag_name = str(getattr(element, 'localName', '')).lower()
+    for name, value in TAG_INHERITED_DEFAULTS.get(tag_name, {}).items():
+        values[name] = value
+    attributes = getattr(element, 'attributes', None)
+    lang = str(attributes.get('lang', '') or '').strip() if attributes is not None else ''
+    if lang:
+        values['-webkit-locale'] = f'"{lang}"'
+    elif inherited is not None and '-webkit-locale' in inherited:
+        values['-webkit-locale'] = inherited['-webkit-locale']
+
+    def wide_value(name, keyword):
+        """Resolve a CSS-wide keyword against the parent and the property's initial value."""
+        if keyword in ('inherit', 'unset') and (keyword == 'inherit' or name in INHERITED_PROPERTIES):
+            if inherited is not None:
+                return inherited.get(name, initial_values.get(name, ''))
+            return initial_values.get(name, '')
+        return initial_values.get(name, '')
     if str(getattr(element, 'localName', '')).lower() == 'input':
         input_type = getattr(element, 'get_type', lambda: '')()
-        if input_type in ('button', 'submit', 'reset', 'color', 'checkbox', 'radio', 'range', 'file',
+        if input_type == 'hidden':
+            values['display'] = 'none'
+        elif input_type in ('button', 'submit', 'reset', 'color', 'checkbox', 'radio', 'range', 'file',
                           'text', 'search', 'password', 'tel', 'email', 'url', 'time'):
             values.update({'font-family': 'Arial', 'font-size': '13.3333px',
                            'box-sizing': 'border-box'})
             if input_type in ('button', 'submit', 'reset'):
-                values.update({'padding': '1px 6px', 'border-width': '2px'})
+                values.update({'padding': '1px 6px', 'border-width': '2px', 'text-align': 'center'})
             elif input_type == 'color':
                 values.update({'padding': '1px 2px', 'border-width': '1px'})
             elif input_type in ('text', 'search', 'password', 'tel', 'email', 'url'):
@@ -259,7 +296,21 @@ def _cascade(element, rules, cache=None):
                                'padding-left': '1px', 'border-width': '2px'})
             else:
                 values.update({'padding': '0px', 'border-width': '0px'})
-    # MathML's presentational hint has lower priority than author CSS.
+    if tag_name in ('select', 'option', 'button'):
+        # Chrome's form controls use the platform small control font (Arial on macOS).
+        values.update({'font-family': 'Arial', 'font-size': '13.3333px'})
+    if tag_name == 'progress':
+        size = _px(values.get('font-size', '16px'), 16) or 16
+        values.update({
+            'width': f'{10 * size}px', 'height': f'{size}px',
+            'vertical-align': f'{format(-0.2 * size, ".15g")}px',
+        })
+    # HTML and MathML presentational hints have lower priority than author CSS.
+    if element.localName == 'iframe' and element._namespace == XHTML_NAMESPACE:
+        for name in ('width', 'height'):
+            match = _HTML_DIMENSION.match(element.attributes.get(name, ''))
+            if match is not None:
+                values[name] = match[1] + (match[2] or 'px')
     math_color = (element.attributes.get('mathcolor')
                   if getattr(element, '_namespace', None) == MATHML_NAMESPACE else None)
     if math_color and valid_color(math_color):
@@ -287,23 +338,51 @@ def _cascade(element, rules, cache=None):
     for _important, _inline, _count, _order, name, value in ordered:
         if name.startswith('--'):
             continue
-        values[name] = value
+        keyword = value.strip().lower() if isinstance(value, str) else ''
+        keyword = keyword if keyword in _CSS_WIDE_KEYWORDS else None
+        expanded = name in _EXPANDED_SHORTHANDS
+        if not expanded:
+            values[name] = value if keyword is None else wide_value(name, keyword)
         if name == 'font':
-            values.update(_font_longhands(value))
+            if keyword is None:
+                values.update(_font_longhands(value))
+            else:
+                for part in ('font-style', 'font-variant', 'font-weight', 'font-stretch',
+                             'font-size', 'line-height', 'font-family'):
+                    values[part] = wide_value(part, keyword)
         elif name in ('margin', 'padding', 'inset'):
-            resolved = variables(value, values) if 'var(' in value.lower() else value
-            parts = _box_values(resolved) if resolved is not None else None
-            if parts is not None:
-                for side, part in zip(('top', 'right', 'bottom', 'left'), parts):
+            sides = ('top', 'right', 'bottom', 'left')
+            if keyword is not None:
+                for side in sides:
                     longhand = side if name == 'inset' else name + '-' + side
-                    values[longhand] = part
+                    values[longhand] = wide_value(longhand, keyword)
+            else:
+                resolved = variables(value, values) if 'var(' in value.lower() else value
+                parts = _box_values(resolved) if resolved is not None else None
+                if parts is not None:
+                    for side, part in zip(sides, parts):
+                        longhand = side if name == 'inset' else name + '-' + side
+                        values[longhand] = part
         elif name in ('border-width', 'border-style'):
-            parts = _box_values(value)
-            if parts is not None:
-                suffix = name.split('-', 1)[1]
-                for side, part in zip(('top', 'right', 'bottom', 'left'), parts):
-                    values[f'border-{side}-{suffix}'] = part
+            suffix = name.split('-', 1)[1]
+            sides = ('top', 'right', 'bottom', 'left')
+            if keyword is not None:
+                for side in sides:
+                    longhand = f'border-{side}-{suffix}'
+                    values[longhand] = wide_value(longhand, keyword)
+            else:
+                parts = _box_values(value)
+                if parts is not None:
+                    for side, part in zip(sides, parts):
+                        values[f'border-{side}-{suffix}'] = part
         elif name == 'border' or name in ('border-top', 'border-right', 'border-bottom', 'border-left'):
+            sides = ('top', 'right', 'bottom', 'left') if name == 'border' else (name.split('-')[1],)
+            if keyword is not None:
+                for side in sides:
+                    for suffix in ('width', 'style', 'color'):
+                        longhand = f'border-{side}-{suffix}'
+                        values[longhand] = wide_value(longhand, keyword)
+                continue
             # Border's omitted style is none; its omitted width is medium (3px).
             tokens = str(value).lower().split()
             styles = {'none', 'hidden', 'dotted', 'dashed', 'solid', 'double',
@@ -314,10 +393,53 @@ def _cascade(element, rules, cache=None):
             if width is None:
                 width = next(({'thin': '1px', 'medium': '3px', 'thick': '5px'}[token]
                               for token in tokens if token in ('thin', 'medium', 'thick')), '3px')
-            sides = ('top', 'right', 'bottom', 'left') if name == 'border' else (name.split('-')[1],)
+            color = next((token for token in tokens if valid_color(token)), 'currentcolor')
             for side in sides:
                 values[f'border-{side}-width'] = width
                 values[f'border-{side}-style'] = border_style
+                values[f'border-{side}-color'] = color
+        elif name == 'border-radius':
+            if keyword is not None:
+                for corner in _BORDER_RADIUS_CORNERS:
+                    values[corner] = wide_value(corner, keyword)
+            else:
+                resolved = variables(value, values) if 'var(' in value.lower() else value
+                corners = parse_border_radius_shorthand(resolved) if resolved is not None else None
+                if corners is not None:
+                    values.update(corners)
+        elif name == 'outline':
+            if keyword is not None:
+                for longhand in OUTLINE_LONGHAND_NAMES:
+                    values[longhand] = wide_value(longhand, keyword)
+            else:
+                resolved = variables(value, values) if 'var(' in value.lower() else value
+                parts = parse_outline_shorthand(resolved) if resolved is not None else None
+                if parts is not None:
+                    for longhand, part in parts:
+                        if longhand == 'outline-width':
+                            part = {'thin': '1px', 'medium': '3px', 'thick': '5px'}.get(
+                                part.lower(), part)
+                        values[longhand] = part
+        elif name == 'overflow':
+            if keyword is not None:
+                for longhand in ('overflow-x', 'overflow-y'):
+                    values[longhand] = wide_value(longhand, keyword)
+            else:
+                resolved = variables(value, values) if 'var(' in value.lower() else value
+                parts = _space_parts(resolved) if resolved is not None else None
+                if parts is not None and 1 <= len(parts) <= 2:
+                    values['overflow-x'] = parts[0].lower()
+                    values['overflow-y'] = (parts[1] if len(parts) == 2 else parts[0]).lower()
+        elif name in ('overflow-block', 'overflow-inline'):
+            writing_mode = str(values.get('writing-mode', 'horizontal-tb')).strip().lower()
+            vertical = writing_mode in _VERTICAL_WRITING_MODES
+            if name == 'overflow-block':
+                physical = 'overflow-x' if vertical else 'overflow-y'
+            else:
+                physical = 'overflow-y' if vertical else 'overflow-x'
+            values[physical] = (wide_value(physical, keyword) if keyword is not None
+                                else str(value).strip().lower())
+    _sync_overflow(values)
     # Chrome's default fixed font is 13px, even when the surrounding text is 16px.
     # An explicit font-size declaration still wins over this UA default.
     changed = {item[-2] for item in matched}
@@ -343,25 +465,45 @@ def _cascade(element, rules, cache=None):
     # Initial values and inherited computed values are already resolved. Only
     # declarations applied here need conversion, with the full map as var input.
     if matched:
-        values = resolve_computed_values(values, changed)
-    if str(values.get("color", "")).lower() == "currentcolor":
-        fallback = "rgb(0, 0, 0)"
-        values["color"] = inherited.get("color", fallback) if parent is not None else fallback
-    for name in ("color", "background-color", "border-top-color", "border-right-color",
-                 "border-bottom-color", "border-left-color", "outline-color", "caret-color"):
+        values = resolve_computed_values(values)
+    color = values.get("color", "rgb(0, 0, 0)")
+    if isinstance(color, str):
+        lowered = color.strip().lower()
+        if lowered == "currentcolor":
+            color = inherited.get("color", "rgb(0, 0, 0)") if parent is not None else "rgb(0, 0, 0)"
+        elif lowered in SYSTEM_COLORS:
+            color = SYSTEM_COLORS[lowered]
+        elif lowered in NAMED_COLORS:
+            color = _named_color_rgb(lowered)
+        values["color"] = color
+    for name in list(values):
+        if name == "color" or name.startswith("--"):
+            continue
+        if not (name in ("fill", "stroke") or name.endswith("-color")):
+            continue
         value = values.get(name)
-        if isinstance(value, str) and value.lower() in SYSTEM_COLORS:
-            values[name] = SYSTEM_COLORS[value.lower()]
-        elif isinstance(value, str) and value.lower() in NAMED_COLORS:
-            color = NAMED_COLORS[value.lower()]
-            alpha = (color >> 24) & 255
-            if alpha == 0:
-                values[name] = 'rgba(0, 0, 0, 0)'
-            elif alpha == 255:
-                values[name] = f'rgb({(color >> 16) & 255}, {(color >> 8) & 255}, {color & 255})'
+        if not isinstance(value, str):
+            continue
+        lowered = value.strip().lower()
+        if lowered == 'currentcolor':
+            values[name] = color
+        elif lowered in SYSTEM_COLORS:
+            values[name] = SYSTEM_COLORS[lowered]
+        elif lowered in NAMED_COLORS:
+            values[name] = _named_color_rgb(lowered)
     declared_size = values.get("font-size", "16px")
     root_size = _root_font_size(element, cache) if 'rem' in str(declared_size).lower() else None
-    values["font-size"] = _px_text(_font_size_px(declared_size, parent_size, root_size))
+    size = _font_size_px(declared_size, parent_size, root_size)
+    values["font-size"] = _px_text(size)
+    # A computed line-height is an absolute length; the factor a number or
+    # percentage declared is applied to the element's own font size here.
+    line_height = values.get("line-height")
+    if isinstance(line_height, str):
+        factor = line_height.strip()
+        if re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', factor):
+            values["line-height"] = _px_text(float(factor) * size)
+        elif re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)%', factor):
+            values["line-height"] = _px_text(float(factor[:-1]) / 100.0 * size)
     # Chrome exposes the normal word-spacing computed value as zero length.
     if str(values.get('word-spacing', '')).lower() in ('normal', 'initial'):
         values['word-spacing'] = '0px'
@@ -392,13 +534,116 @@ def _cascade(element, rules, cache=None):
     if getattr(element, '_animations', None):
         from ..dom.animation import animated_style
         animated_style(element, values)
+    blockified = _blockified_display(element, values, parent, inherited, rules, cache)
+    if blockified is not None:
+        values['display'] = blockified
+    if 'view-transition-name' not in changed and parent is None:
+        document = getattr(element, 'ownerDocument', None)
+        get_root = getattr(document, 'get_documentElement', None) if document is not None else None
+        if callable(get_root) and get_root() is element:
+            values['view-transition-name'] = 'root'
+    if 'unicode-bidi' not in changed:
+        if attributes is not None and 'dir' in attributes:
+            values['unicode-bidi'] = 'isolate'
+        elif tag_name not in ('html', 'body') and tag_name in _ISOLATE_DEFAULT_TAGS:
+            values['unicode-bidi'] = 'isolate'
+        else:
+            values['unicode-bidi'] = 'normal'
     if cache is not None:
         cache[element] = values
     return values
 
 
+def _named_color_rgb(name):
+    color = NAMED_COLORS[name]
+    alpha = (color >> 24) & 255
+    if alpha == 0:
+        return 'rgba(0, 0, 0, 0)'
+    if alpha == 255:
+        return f'rgb({(color >> 16) & 255}, {(color >> 8) & 255}, {color & 255})'
+    return f'rgba({(color >> 16) & 255}, {(color >> 8) & 255}, {color & 255}, {alpha / 255:.6g})'
+
+
+_VERTICAL_WRITING_MODES = frozenset({
+    'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
+})
+
+
+def _sync_overflow(values):
+    """Resolve overflow's computed-value adjustment and logical aliases."""
+    specified_x = str(values.get('overflow-x', 'visible')).strip().lower()
+    specified_y = str(values.get('overflow-y', 'visible')).strip().lower()
+
+    def adjust(value, other):
+        if value == 'visible' and other not in ('visible', 'clip'):
+            return 'auto'
+        if value == 'clip' and other not in ('visible', 'clip'):
+            return 'hidden'
+        return value
+
+    x = adjust(specified_x, specified_y)
+    y = adjust(specified_y, specified_x)
+    values['overflow-x'] = x
+    values['overflow-y'] = y
+    mode = str(values.get('writing-mode', 'horizontal-tb')).strip().lower()
+    if mode in _VERTICAL_WRITING_MODES:
+        values['overflow-inline'], values['overflow-block'] = y, x
+    else:
+        values['overflow-inline'], values['overflow-block'] = x, y
+    values['overflow'] = x if x == y else f'{x} {y}'
+
+
+_INLINE_DISPLAY_BLOCKIFICATION = {
+    'inline': 'block',
+    'inline-block': 'block',
+    'inline flow-root': 'block',
+    'inline-table': 'table',
+    'inline-flex': 'flex',
+    'inline-grid': 'grid',
+    'inline list-item': 'list-item',
+    'inline flow-root list-item': 'list-item',
+}
+
+_FLEX_OR_GRID_CONTAINERS = frozenset(('flex', 'inline-flex', 'grid', 'inline-grid'))
+
+
+def _blockified_display(element, values, parent, inherited, rules, cache):
+    """Chrome's computed display for a blockified box, else ``None``.
+
+    Absolutely positioned, floating, root, flex and grid items turn inline-level
+    displays into their block-level equivalent at computed-value time.
+    """
+    display = str(values.get('display', '')).strip().lower()
+    blockified = _INLINE_DISPLAY_BLOCKIFICATION.get(display)
+    if blockified is None:
+        return None
+    position = str(values.get('position', '')).strip().lower()
+    floating = str(values.get('float', '')).strip().lower()
+    if position in ('absolute', 'fixed') or floating not in ('', 'none'):
+        return blockified
+    if parent is None:
+        document = getattr(element, 'ownerDocument', None)
+        root = document.get_documentElement() if document is not None else None
+        return blockified if root is element else None
+    container = parent
+    container_values = inherited
+    while container is not None:
+        container_display = str(container_values.get('display', '')).strip().lower()
+        if container_display != 'contents':
+            return blockified if container_display in _FLEX_OR_GRID_CONTAINERS else None
+        container = element_parent(container)
+        if container is not None:
+            container_rules = (rules if container.root_node() is element.root_node()
+                               else rules_for(container))
+            container_values = _cascade(container, container_rules, cache)
+    return None
+
 _LENGTH_SHORTHANDS = frozenset(('font', 'margin', 'padding', 'inset', 'border-width', 'border',
                                 'border-top', 'border-right', 'border-bottom', 'border-left'))
+
+#: Shorthands whose longhands are the computed truth, so the raw text is dropped.
+_EXPANDED_SHORTHANDS = _LENGTH_SHORTHANDS | frozenset((
+    'border-style', 'border-radius', 'outline', 'overflow'))
 
 
 #: The properties whose values are read as lengths, so a font-relative term in them has
@@ -508,6 +753,12 @@ def _document_style(element, document):
     return _cascade(element, rules_for(element), cache)
 
 
+_USED_SIZE_NAMES = frozenset({'width', 'height', 'inline-size', 'block-size'})
+#: Chrome keeps the 480-property declaration for a connected element outside
+#: the flat tree, but every property inside it reads as empty.
+_UNRENDERED_VALUES = dict.fromkeys(COMPUTED_NAMES, '')
+
+
 def computed_style_object(element, *, layout_snapshot):
     """Return a live declaration. Only resolved sizes and full serialization need boxes."""
     def read(name):
@@ -515,7 +766,22 @@ def computed_style_object(element, *, layout_snapshot):
         if (document is None or not element.isConnected
                 or document.get_defaultView() is pyv8.Null):
             return {}
-        if name is None or name in ('width', 'height'):
+        if not in_flat_tree(element):
+            return _UNRENDERED_VALUES if name is None else {}
+        if name in _USED_SIZE_NAMES:
+            boxes, styles = layout_snapshot(document)
+            used = getattr(boxes, 'used_css_size', None)
+            if used is not None:
+                value = used(element, name)
+                if value is not None:
+                    return {name: value}
+            return _resolved_view(element, styles.get(element) or _document_style(element, document),
+                                  boxes.get(element), name)
+        if name is None:
+            boxes, styles = layout_snapshot(document)
+            return _resolved_view(element, styles.get(element) or _document_style(element, document),
+                                  boxes.get(element), name)
+        if name in ('margin', 'padding') or name.startswith(('margin-', 'padding-')):
             boxes, styles = layout_snapshot(document)
             return _resolved_view(element, styles.get(element) or _document_style(element, document),
                                   boxes.get(element), name)
@@ -558,13 +824,35 @@ def _resolved_view(element, computed, box, property_name):
                 extent -= sum(box.padding.get(side, 0) + box.border.get(side, 0)
                               for side in sides)
             values[name] = f'{max(0.0, extent):.12g}px'
+    # Blink's resolved margins and paddings are used values: percentages and
+    # viewport units become pixels and auto margins take what layout gave them.
+    if box is not None and values.get('display') != 'none':
+        for side in ('top', 'right', 'bottom', 'left'):
+            padding = box.padding[side]
+            padding = float(padding)
+            values[f'padding-{side}'] = f'{0.0 if padding == 0 else padding:.6g}px'
+            margin = str(values.get(f'margin-{side}', '')).strip()
+            if margin.lower() == 'auto':
+                used = float(box.margin[side]) if side in ('left', 'right') else 0.0
+                values[f'margin-{side}'] = f'{used:.6g}px'
+            elif re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:vh|vw|vmin|vmax)', margin):
+                values[f'margin-{side}'] = _viewport_length(margin, element)
     _install_logical_sizes(values)
     return values
 
 
-_VERTICAL_WRITING_MODES = frozenset({
-    'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
-})
+def _viewport_length(value, element):
+    """One viewport-relative length as computed pixels for this element's window."""
+    from ..dom.layout import _viewport_width
+    match = re.fullmatch(r'([+-]?(?:\d+(?:\.\d*)?|\.\d+))(vh|vw|vmin|vmax)', str(value), re.I)
+    if match is None:
+        return value
+    width, height = _viewport_width(element)
+    unit = match.group(2).lower()
+    extent = {'vh': height, 'vw': width,
+              'vmin': min(width, height), 'vmax': max(width, height)}[unit]
+    pixels = float(match.group(1)) * extent / 100.0
+    return _px_text(pixels)
 
 
 def _install_logical_sizes(values):

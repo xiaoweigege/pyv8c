@@ -46,11 +46,9 @@ js_undefined_type_init()
 PyObject* 
 js_undefined_repr(PyObject* self)
 {
-    static PyObject* undefined_repr = NULL;
+    static PyObject* const undefined_repr = PyUnicode_InternFromString("undefined");
     if (undefined_repr == NULL)
-    {
-        undefined_repr = PyUnicode_InternFromString("undefined");
-    }
+        return NULL;
     Py_INCREF((PyObject*)undefined_repr);
     return undefined_repr;
 }

@@ -6,6 +6,11 @@ from .elements import HTMLElement
 from .utils import url_value, set_url_value
 
 
+def _decode_error():
+    from ...page_errors import dom_exception, js_error_value
+    return js_error_value(dom_exception('EncodingError', 'The source image cannot be decoded.'))
+
+
 @interface('HTMLImageElement', 'HTMLElement')
 class HTMLImageElement(HTMLElement):
     def get_src(self): return url_value(self, "src")
@@ -63,17 +68,45 @@ class HTMLImageElement(HTMLElement):
             return True
         return bool(getattr(self, "_image_complete", False))
 
-    def fn_decode(self, *_extra):
-        """``Promise<void>`` resolved once the image can be used.
+    def _decode_result(self):
+        """Whether the image is decodable once settled, or ``None`` while loading."""
+        if not str(self.attributes.get("src", "")):
+            return False
+        if not getattr(self, "_image_complete", False):
+            return None if getattr(self, "_resource_started", False) else False
+        return self._natural_size() != (0, 0)
 
-        The IDL declared ``HTMLImageElement.decode`` but the runtime shipped no
-        ``fn_decode``, so it answered ``pyv8.Undefined`` and ``img.decode().then``
-        threw a TypeError (phase10_promise_probe.json).  pyv8c never rasterises
-        a bitmap -- ``_image_bytes`` is only read for intrinsic dimensions -- so
-        there is nothing to decode: the honest answer is a settled Promise.  A
-        resolution is delivered on the realm's microtask queue, never inline.
+    def fn_decode(self, *_extra):
+        """``Promise<void>`` resolved when the current image request is decodable.
+
+        Chrome waits for an in-flight load, resolves a corrupt payload whose
+        header declared a size, and rejects with ``EncodingError`` when there is
+        no source, the fetch failed, or the bytes declare no image at all.
         """
-        return pyv8.JSPromise(resolve=None)
+        realm = getattr(getattr(self, "_services", None), "realm_services", None)
+        if realm is None:
+            return pyv8.JSPromise(resolve=None)
+        promise, resolve, reject = realm.make_promise()
+        outcome = self._decode_result()
+        if outcome is None:
+            self.__dict__.setdefault("_decode_waiters", []).append((resolve, reject))
+        elif outcome:
+            resolve(None)
+        else:
+            reject(_decode_error())
+        return promise
+
+    def _settle_decode(self):
+        """Hand every pending ``decode()`` the result of the load just settled."""
+        waiters = self.__dict__.pop("_decode_waiters", None)
+        if not waiters:
+            return
+        error = None if self._decode_result() else _decode_error()
+        for resolve, reject in waiters:
+            if error is None:
+                resolve(None)
+            else:
+                reject(error)
 
     def _natural_size(self):
         """The size the loaded file declares, read once and kept.

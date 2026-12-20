@@ -341,6 +341,7 @@ class CompiledInterface:
     spec: IdlSpec
     realm_methods: tuple
     realm_constructor: bool
+    realm_attributes: tuple = ()
 
 
 #: Compiled interfaces, shared by interchangeable bindings (same baseline, profile and
@@ -515,6 +516,7 @@ class Binder:
         methods = []
         attributes = []
         realm_methods = []
+        realm_attributes = []
         seen = set()
         overrides = self.overrides
         for _location, member in entries:
@@ -572,6 +574,9 @@ class Binder:
                     setter = override.set
                 else:
                     setter = self._writer(cls, name, public_name, declared, member, setter_prefix)
+                if (_location == "interface" and callable(getter)
+                        and _parameters_for(getter)[:1] == ("_realm",)):
+                    realm_attributes.append((len(attributes), getter))
                 crossing = cross_origin_check(member)
                 attributes.append(
                     AttributeSpec(name=public_name, getter=getter, setter=setter, replaceable=bool(declared and declared.replaceable), cross_origin_get_check=crossing, cross_origin_set_check=crossing, **common)
@@ -695,11 +700,13 @@ class Binder:
         if options.get("constructor_behavior", source.constructor_behavior):
             options["constructor_adapter"] = self.wrappers.constructor_adapter(name, registration is None)
             realm_constructor = "_realm" in _parameters_for(cls)
-        return CompiledInterface(source.replace(**options), tuple(realm_methods), realm_constructor)
+        return CompiledInterface(source.replace(**options), tuple(realm_methods),
+                                 realm_constructor, tuple(realm_attributes))
 
     def bind(self, name, realm=None, context_type="Window"):
         compiled = self.compile(name, context_type)
-        if realm is None or not (compiled.realm_methods or compiled.realm_constructor):
+        if realm is None or not (compiled.realm_methods or compiled.realm_constructor
+                                 or compiled.realm_attributes):
             return compiled.spec
         cls = self.bindings.class_for(name)
         changes = {}
@@ -710,6 +717,13 @@ class Binder:
                 callback = self.wrappers.method(cls, name, item.name, raw, static=True, realm=realm)
                 methods[index] = item.replace(callback=callback)
             changes["methods"] = tuple(methods)
+        if compiled.realm_attributes:
+            attributes = list(compiled.spec.attributes)
+            for index, raw in compiled.realm_attributes:
+                item = attributes[index]
+                getter = self.wrappers.method(cls, name, item.name, raw, static=True, realm=realm)
+                attributes[index] = item.replace(getter=getter)
+            changes["attributes"] = tuple(attributes)
         if compiled.realm_constructor:
             changes["constructor_adapter"] = self.wrappers.constructor_adapter(
                 name, self.bindings.runtime.interface(name) is None, realm

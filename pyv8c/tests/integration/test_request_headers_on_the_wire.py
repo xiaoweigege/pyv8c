@@ -38,9 +38,10 @@ SUBRESOURCE = ["host", "sec-ch-ua-platform", "user-agent", "sec-ch-ua",
                "sec-ch-ua-mobile", "accept", "sec-fetch-site", "sec-fetch-mode",
                "sec-fetch-dest", "referer", "accept-encoding", "accept-language",
                "connection"]
-MEDIA = ["host", "sec-ch-ua-platform", "accept-encoding", "user-agent", "sec-ch-ua",
+MEDIA = ["host", "sec-ch-ua-platform", "user-agent", "sec-ch-ua",
          "sec-ch-ua-mobile", "accept", "sec-fetch-site", "sec-fetch-mode",
-         "sec-fetch-dest", "referer", "accept-language", "range", "connection"]
+         "sec-fetch-dest", "referer", "accept-encoding", "accept-language",
+         "range", "connection"]
 POSTED = ["host", "sec-ch-ua-platform", "user-agent", "sec-ch-ua", "content-type",
           "sec-ch-ua-mobile", "accept", "origin", "sec-fetch-site", "sec-fetch-mode",
           "sec-fetch-dest", "referer", "accept-encoding", "accept-language",
@@ -213,8 +214,8 @@ async def test_navigation_matches_chrome(wire):
     assert headers["sec-fetch-dest"] == "document"
     assert headers["upgrade-insecure-requests"] == "1"
     assert headers["accept"] == (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,"
-        "image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,"
+        "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
     )
     assert headers["accept-language"] == "zh-CN,zh;q=0.9"
     assert headers["accept-encoding"] == "gzip, deflate, br, zstd"
@@ -227,7 +228,7 @@ async def test_subresources_match_chrome(wire):
     for path, destination, accept in (
         ("/sub.css", "style", "text/css,*/*;q=0.1"),
         ("/sub.js", "script", "*/*"),
-        ("/img.png", "image", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"),
+        ("/img.png", "image", "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"),
     ):
         headers = sent(wire, path)
         assert names(headers) == SUBRESOURCE, path
@@ -252,7 +253,7 @@ async def test_media_asks_by_range_uncompressed(wire):
     headers = sent(wire, "/clip.mp4")
     assert names(headers) == MEDIA
     assert headers["sec-fetch-dest"] == "video"
-    assert headers["accept-encoding"] == "identity;q=1, *;q=0"
+    assert headers["accept-encoding"] == "identity"
     assert headers["range"] == "bytes=0-"
 
 

@@ -14,6 +14,9 @@ typedef struct {
     HandleRegistration registration;
     PyObject *source;
     PyObject *script_name;
+    // V8's serialized compile result (ScriptCompiler::CreateCodeCache), or NULL.
+    // A second isolate of the same source deserializes instead of compiling again.
+    PyObject *compile_cache;
 } script_c;
 
 extern PyTypeObject* script_type;
@@ -24,7 +27,10 @@ class DeadlineScope;
 // The optional borrowed budget must cover the caller's entire operation.
 PyObject* script_from_source(PyTypeObject* type, context_c* context,
                              PyObject* source, PyObject* filename,
-                             DeadlineScope* inherited_budget = nullptr);
+                             DeadlineScope* inherited_budget = nullptr,
+                             PyObject* compile_cache = nullptr);
 void script_dealloc(script_c *self);
 
-v8::MaybeLocal<v8::UnboundScript> script_compile(v8::Local<v8::Context> context, PyObject *source, PyObject *filename);
+// cache_used reports whether a supplied code cache was accepted.
+v8::MaybeLocal<v8::UnboundScript> script_compile(v8::Local<v8::Context> context, PyObject *source, PyObject *filename,
+                                                  PyObject* compile_cache = nullptr, bool* cache_used = nullptr);

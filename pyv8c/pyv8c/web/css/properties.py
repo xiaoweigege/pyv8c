@@ -64,7 +64,7 @@ _CAMEL_NAMES = (
     "justifyContent", "justifyItems", "justifySelf", "left", "letterSpacing", "lightingColor", "lineBreak",
     "lineGapOverride", "lineHeight", "listStyle", "listStyleImage", "listStylePosition", "listStyleType",
     "margin", "marginBlock", "marginBlockEnd", "marginBlockStart", "marginBottom", "marginInline",
-    "marginInlineEnd", "marginInlineStart", "marginLeft", "marginRight", "marginTop", "marker", "markerEnd",
+    "marginInlineEnd", "marginInlineStart", "marginLeft", "marginRight", "marginTop", "marginTrim", "marker", "markerEnd",
     "markerMid", "markerStart", "mask", "maskClip", "maskComposite", "maskImage", "maskMode", "maskOrigin",
     "maskPosition", "maskRepeat", "maskSize", "maskType", "mathDepth", "mathShift", "mathStyle",
     "maxBlockSize", "maxHeight", "maxInlineSize", "maxWidth", "minBlockSize", "minHeight", "minInlineSize",
@@ -98,7 +98,7 @@ _CAMEL_NAMES = (
     "stopOpacity", "stroke", "strokeDasharray", "strokeDashoffset", "strokeLinecap", "strokeLinejoin",
     "strokeMiterlimit", "strokeOpacity", "strokeWidth", "suffix", "symbols", "syntax", "system", "tabSize",
     "tableLayout", "textAlign", "textAlignLast", "textAnchor", "textAutospace", "textBox", "textBoxEdge",
-    "textBoxTrim", "textCombineUpright", "textDecoration", "textDecorationColor", "textDecorationLine",
+    "textBoxTrim", "textCombineUpright", "textDecoration", "textDecorationColor", "textDecorationInset", "textDecorationLine",
     "textDecorationSkipInk", "textDecorationStyle", "textDecorationThickness", "textEmphasis",
     "textEmphasisColor", "textEmphasisPosition", "textEmphasisStyle", "textFit", "textIndent", "textJustify",
     "textOrientation", "textOverflow", "textRendering", "textShadow", "textSizeAdjust", "textSpacingTrim",
@@ -175,7 +175,7 @@ INHERITED_PROPERTIES = frozenset((
     "line-height", "letter-spacing", "word-spacing", "visibility", "white-space",
     "word-break", "overflow-wrap", "text-align",
     "border-collapse", "border-spacing", "text-transform", "cursor",
-    "text-shadow", "list-style-type",
+    "text-shadow", "list-style-type", "vertical-align", "-webkit-font-smoothing",
 ))
 
 
@@ -193,7 +193,7 @@ INITIAL_VALUES = {
     "direction": "ltr", "opacity": "1", "zoom": "1",
     "border-collapse": "separate", "border-spacing": "0px",
     "text-transform": "none", "cursor": "auto", "text-shadow": "none",
-    "list-style-type": "disc",
+    "list-style-type": "disc", "vertical-align": "baseline",
 }
 
 
@@ -201,18 +201,21 @@ INITIAL_VALUES = {
 TAG_DISPLAY = {
     "a": "inline", "address": "block", "article": "block", "aside": "block",
     "blockquote": "block", "body": "block", "button": "inline-block", "canvas": "inline",
-    "center": "block",
-    "dd": "block", "div": "block", "dl": "block", "dt": "block", "fieldset": "block",
+    "caption": "table-caption", "center": "block", "col": "table-column",
+    "colgroup": "table-column-group",
+    "dd": "block", "details": "block", "div": "block", "dl": "block", "dt": "block", "fieldset": "block",
     "figcaption": "block", "figure": "block", "footer": "block", "form": "block",
     "h1": "block", "h2": "block", "h3": "block", "h4": "block", "h5": "block",
     "h6": "block", "head": "none", "header": "block", "hgroup": "block", "hr": "block",
     "html": "block", "iframe": "inline", "img": "inline", "input": "inline-block",
     "legend": "block", "li": "list-item", "link": "none", "main": "block",
-    "menu": "block", "meta": "none", "nav": "block", "ol": "block", "option": "block",
-    "p": "block", "pre": "block", "script": "none", "section": "block",
-    "select": "inline-block", "span": "inline", "style": "none", "summary": "list-item",
-    "table": "table", "td": "table-cell", "template": "none", "textarea": "inline-block",
-    "tr": "table-row", "ul": "block",
+    "menu": "block", "meta": "none", "nav": "block", "ol": "block", "optgroup": "block", "option": "block",
+    "p": "block", "pre": "block", "progress": "inline-block", "script": "none", "section": "block",
+    "select": "inline-block", "slot": "contents", "span": "inline", "style": "none",
+    "summary": "list-item",
+    "table": "table", "tbody": "table-row-group", "td": "table-cell", "template": "none",
+    "textarea": "inline-block", "tfoot": "table-footer-group", "th": "table-cell",
+    "thead": "table-header-group", "tr": "table-row", "ul": "block",
 }
 
 
@@ -240,7 +243,55 @@ TAG_BOX_INITIALS = {
     "h4": {"margin": "21.28px 0"},
     "h5": {"margin": "22.27px 0"},
     "h6": {"margin": "23.17px 0"},
+    "table": {"box-sizing": "border-box"},
+    "th": {"padding": "1px"},
+    "td": {"padding": "1px"},
+    "input": {"appearance": "auto"},
+    "textarea": {"appearance": "auto"},
+    "select": {"box-sizing": "border-box", "border-width": "1px", "border-style": "solid",
+               "padding": "0px", "overflow-x": "clip", "overflow-y": "clip",
+               "appearance": "auto"},
+    "option": {"padding": "0px 2px 1px 2px", "min-width": "24px", "min-height": "24px"},
+    "button": {"box-sizing": "border-box", "padding": "1px 6px", "border-width": "2px",
+               "border-style": "outset", "appearance": "auto"},
+    "progress": {"box-sizing": "border-box", "appearance": "auto"},
 }
+
+#: UA defaults for inherited properties: like the sheet's tag rules, these beat
+#: what the parent inherited, while author declarations still override them.
+TAG_INHERITED_DEFAULTS = {
+    "table": {"border-spacing": "2px"},
+    "thead": {"vertical-align": "middle"},
+    "tbody": {"vertical-align": "middle"},
+    "tfoot": {"vertical-align": "middle"},
+    "button": {"text-align": "center"},
+    "caption": {"text-align": "-webkit-center"},
+    "b": {"font-weight": "700"},
+    "strong": {"font-weight": "700"},
+    "th": {"font-weight": "700", "text-align": "center"},
+    "summary": {"list-style-type": "disclosure-closed", "list-style-position": "inside"},
+    "select": {"white-space": "pre"},
+    "option": {"white-space": "nowrap"},
+}
+
+
+def _expand_box_shorthand(name, value):
+    """One to four whitespace-separated sides as the four matching longhands."""
+    parts = str(value).split()
+    if not parts or len(parts) > 4:
+        return {}
+    if len(parts) == 2:
+        parts = [parts[0], parts[1], parts[0], parts[1]]
+    elif len(parts) == 3:
+        parts = [parts[0], parts[1], parts[2], parts[1]]
+    elif len(parts) == 1:
+        parts = parts * 4
+    if name in ("border-width", "border-style"):
+        kind = name.split("-", 1)[1]
+        return {f"border-{side}-{kind}": part
+                for side, part in zip(("top", "right", "bottom", "left"), parts)}
+    return {f"{name}-{side}": part
+            for side, part in zip(("top", "right", "bottom", "left"), parts)}
 
 
 def initial_values_for(element):
@@ -248,7 +299,12 @@ def initial_values_for(element):
     tag = getattr(element, "localName", "")
     values = dict(INITIAL_VALUES)
     values["display"] = TAG_DISPLAY.get(tag, UNTAGGED_DISPLAY)
-    values.update(TAG_BOX_INITIALS.get(tag, {}))
+    for name, value in TAG_BOX_INITIALS.get(tag, {}).items():
+        values[name] = value
+        if name in ("margin", "padding"):
+            values.update(_expand_box_shorthand(name, value))
+        elif name in ("border-width", "border-style"):
+            values.update(_expand_box_shorthand(name, value))
     return values
 
 

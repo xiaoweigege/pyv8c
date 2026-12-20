@@ -1,11 +1,13 @@
 """``HTMLInputElement`` plus the constraint-validation types it exposes: input
 types, validation patterns and step/selection arithmetic for the tag."""
 
+import math
 import re
 
 from pyv8c import pyv8
 
 from ...idl import interface
+from ...foundation.environment import environment_of
 from ...foundation.arguments import (
     MISSING,
     boolean,
@@ -212,6 +214,77 @@ _URL_PATTERN = re.compile(r"^[^\s:]+:[^\s]*$")
 
 
 
+def _validation_locale(owner):
+    """The browser UI language for validation messages, not the navigator's."""
+    environment = environment_of(getattr(owner, "_services", None))
+    return str(getattr(environment, "ui_language", None)
+               or getattr(environment, "language", None) or "en-US")
+
+
+def _validation_value(kind, raw, chinese):
+    """A constraint limit as Chrome prints it in a validation message."""
+    text = str(raw or "")
+    if chinese and kind == "date":
+        match = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", text)
+        if match:
+            return f"{match.group(1)}/{match.group(2)}/{match.group(3)}"
+    if chinese and kind == "datetime-local" and "T" in text:
+        date, _, time = text.partition("T")
+        return _validation_value("date", date, True) + " " + time
+    return text
+
+
+def _validation_message(owner, flags, locale):
+    """The localized constraint-validation message Chrome exposes."""
+    chinese = locale.lower().replace("_", "-").startswith("zh")
+    kind = owner.get_type()
+    value = owner.get_value()
+    if flags.get("valueMissing"):
+        return "请填写此字段。" if chinese else "Please fill out this field."
+    if flags.get("typeMismatch"):
+        if kind == "email":
+            if chinese:
+                if "@" not in value:
+                    return f"请在电子邮件地址中包括\u201c@\u201d。\u201c{value}\u201d中缺少\u201c@\u201d。"
+                return "请输入电子邮件地址。"
+            return "Please enter an email address."
+        if kind == "url":
+            return "请输入网址。" if chinese else "Please enter a URL."
+    if flags.get("patternMismatch"):
+        return "请与所请求的格式保持一致。" if chinese else "Please match the requested format."
+    if flags.get("tooLong"):
+        return "请缩短此文本。" if chinese else "Please shorten this text."
+    if flags.get("tooShort"):
+        return "请将此文本加长。" if chinese else "Please lengthen this text."
+    if flags.get("rangeUnderflow") or flags.get("rangeOverflow"):
+        overflow = bool(flags.get("rangeOverflow"))
+        limit = owner._attr("max" if overflow else "min")
+        text = _validation_value(kind, limit, chinese)
+        if kind in ("number", "range"):
+            if chinese:
+                return f"值必须{'小于或等于' if overflow else '大于或等于'} {text}。"
+            return (f"Value must be {'less than or equal to' if overflow else 'greater than or equal to'} {text}.")
+        if chinese:
+            return f"指定的值不得{'晚于' if overflow else '早于'}{text}。"
+        return (f"Value must be {'less than or equal to' if overflow else 'greater than or equal to'} {text}.")
+    if flags.get("stepMismatch"):
+        number = owner._parse_value(kind, value)
+        step = owner._step_value()
+        if number is not None and step > 0:
+            base = owner._step_base()
+            lower = base + math.floor((number - base) / step) * step
+            upper = lower + step
+            low = _validation_value(kind, owner._format_value(kind, lower), chinese)
+            high = _validation_value(kind, owner._format_value(kind, upper), chinese)
+            if chinese:
+                return f"请输入有效值。两个最接近的有效值分别为{low}和{high}。"
+            return f"Please enter a valid value. The two nearest valid values are {low} and {high}."
+        return "请输入有效值。" if chinese else "Please enter a valid value."
+    if flags.get("badInput"):
+        return "请输入有效值。" if chinese else "Please enter a valid value."
+    return ""
+
+
 @interface('ValidityState', None)
 class ValidityState:
     """Constraint-validation flags of one element that owns them."""
@@ -260,6 +333,7 @@ class HTMLInputElement(HTMLElement):
         self._selection_direction = "none"
         self._validity_state = None
         self._files = None
+        self._range_value = None
 
     def _long(self, name):
         try: return int(str(self.attributes.get(name)))
@@ -276,8 +350,16 @@ class HTMLInputElement(HTMLElement):
         return value if value in _INPUT_TYPES else "text"
     def set_type(self, value):
         self._set_string("type", value)
+        if self.get_type() == "range":
+            self._range_value = None
+            self._refresh_range_value()
+        else:
+            self._range_value = None
 
     def get_value(self):
+        if self.get_type() == "range":
+            self._refresh_range_value()
+            return self._range_value
         if self._dirty_value: return self._raw_value
         if self.get_type() in ("checkbox", "radio") and "value" not in self.attributes: return "on"
         if self.get_type() == "color": return self._sanitize_value(self._attr("value"))
@@ -286,6 +368,8 @@ class HTMLInputElement(HTMLElement):
         value = dom_string(value)
         self._dirty_value = True
         self._raw_value = self._sanitize_value(str(value))
+        if self.get_type() == "range":
+            self._range_value = self._raw_value
         self._invalidate_layout()
     def get_defaultValue(self): return self._attr("value")
     def set_defaultValue(self, value):
@@ -296,6 +380,8 @@ class HTMLInputElement(HTMLElement):
     def _sanitize_value(self, value):
         """The value sanitization algorithm for the element's current type."""
         kind = self.get_type()
+        if kind == "range":
+            return self._sanitize_range(value)
         if kind in _STEPPABLE_INPUT_TYPES:
             return value if self._parse_value(kind, value) is not None else ""
         if kind == "email":
@@ -305,6 +391,62 @@ class HTMLInputElement(HTMLElement):
         if kind == "color":
             return value.lower() if _COLOR_PATTERN.match(value) else "#000000"
         return value.replace("\r", "").replace("\n", "")
+
+    def _range_bounds(self):
+        """The range's minimum, maximum, step and whether stepping is disabled."""
+        def parsed(name):
+            raw = self._attr(name)
+            if not raw or raw == "any":
+                return None
+            try:
+                number = float(raw)
+            except ValueError:
+                return None
+            return number if math.isfinite(number) else None
+        minimum = parsed("min")
+        if minimum is None:
+            minimum = 0.0
+        maximum = parsed("max")
+        if maximum is None:
+            maximum = 100.0
+        if maximum < minimum:
+            maximum = minimum
+        step = parsed("step")
+        if step is None or step <= 0:
+            step = 1.0
+        return minimum, maximum, step, self._attr("step") == "any"
+
+    def _sanitize_range(self, value):
+        """Clamp a range value to its bounds and snap it to the step grid."""
+        minimum, maximum, step, no_step = self._range_bounds()
+        try:
+            number = float(str(value))
+            if not math.isfinite(number):
+                number = None
+        except ValueError:
+            number = None
+        if number is None:
+            number = minimum + (maximum - minimum) / 2.0
+        number = min(max(number, minimum), maximum)
+        if not no_step:
+            count = math.floor((number - minimum) / step + 0.5)
+            snapped = minimum + count * step
+            if snapped > maximum + abs(step) * 1e-9:
+                snapped -= step
+            if snapped < minimum - abs(step) * 1e-9:
+                snapped = minimum
+            number = round(snapped, 12)
+        return self._format_number(number)
+
+    def _refresh_range_value(self):
+        """Sanitize the current range value after a type or bound change."""
+        if self.get_type() != "range":
+            self._range_value = None
+            return
+        source = self._range_value
+        if source is None:
+            source = self._raw_value if self._dirty_value else self._attr("value")
+        self._range_value = self._sanitize_range(source)
 
     def get_valueAsNumber(self):
         kind = self.get_type()
@@ -355,6 +497,10 @@ class HTMLInputElement(HTMLElement):
             self._checked = new is not None
         if name in ('checked', 'name', 'type', 'form') and self._checked:
             self._on_tree_inserted()
+        if name in ('type', 'min', 'max', 'step'):
+            if name == 'type' and self.get_type() == 'range' and old is not None and str(old).lower() != 'range':
+                self._range_value = None
+            self._refresh_range_value()
 
     def set_checked(self, value):
         self._dirty_checked = True
@@ -402,9 +548,13 @@ class HTMLInputElement(HTMLElement):
     def get_width(self): return self._attr("width")
     def set_width(self, value): self._set_string("width", value)
     def get_max(self): return self._attr("max")
-    def set_max(self, value): self._set_string("max", value)
+    def set_max(self, value):
+        self._set_string("max", value)
+        if self.get_type() == "range": self._refresh_range_value()
     def get_min(self): return self._attr("min")
-    def set_min(self, value): self._set_string("min", value)
+    def set_min(self, value):
+        self._set_string("min", value)
+        if self.get_type() == "range": self._refresh_range_value()
     def get_multiple(self): return self._bool("multiple")
     def set_multiple(self, value): self._set_bool("multiple", value)
     def get_name(self): return self._attr("name")
@@ -420,7 +570,9 @@ class HTMLInputElement(HTMLElement):
     def get_src(self): return url_value(self, "src")
     def set_src(self, value): set_url_value(self, "src", value)
     def get_step(self): return self._attr("step")
-    def set_step(self, value): self._set_string("step", value)
+    def set_step(self, value):
+        self._set_string("step", value)
+        if self.get_type() == "range": self._refresh_range_value()
     def get_align(self): return self._attr("align")
     def set_align(self, value): self._set_string("align", value)
     def get_useMap(self): return self._attr("usemap")
@@ -516,7 +668,15 @@ class HTMLInputElement(HTMLElement):
     def get_validity(self):
         if self._validity_state is None: self._validity_state = ValidityState(self)
         return self._validity_state
-    def get_validationMessage(self): return self._custom_message
+    def get_validationMessage(self):
+        if self._custom_message:
+            return self._custom_message
+        if not self.get_willValidate():
+            return ""
+        flags = self._validity_flags()
+        if not any(flags.values()):
+            return ""
+        return _validation_message(self, flags, _validation_locale(self))
     def fn_setCustomValidity(self, message=MISSING, *_extra):
         if message is MISSING:
             raise missing_error('HTMLInputElement', 'setCustomValidity', 1, 0, constructor=False)
@@ -637,10 +797,22 @@ class HTMLInputElement(HTMLElement):
             raise InvalidStateError("Failed to execute 'stepUp'/'stepDown' on 'HTMLInputElement': "
                                     f"the input element's type ('{self.get_type()}') does not support stepping.")
     def _step_value(self):
-        step = self._parse_value(self.get_type(), self._attr("step")) if self._attr("step") != "any" else None
+        kind = self.get_type()
+        raw = self._attr("step")
+        if kind in _DATE_INPUT_TYPES:
+            unit = {"date": 86400000.0, "week": 604800000.0, "month": 2629800000.0,
+                    "time": 1000.0, "datetime-local": 1000.0}[kind]
+            try:
+                units = float(raw) if raw not in (None, "") else None
+            except (TypeError, ValueError):
+                units = None
+            if units is not None and units > 0:
+                return units * unit
+            return {"date": 86400000.0, "week": 604800000.0, "month": 2629800000.0,
+                    "time": 60000.0, "datetime-local": 60000.0}[kind]
+        step = self._parse_value(kind, raw) if raw != "any" else None
         if step is not None and step > 0: return step
-        return {"date": 86400000.0, "week": 604800000.0, "month": 2629800000.0,
-                "time": 60000.0, "datetime-local": 60000.0}.get(self.get_type(), 1.0)
+        return 1.0
     def _step_base(self):
         minimum = self._parse_value(self.get_type(), self._attr("min"))
         if minimum is not None: return minimum
@@ -680,6 +852,7 @@ class HTMLInputElement(HTMLElement):
     def _parse_date(self, kind, value):
         from datetime import datetime as _datetime
         from datetime import timedelta as _timedelta
+        from datetime import timezone as _timezone
         if kind == "week":
             match = re.match(r"^(\d{4})-W(\d{2})$", value)
             if not match: return None
@@ -688,14 +861,14 @@ class HTMLInputElement(HTMLElement):
                 if not 1 <= week <= 53: return None
                 first = _datetime(int(match.group(1)), 1, 4)
                 monday = first - _timedelta(days=first.isoweekday() - 1)
-                return monday.timestamp() * 1000.0 + (week - 1) * 604800000.0
+                return monday.replace(tzinfo=_timezone.utc).timestamp() * 1000.0 + (week - 1) * 604800000.0
             except ValueError: return None
         if kind == "month":
             match = re.match(r"^(\d{4})-(\d{2})$", value)
             if not match: return None
             year, month = int(match.group(1)), int(match.group(2))
             if not 1 <= month <= 12: return None
-            return _datetime(year, month, 1).timestamp() * 1000.0
+            return _datetime(year, month, 1, tzinfo=_timezone.utc).timestamp() * 1000.0
         pattern = _DATE_PATTERNS[kind][0]
         match = re.match(pattern, value)
         if not match: return None
@@ -704,7 +877,7 @@ class HTMLInputElement(HTMLElement):
             if kind == "date":
                 year, month, day = numbers
                 if not 1 <= month <= 12 or not 1 <= day <= 31: return None
-                return _datetime(year, month, day).timestamp() * 1000.0
+                return _datetime(year, month, day, tzinfo=_timezone.utc).timestamp() * 1000.0
             if kind == "time":
                 hour, minute = numbers[0], numbers[1]
                 second = numbers[2] if len(numbers) > 2 else 0
@@ -714,12 +887,13 @@ class HTMLInputElement(HTMLElement):
             second = numbers[5] if len(numbers) > 5 else 0
             if not 1 <= month <= 12 or not 1 <= day <= 31: return None
             if hour > 23 or minute > 59 or second > 59: return None
-            return _datetime(year, month, day, hour, minute, second).timestamp() * 1000.0
+            return _datetime(year, month, day, hour, minute, second, tzinfo=_timezone.utc).timestamp() * 1000.0
         except ValueError: return None
     def _format_value(self, kind, number):
         if kind in ("number", "range"): return self._format_number(number)
         from datetime import datetime as _datetime
-        moment = _datetime.fromtimestamp(number / 1000.0)
+        from datetime import timezone as _timezone
+        moment = _datetime.fromtimestamp(number / 1000.0, tz=_timezone.utc)
         if kind == "date": return moment.strftime("%Y-%m-%d")
         if kind == "month": return moment.strftime("%Y-%m")
         if kind == "week":

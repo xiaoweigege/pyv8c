@@ -99,6 +99,14 @@ class HTMLMetaElement(HTMLElement):
 class HTMLTemplateElement(HTMLElement):
     def __init__(self, tag_name="template", services=None, **kw):
         super().__init__(tag_name, services=services, **kw)
-        self.content = DocumentFragment(services=services)
+        content_services = None
+        if services is not None and services is not pyv8.Undefined:
+            from ..dom.document import HTMLDocument, detached_services
+            owner = HTMLDocument(services=services, url="about:blank", ready_state="complete",
+                                 content_type="text/html")
+            owner._services = detached_services(services, owner)
+            owner._force_compat_mode = "CSS1Compat"
+            content_services = detached_services(services, owner)
+        self.content = DocumentFragment(services=content_services)
     def get_content(self): return self.content
 

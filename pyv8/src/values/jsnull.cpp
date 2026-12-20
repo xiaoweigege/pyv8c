@@ -45,11 +45,9 @@ int js_null_type_init()
 PyObject* 
 js_null_repr(PyObject* self)
 {
-    static PyObject* null_repr = NULL;
+    static PyObject* const null_repr = PyUnicode_InternFromString("null");
     if (null_repr == NULL)
-    {
-        null_repr = PyUnicode_InternFromString("null");
-    }
+        return NULL;
     Py_INCREF((PyObject*)null_repr);
     return null_repr;
 }

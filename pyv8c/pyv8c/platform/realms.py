@@ -322,6 +322,7 @@ class PageRealm:
             dynamic_import=self._import_module)
         #: Kept so the next document is handed the same window object.
         page.global_proxy = self.v8_context.glob
+        page.window._attach_security_context(self.v8_context)
         self.executor.attach_deadline_source(self.v8_context)
         self.executor.bind_agent(self.agent, TaskContext(self, page.document, page.navigation.generation))
         context_created = time.perf_counter_ns()

@@ -15,6 +15,7 @@ from ...foundation.urls import origin_tuple
 from ...network.models import NetworkRequest
 from ...web.fileapi.blob import Blob, _array_buffer_bytes
 from .response import web_response
+from .timing import finish_script_request, request_initiator
 
 
 class WorkerResourceCapability:
@@ -46,7 +47,22 @@ class WorkerResourceCapability:
         return self.session.profile.file_system_state(key, factory)
 
     def load_resource_async(self, url, request, callback):
-        return self.worker.resource_ownership.issue(self._start, url, request, callback)
+        initiator = request_initiator(request)
+        performance = self._performance() if initiator else None
+        if performance is None:
+            return self.worker.resource_ownership.issue(self._start, url, request, callback)
+        start = performance.clock.now_ms()
+
+        def settled(response, error):
+            if error is None and response is not None:
+                finish_script_request(performance, initiator, url, start, response)
+            callback(response, error)
+
+        return self.worker.resource_ownership.issue(self._start, url, request, settled)
+
+    def _performance(self):
+        services = getattr(self.worker, "services", None)
+        return getattr(getattr(services, "realm_services", None), "performance", None)
 
     def _start(self, handle, url, request, callback):
         self._callbacks[handle] = callback

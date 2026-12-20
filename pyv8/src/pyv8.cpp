@@ -21,6 +21,7 @@
 #include "pyfunction.h"
 #include "debugger.h"
 #include "isolate.h"
+#include "native_members.h"
 #include "watchdog.h"
 
 #ifdef V8_OS_WIN
@@ -266,7 +267,11 @@ v8_gc(PyObject *self, PyObject *args)
     PYV8_RETURN_NONE;
 }
 
+PyObject* gil_keeping(PyObject* self, PyObject* args);  // gil_sticky.cpp
+
 static PyMethodDef v8_methods[] = {
+    {"gil_keeping", (PyCFunction)PythonBoundary<gil_keeping>::call, METH_VARARGS,
+     "gil_keeping(slice_us=-1, gap_us=-1) -> (slice_us, gap_us): how long a page thread may keep the GIL across a run of callbacks; 0 turns it off"},
     {"hidden", (PyCFunction)PythonBoundary<mark_hidden>::call, METH_O, ""},
     {"unconstructable", (PyCFunction)PythonBoundary<mark_unconstructable>::call, METH_O, ""},
     {"current_context", (PyCFunction)PythonBoundary<context_get_current>::call, METH_VARARGS, "get current v8 context"},
@@ -279,6 +284,8 @@ static PyMethodDef v8_methods[] = {
     {"is_initialized", (PyCFunction)PythonBoundary<py_is_initialized>::call, METH_NOARGS, "whether v8 has been started"},
     {"v8_version", (PyCFunction)PythonBoundary<v8_version>::call, METH_NOARGS, "v8 version"},
     {"v8_gc", (PyCFunction)PythonBoundary<v8_gc>::call, METH_NOARGS, "v8 gc"},
+    {"clear_private", (PyCFunction)PythonBoundary<native_clear_private>::call, METH_VARARGS,
+     "clear_private(object, name): drop a V8 private on the object's wrapper"},
     {NULL},
 };
 
@@ -455,6 +462,8 @@ pyv8_module_exec(PyObject* module)
     // callbacks, which is what Chromium's structuredClone is made of.
     if (serialization_type_init() < 0)
         return -1;
+    if (native_members_init(module) < 0)
+        return -1;
     if (PyModule_AddObject(module, "Serializer", (PyObject*)serialization_type) < 0)
         return -1;
     if (PyModule_AddObject(module, "SerializationWriter", (PyObject*)serialization_writer_type) < 0)
@@ -467,6 +476,9 @@ pyv8_module_exec(PyObject* module)
 
 static PyModuleDef_Slot v8_module_slots[] = {
     {Py_mod_exec, (void*)pyv8_module_exec},
+#ifdef Py_GIL_DISABLED
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
     {0, NULL},
 };
 

@@ -2467,6 +2467,9 @@
     ],
     "omits": {
       "prototype": {
+        "XMLHttpRequest": [
+          "setAttributionReporting"
+        ],
         "WebGLRenderingContext": [
           "texElementImage2D",
           "texElementSubImage2D"
@@ -2610,7 +2613,8 @@
           "preferences",
           "queryHandwritingRecognizer",
           "rtc",
-          "smartCard"
+          "smartCard",
+          "protectedAudience"
         ],
         "NavigateEvent": [
           "deferPageSwap"
@@ -2807,7 +2811,8 @@
           "permissionsPolicy",
           "requestStorageAccessFor",
           "setSequentialFocusStartingPoint",
-          "spellCheckCustomDictionary"
+          "spellCheckCustomDictionary",
+          "browsingTopics"
         ],
         "CharacterData": [
           "afterHTML",
@@ -3117,7 +3122,7 @@
       "SpeechGrammarList": 1,
       "TimelineTriggerRangeList": 31
     },
-    "against": "bfe24286a838be02ad2a87b3cad0a208ebb9eab113f170330ad0b04710cdcb4b",
+    "against": "2e91e7fb5f8b57404e064ac11bf69a98c15a2f463d861502e0fe787a0f267cad",
     "own_order": [
       "Object",
       "Function",
@@ -4115,7 +4120,6 @@
       "NavigatorManagedData",
       "OrientationSensor",
       "PasswordCredential",
-      "ProtectedAudience",
       "RelativeOrientationSensor",
       "ScreenDetailed",
       "ScreenDetails",
@@ -4352,7 +4356,11 @@
       "webkitSpeechRecognitionEvent",
       "requestResize",
       "webkitRequestFileSystem",
-      "webkitResolveLocalFileSystemURL"
+      "webkitResolveLocalFileSystemURL",
+      "WebTransportDatagramsWritable",
+      "WebTransportReceiveStream",
+      "WebTransportSendGroup",
+      "WebTransportSendStream"
     ]
   },
   "fonts.default_family": "Noto Sans SC",

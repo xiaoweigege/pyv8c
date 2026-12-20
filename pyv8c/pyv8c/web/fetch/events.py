@@ -50,6 +50,9 @@ class MessageEvent(Event):
         if self._data_handed is unread:
             self._data_handed = rebuild_clone(self.data, context)
         return self._data_handed
+
+    get_data.__v8_native__ = "message_data"
+
     def get_origin(self): return self.origin
     def get_lastEventId(self): return self.lastEventId
     def get_source(self): return self.source

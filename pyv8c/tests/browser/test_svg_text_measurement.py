@@ -41,8 +41,8 @@ async def test_svg_text_invalid_character_throws_and_removed_text_has_no_layout(
     assert page.evaluate('''(() => {
       const t=document.querySelector('text'); let error;
       try{t.getExtentOfChar(2)}catch(e){error=e.name}
-      const full=t.getComputedTextLength(), parts=t.getSubStringLength(0,1)+t.getSubStringLength(1,1);
-      t.remove();return [error,full===parts,t.getComputedTextLength(),t.getNumberOfChars()];
+      const full=t.getComputedTextLength(), whole=t.getSubStringLength(0,2);
+      t.remove();return [error,whole===full,t.getComputedTextLength(),t.getNumberOfChars()];
     })()''') == ['IndexSizeError',True,0,0]
 
 

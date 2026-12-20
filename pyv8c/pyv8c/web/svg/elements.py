@@ -9,6 +9,7 @@ reports the number as written, its unit, and -- for absolute units -- user units
 import re
 import struct
 import math
+from dataclasses import dataclass
 
 from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string, number, integer, missing_error
@@ -114,6 +115,16 @@ class SVGGraphicsElement(SVGElement):
     def _svg_rendered(self):
         if not self.isConnected:
             return False
+        document = self.ownerDocument
+        if document is not None:
+            browsing_window = getattr(document, '_browsing_window', None)
+            if browsing_window is not None and browsing_window() is None:
+                return False
+            services = getattr(document, '_services', None)
+            page = getattr(getattr(services, '_page_realm', None), 'page', None)
+            if page is not None and (getattr(page, '_discarded', False)
+                                     or getattr(page, 'closed', False)):
+                return False
         node = self
         while isinstance(node, Element):
             if computed_style(node).get('display') == 'none':
@@ -131,9 +142,15 @@ class SVGGraphicsElement(SVGElement):
         bounds = self._own_bounds()
         if bounds is not None:
             return SVGRect(*bounds)
-        boxes = [node._own_bounds() for node in self._descendants()
-                 if isinstance(node, SVGGraphicsElement)]
-        boxes = [box for box in boxes if box is not None]
+        boxes = []
+        for node in self._descendants():
+            if not isinstance(node, SVGGraphicsElement):
+                continue
+            box = node._own_bounds()
+            if box is None:
+                continue
+            x0, y0, x1, y1 = _mapped_bounds(box, _transform_to(node, self))
+            boxes.append((x0, y0, x1 - x0, y1 - y0))
         if not boxes:
             return SVGRect()
         x, y = min(b[0] for b in boxes), min(b[1] for b in boxes)
@@ -146,7 +163,7 @@ class SVGGraphicsElement(SVGElement):
         result = identity()
         node = self
         while isinstance(node, SVGGraphicsElement):
-            result = _multiply(_transform_matrix(node.attributes.get('transform', '')), result)
+            result = _multiply(_transform_for_style(node, computed_style(node)), result)
             if node.localName == 'svg':
                 result = _multiply(_view_box_matrix(node), result)
                 break
@@ -179,69 +196,207 @@ class SVGGeometryElement(SVGGraphicsElement):
         return (dx / rx) ** 2 + (dy / ry) ** 2 <= 1
 
 
+@dataclass(frozen=True)
+class _SVGTextLayout:
+    """One text element's shaping at the size its transform asks for."""
+
+    text: str
+    run: object
+    ascent: float
+    descent: float
+    x: float
+    y: float
+    scale: float
+    scaled_size: float
+    synthetic_italic: bool
+
+
+def _svg_snap_floor(value):
+    return math.floor(value * 64) / 64
+
+
+def _svg_snap_ceil(value):
+    return math.ceil(value * 64) / 64
+
+
+def _transform_for_style(element, style):
+    """The element's own transform: the CSS property, else the SVG attribute."""
+    value = str(style.get('transform', '') or '').strip()
+    if value and value.lower() != 'none':
+        return _transform_matrix(value)
+    attribute = element.attributes.get('transform')
+    return _transform_matrix(attribute) if attribute else identity()
+
+
+def _text_scale(element, style):
+    matrix = _transform_for_style(element, style)
+    determinant = matrix[0] * matrix[5] - matrix[1] * matrix[4]
+    if not math.isfinite(determinant) or determinant <= 0:
+        return 1.0
+    scale = _svg_float(math.sqrt(determinant))
+    return scale if math.isfinite(scale) and scale > 0 else 1.0
+
+
+def _transform_to(node, ancestor):
+    """Map *node*'s local coordinates into *ancestor*'s, transforms included."""
+    result = identity()
+    current = node
+    while isinstance(current, SVGGraphicsElement) and current is not ancestor:
+        result = _multiply(_transform_for_style(current, computed_style(current)), result)
+        current = current.parentElement
+    return result
+
+
+def _mapped_bounds(bounds, matrix):
+    x, y, width, height = bounds
+    xs, ys = [], []
+    for px, py in ((x, y), (x + width, y), (x, y + height), (x + width, y + height)):
+        xs.append(matrix[0] * px + matrix[4] * py + matrix[12])
+        ys.append(matrix[1] * px + matrix[5] * py + matrix[13])
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 @interface('SVGTextContentElement', 'SVGGraphicsElement')
 class SVGTextContentElement(SVGGraphicsElement):
     """Horizontal SVG text measured by the same font shaper as document text."""
 
     def _text_layout(self):
         from ..dom import font_measurement
+        empty = _SVGTextLayout('', None, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, False)
         if not self._svg_rendered():
-            return '', None, None, (0.0, 0.0)
+            return empty
         style = computed_style(self)
         text = self.get_textContent()
         if style.get('white-space', 'normal') not in ('pre', 'pre-wrap', 'break-spaces'):
             text = re.sub(r'[\t\n\r ]+', ' ', text).strip(' ')
+        size = font_measurement._font_size(style)
+        scale = _text_scale(self, style)
+        scaled_size = size * scale if scale != 1.0 else size
         environment = environment_of(self._services)
-        run, _face = font_measurement._shaped(text, style, environment, layout_units=True)
-        metrics = font_measurement._run_metrics(run, style) if run is not None else None
-        metrics = metrics or font_measurement._font_metrics(style, environment)
+        run, record = font_measurement._shaped(
+            text, style, environment, svg_units=True, size=scaled_size)
+        metrics = font_measurement._font_metrics(style, environment, half_pixels=True)
+        if metrics is None and run is not None:
+            metrics = font_measurement._run_metrics(run, style, half_pixels=True)
+        style_name = str(getattr(record, 'style', '')).lower()
+        synthetic = (str(style.get('font-style', 'normal')).lower() in ('italic', 'oblique')
+                     and 'italic' not in style_name and 'oblique' not in style_name)
         position = tuple(parse_length(str(self.attributes.get(name, '0')).split()[0])[0]
                          for name in ('x', 'y'))
-        return text, run, metrics, position
+        return _SVGTextLayout(
+            text, run, 0.0 if metrics is None else float(metrics.ascent),
+            0.0 if metrics is None else float(metrics.descent),
+            position[0], position[1], scale, scaled_size, synthetic)
+
+    def _scaled_text_width(self, layout):
+        run = layout.run
+        if run is None:
+            return 0.0
+        total = sum(run.advances)
+        return total if run.bitmap else _svg_snap_ceil(total)
+
+    def _ink_x_bounds(self, layout):
+        """``(left, right)`` of the painted glyphs at the scaled font size."""
+        run = layout.run
+        total = sum(run.advances)
+        if run.bitmap:
+            return -0.5, total + 1.0
+        from ...foundation import text as text_engine
+        faces, spans = run.faces, run.face_spans
+        skew = 0.25 if layout.synthetic_italic else 0.0
+
+        def face_for(index):
+            if not faces:
+                return None
+            if not spans:
+                return faces[0]
+            for start, end, face in spans:
+                if start <= index < end:
+                    return face
+            return faces[0]
+
+        pen, left, right = 0.0, 0.0, 0.0
+        for index, glyph in enumerate(run.glyphs):
+            face = face_for(index)
+            if face is not None:
+                low, high = text_engine.outline_x_bounds(
+                    face[0], face[1], glyph, layout.scaled_size, skew)
+                left = min(left, pen + low)
+                right = max(right, pen + high)
+            if index < len(run.advances):
+                pen += run.advances[index]
+        return min(0.0, left), max(_svg_snap_ceil(total), right)
 
     def _own_bounds(self):
-        text, run, metrics, (x, y) = self._text_layout()
-        if not text or run is None or metrics is None:
+        layout = self._text_layout()
+        if not layout.text or layout.run is None:
             return None
-        return x, y - metrics.ascent, run.width, metrics.ascent + metrics.descent
+        left, right = self._ink_x_bounds(layout)
+        scale = layout.scale
+        return (layout.x + left / scale,
+                layout.y - layout.ascent / scale,
+                (right - left) / scale,
+                (layout.ascent + layout.descent) / scale)
 
     def fn_getNumberOfChars(self, *_extra):
-        return len(self._text_layout()[0])
+        return len(self._text_layout().text)
 
     def fn_getComputedTextLength(self, *_extra):
-        _text, run, _metrics, _position = self._text_layout()
-        return _svg_float(run.width) if run is not None else 0.0
+        layout = self._text_layout()
+        if layout.run is None:
+            return 0.0
+        return _svg_float(self._scaled_text_width(layout) / layout.scale)
 
     def _character(self, index, method):
         if index is MISSING:
             raise missing_error('SVGTextContentElement', method, 1, 0, constructor=False)
         index = integer(index)
-        text, run, metrics, position = self._text_layout()
-        if index >= len(text) or run is None:
-            raise IndexSizeError(f"Failed to execute '{method}' on 'SVGTextContentElement': The charnum provided ({index}) is greater than or equal to the maximum bound ({len(text)}).")
-        return index, run, metrics, position
+        layout = self._text_layout()
+        if index >= len(layout.text) or layout.run is None:
+            raise IndexSizeError(f"Failed to execute '{method}' on 'SVGTextContentElement': The charnum provided ({index}) is greater than or equal to the maximum bound ({len(layout.text)}).")
+        return index, layout
+
+    def _char_bounds(self, layout, index):
+        prefix = layout.run.prefix
+        if not prefix or index + 1 >= len(prefix):
+            return 0.0, 0.0
+        return _svg_snap_floor(prefix[index]), _svg_snap_ceil(prefix[index + 1])
 
     def fn_getExtentOfChar(self, charnum=MISSING, *_extra):
-        index, run, metrics, (x, y) = self._character(charnum, 'getExtentOfChar')
-        return SVGRect(_svg_float(x + run.prefix[index]), _svg_float(y - metrics.ascent),
-                       _svg_float(run.prefix[index + 1] - run.prefix[index]),
-                       _svg_float(metrics.ascent + metrics.descent))
+        index, layout = self._character(charnum, 'getExtentOfChar')
+        start, end = self._char_bounds(layout, index)
+        scale = layout.scale
+        return SVGRect(
+            _svg_float(layout.x + _svg_float(start / scale)),
+            _svg_float(layout.y - _svg_float(layout.ascent / scale)),
+            _svg_float(_svg_float(end - start) / scale),
+            _svg_float(_svg_float(layout.ascent + layout.descent) / scale))
 
     def fn_getStartPositionOfChar(self, charnum=MISSING, *_extra):
-        index, run, _metrics, (x, y) = self._character(charnum, 'getStartPositionOfChar')
-        return SVGPoint(_svg_float(x + run.prefix[index]), _svg_float(y))
+        index, layout = self._character(charnum, 'getStartPositionOfChar')
+        start, _end = self._char_bounds(layout, index)
+        return SVGPoint(_svg_float(layout.x + _svg_float(start / layout.scale)),
+                        _svg_float(layout.y))
 
     def fn_getEndPositionOfChar(self, charnum=MISSING, *_extra):
-        index, run, _metrics, (x, y) = self._character(charnum, 'getEndPositionOfChar')
-        return SVGPoint(_svg_float(x + run.prefix[index + 1]), _svg_float(y))
+        index, layout = self._character(charnum, 'getEndPositionOfChar')
+        _start, end = self._char_bounds(layout, index)
+        return SVGPoint(_svg_float(layout.x + _svg_float(end / layout.scale)),
+                        _svg_float(layout.y))
 
     def fn_getSubStringLength(self, charnum=MISSING, nchars=MISSING, *_extra):
         if charnum is MISSING or nchars is MISSING:
             raise missing_error('SVGTextContentElement', 'getSubStringLength', 2,
                                 0 if charnum is MISSING else 1, constructor=False)
-        index, run, _metrics, _position = self._character(charnum, 'getSubStringLength')
-        end = min(len(run.prefix) - 1, index + integer(nchars))
-        return _svg_float(run.prefix[end] - run.prefix[index])
+        index, layout = self._character(charnum, 'getSubStringLength')
+        count = integer(nchars)
+        if count <= 0:
+            return 0.0
+        end_index = min(len(layout.text), index + count)
+        start, _ = self._char_bounds(layout, index)
+        prefix = layout.run.prefix
+        end = _svg_snap_ceil(prefix[end_index]) if end_index < len(prefix) else 0.0
+        return _svg_float(_svg_float(end - start) / layout.scale)
 
 
 @interface('SVGTextPositioningElement', 'SVGTextContentElement')

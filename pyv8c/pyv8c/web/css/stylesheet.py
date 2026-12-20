@@ -117,7 +117,7 @@ class CSSStyleSheet(StyleSheet):
         """Publish a CSSOM edit to this sheet's owning tree."""
         self._modified = True
         if self._document is not None:
-            self._document.style_version += 1
+            self._document._style_changed()
 
     def get_cssRules(self):
         """The sheet's rules, read from the text the sheet was built from.
@@ -140,13 +140,18 @@ class CSSStyleSheet(StyleSheet):
         return insert_rule(self, str(dom_string(rule)), integer(index))
 
     def fn_deleteRule(self, index=MISSING, *_extra):
-        from .rules import RANGE_MESSAGE
         if index is MISSING:
             raise missing_error('CSSStyleSheet', 'deleteRule', 1, 0, constructor=False)
         rules = self.get_cssRules()._rules
         position = integer(index)
+        if not rules:
+            raise IndexSizeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': "
+                                 "Style sheet is empty (length 0).")
         if not 0 <= position < len(rules):
-            raise IndexSizeError(RANGE_MESSAGE)
+            index_text = position if position >= 0 else position + 2 ** 32
+            raise IndexSizeError(f"Failed to execute 'deleteRule' on 'CSSStyleSheet': "
+                                 f"The index provided ({index_text}) is larger than the "
+                                 f"maximum index ({len(rules) - 1}).")
         del rules[position]
         self.rules_changed()
         return None

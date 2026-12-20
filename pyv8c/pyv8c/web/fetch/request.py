@@ -24,6 +24,7 @@ _REQUEST_INIT_MEMBERS = (
     'redirect', 'referrer', 'referrerPolicy', 'signal', 'targetAddressSpace',
 )
 _REQUEST_ENUMS = {
+    'cache': ('default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'),
     'credentials': ('omit', 'same-origin', 'include'),
     'mode': ('navigate', 'same-origin', 'no-cors', 'cors'),
     'redirect': ('follow', 'error', 'manual'),
@@ -60,6 +61,8 @@ class Request:
         base = self._services.realm_services.url if self._services else "about:blank"
         self._url = original._url if original else urljoin(base, url)
         self._body = options.get("body", original._body if original else None)
+        self._cache = enum_value(options.get("cache", original._cache if original else "default"),
+                                 ("default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"))
         self._credentials = enum_value(options.get("credentials", original._credentials if original else "same-origin"), ("omit", "same-origin", "include"))
         self._headers = Headers(options.get("headers", original._headers if original else None))
         self._headers._set_request_guard()

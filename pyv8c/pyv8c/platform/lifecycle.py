@@ -363,6 +363,10 @@ class DocumentLifecycle:
             return
         performance = page.services.realm_services.performance
         clock = performance.clock
+        paint_time = clock.now_ms()
+        for name in ("first-paint", "first-contentful-paint"):
+            performance.record("paint", name=name, start=paint_time,
+                               paintTime=paint_time, presentationTime=paint_time)
         performance.note(domInteractive=clock.now_ms(), domContentLoadedEventStart=clock.now_ms())
         try:
             self.dispatch_page_event("DOMContentLoaded", page.document, {"bubbles": True})

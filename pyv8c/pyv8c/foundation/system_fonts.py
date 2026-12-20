@@ -53,6 +53,9 @@ _POSIX_ROOTS = (
 
 _SUFFIXES = (".ttf", ".otf", ".ttc", ".otc")
 
+#: macOS keeps downloadable system fonts here, one asset directory per family.
+_MACOS_ASSETS = "/System/Library/AssetsV2"
+
 
 @dataclass(frozen=True)
 class FontRecord:
@@ -185,7 +188,14 @@ def roots() -> tuple[str, ...]:
         if local:
             directories.append(os.path.join(local, "Microsoft", "Windows", _WINDOWS_FONTS))
         return tuple(directories)
-    return _POSIX_ROOTS
+    roots_ = _POSIX_ROOTS
+    if os.name != "nt":
+        user = os.path.expanduser("~/Library/Fonts")
+        if os.path.isdir(user):
+            roots_ = roots_ + (user,)
+    if os.path.isdir(_MACOS_ASSETS):
+        roots_ = roots_ + (_MACOS_ASSETS,)
+    return roots_
 
 
 def _walk(root) -> Iterator[str]:
@@ -193,6 +203,15 @@ def _walk(root) -> Iterator[str]:
     try:
         names = os.listdir(root)
     except OSError:
+        return
+    if root == _MACOS_ASSETS:
+        for name in names:
+            if not name.startswith("com_apple_MobileAsset_Font"):
+                continue
+            for current, _dirs, files in os.walk(os.path.join(root, name)):
+                for inner in files:
+                    if inner.lower().endswith(_SUFFIXES):
+                        yield os.path.join(current, inner)
         return
     for name in names:
         path = os.path.join(root, name)
@@ -353,12 +372,37 @@ def lookup_in(table, name) -> FontRecord | None:
     key = normalize(name)
     if not key:
         return None
+    by_postscript, by_full, by_alias = _unique_name_index(table)
+    return by_postscript.get(key) or by_full.get(key) or by_alias.get(key)
+
+
+#: id(table) -> (table, by_postscript, by_full, by_alias). An immutable tuple is indexed once.
+#: The table object is kept so a reused id is not mistaken for a different table.
+_UNIQUE_NAME_INDEX: dict = {}
+_UNIQUE_NAME_INDEX_LIMIT = 16
+_UNIQUE_NAME_INDEX_LOCK = threading.Lock()
+
+
+def _unique_name_index(table):
+    cached = _UNIQUE_NAME_INDEX.get(id(table))
+    if cached is not None and cached[0] is table:
+        return cached[1], cached[2], cached[3]
     by_postscript: dict[str, FontRecord] = {}
     by_full: dict[str, FontRecord] = {}
+    by_alias: dict[str, FontRecord] = {}
     for record in table:
         by_postscript.setdefault(normalize(record.postscript_name), record)
         by_full.setdefault(normalize(record.full_name), record)
-    return by_postscript.get(key) or by_full.get(key)
+        spelled = record.postscript_name.replace("-", " ")
+        if spelled != record.postscript_name:
+            by_alias.setdefault(normalize(spelled), record)
+    if not isinstance(table, tuple):
+        return by_postscript, by_full, by_alias
+    with _UNIQUE_NAME_INDEX_LOCK:
+        if len(_UNIQUE_NAME_INDEX) >= _UNIQUE_NAME_INDEX_LIMIT:
+            _UNIQUE_NAME_INDEX.pop(next(iter(_UNIQUE_NAME_INDEX)), None)
+        _UNIQUE_NAME_INDEX[id(table)] = (table, by_postscript, by_full, by_alias)
+    return by_postscript, by_full, by_alias
 
 
 def lookup_local(name) -> FontRecord | None:

@@ -1,12 +1,32 @@
 """Document resource ownership, readiness and element completion."""
 import time
+from urllib.parse import urlsplit
 
 from pyv8c import pyv8
+from ...foundation.environment import environment_of
 from ...foundation.logging import logger
 from ...foundation.load_handle import LoadHandle
+from ...foundation.system_fonts import table_of
+from ...foundation.urls import absolute_url
+from ...web.dom.fonts import css_font_fetches
 from .tracker import DocumentResource, DocumentResourceTracker
 from .discovery import NodeSnapshot, discover
 from .completion import ResourceCompletion
+from .timing import record_resource_timing
+
+
+class _CssFontLoad:
+    """Timing carrier for one CSS ``@font-face`` fetch.
+
+    The stylesheet link already fired its own load. This object only exists so the
+    font has a resource-timing initiator of ``css`` and a place to swallow the
+    loadstart the tracker posts onto every document resource.
+    """
+
+    _resource_initiator = "css"
+
+    def _dispatch_event(self, event=None, *_extra):
+        return True
 
 
 class DocumentResourceController:
@@ -14,6 +34,8 @@ class DocumentResourceController:
         self.page, self.controller, self.frames = page, controller, frames
         self.tracker = DocumentResourceTracker()
         self.completion = ResourceCompletion(page)
+        #: Document-scoped preloads: a link's bytes answer the element that asks next.
+        self._preloads = {}
 
     @property
     def has_pending(self):
@@ -26,6 +48,7 @@ class DocumentResourceController:
         as outstanding -- which is how one image still loading when a navigation committed
         held the next document's ``load`` for the whole navigation budget.
         """
+        self._preloads.clear()
         items = self.tracker.clear()
         first_error = None
         for item in items:
@@ -44,6 +67,9 @@ class DocumentResourceController:
         return self.tracker.outstanding()
 
     def cancel_node(self, node):
+        for entry in self._preloads.values():
+            entry["waiters"] = [waiter for waiter in entry.get("waiters", ())
+                                if waiter[0] is not node]
         for token, item in self.tracker.for_node(node):
             self.tracker.take(token)
             self._cancel(item)
@@ -62,11 +88,27 @@ class DocumentResourceController:
         if spec is None:
             return
         node._resource_started = True
+        rel = str(node.attributes.get("rel", "")).lower().split() if getattr(node, "localName", "") == "link" else []
+        preload = "preload" in rel
+        if not preload:
+            key = (spec.url, spec.kind)
+            entry = self._preloads.get(key)
+            if entry is not None:
+                if entry["done"]:
+                    page.tasks.post(lambda: self._complete_preloaded(node, spec.kind, entry))
+                else:
+                    entry["waiters"].append((node, spec.kind))
+                return
         if spec.kind == "script":
             node._resource_async = spec.async_script
             if not spec.async_script and not getattr(node, "_script_defer", False) and not getattr(node, "_parser_script", False):
                 page.scripts.dom_blocking_scripts += 1
                 page.scripts.queue.append(node)
+        if preload:
+            self._preloads[(spec.url, spec.kind)] = {
+                "node": node, "kind": spec.kind, "done": False,
+                "response": None, "error": None, "waiters": [],
+            }
         self.track_document_resource(node, spec.url, dict(spec.options), spec.kind)
 
     def track_document_resource(self, node, url, request, kind):
@@ -133,21 +175,40 @@ class DocumentResourceController:
         except TypeError:
             return 0
 
+    @staticmethod
+    def _render_blocking(node):
+        """Whether Chrome marks this resource render-blocking: a parser-inserted
+        stylesheet or classic script in the head (async/defer/module are not)."""
+        if not getattr(node, "_parser_created", False) and not getattr(node, "_parser_script", False):
+            return False
+        parent = getattr(node, "parentNode", None)
+        if str(getattr(parent, "localName", "") or "").lower() != "head":
+            return False
+        name = str(getattr(node, "localName", "") or "").lower()
+        attrs = getattr(node, "attributes", {})
+        if name == "script":
+            if str(attrs.get("type", "")).lower() == "module":
+                return False
+            return not ("async" in attrs or "defer" in attrs
+                        or getattr(node, "_resource_async", False)
+                        or getattr(node, "_script_defer", False))
+        if name == "link":
+            return "stylesheet" in str(attrs.get("rel", "")).lower().split()
+        return False
+
     def record_resource_timing(self, node, kind, response):
         """Hand the realm one ``resource`` record: the URL, the initiator and the span."""
-        length = self._response_length(response)
         clock = self.page.services.realm_services.performance.clock
         start = getattr(node, "_resource_request_start", None) or clock.now_ms()
-        self.page.services.realm_services.performance.record(
-            "resource",
-            name=str(getattr(response, "url", "") or ""),
-            initiator=str(kind),
+        record_resource_timing(
+            self.page.services.realm_services.performance,
+            initiator=getattr(node, "_resource_initiator", None)
+                      or str(getattr(node, "localName", "") or kind),
+            url=str(getattr(response, "url", "") or ""),
             start=start,
             end=clock.now_ms(),
-            transferSize=length,
-            encodedBodySize=length,
-            decodedBodySize=length,
-            contentType=self._response_content_type(response),
+            response=response,
+            render_blocking=self._render_blocking(node),
         )
 
     @staticmethod
@@ -159,6 +220,14 @@ class DocumentResourceController:
         value = getter("content-type")
         return "" if value is None or value is pyv8.Null else str(value)
 
+    def _complete_preloaded(self, node, kind, entry):
+        """An element that asked for a URL already preloaded gets the same bytes."""
+        if not getattr(node, "isConnected", True):
+            return
+        response, error = entry["response"], entry["error"]
+        self.completion.complete(node, kind, response, error, self._response_length)
+        self.page.lifecycle.maybe_fire_document_load()
+
     def complete_document_resource(self, token, generation, response, error, handle=None):
         page = self.page
         item = self.tracker.valid(token, generation)
@@ -167,6 +236,17 @@ class DocumentResourceController:
         node, kind, _handle = item.node, item.kind, item.handle
         if error is None and response is not None:
             self.record_resource_timing(node, kind, response)
+        preload = next((entry for entry in self._preloads.values()
+                        if entry.get("node") is node and not entry["done"]), None)
+        if preload is not None:
+            preload["done"] = True
+            preload["response"] = response
+            preload["error"] = error
+            for waiter, waiter_kind in preload.get("waiters", ()):
+                if waiter.isConnected:
+                    self.completion.complete(waiter, waiter_kind, response, error,
+                                             self._response_length)
+            preload["waiters"] = []
         if kind == "iframe" and not error:
             response._navigation_started = getattr(node, "_resource_monotonic_start", None)
             # ``when_loaded`` resolves on the child realm's owner thread, and
@@ -193,3 +273,42 @@ class DocumentResourceController:
         self.tracker.take(token)
         item.handle.finish()
         self.frames.dispatch_frame_completion(node, ok)
+
+    def load_css_fonts(self):
+        """Fetch the remote file for each used face in an external stylesheet.
+
+        Called when a sheet's bytes arrive and again when the parser finishes, so
+        either order (sheet first, or the rule that uses the family first) still
+        issues the request. The same absolute URL is requested once per document.
+        """
+        page = self.page
+        document = getattr(page, "document", None)
+        if page.closed or document is None:
+            return
+        seen = document.__dict__.get("_css_font_urls")
+        if seen is None:
+            seen = set()
+            document._css_font_urls = seen
+        table = table_of(environment_of(page.services))
+        for node, raw in css_font_fetches(document, table):
+            base = str(getattr(node, "_stylesheet_response_url", "") or "")
+            if not base:
+                continue
+            target = absolute_url(raw, base)
+            if urlsplit(target).scheme.lower() not in ("http", "https"):
+                continue
+            if target in seen:
+                continue
+            seen.add(target)
+            self._fetch_css_font(target, base)
+
+    def _fetch_css_font(self, target, sheet_url):
+        # referrer_url is the stylesheet. initiator_url would also move the session
+        # origin, and a CSS font's Origin has to stay the document's.
+        self.track_document_resource(_CssFontLoad(), target, {
+            "method": "GET",
+            "destination": "font",
+            "resource_type": "font",
+            "mode": "cors",
+            "referrer_url": sheet_url,
+        }, "font")

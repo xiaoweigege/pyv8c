@@ -28,6 +28,7 @@ from pyv8c.network.curl_cffi import CurlCffiTransport
 BASE = 'https://www.southwest.com'
 API = BASE + '/api/air-booking/v1/air-booking/page/air/booking/shopping'
 SHAPE_HEADERS = tuple(f'Ee30zvqlwf-{s}' for s in 'ABCDFZ')
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 DEFAULT_DATE = (date.today() + timedelta(days=1)).isoformat()  # 明天
 
 
@@ -45,7 +46,7 @@ def show_flights(flights):
         logger.info('{} {} → {} | {}', numbers, flight['departureDateTime'], route, fares)
 
 
-async def run(*, date=DEFAULT_DATE, origin='ISP', destination='BUR', proxy=None, timeout=60):
+async def run(*, date=DEFAULT_DATE, origin='ISP', destination='BUR', proxy=DEFAULT_PROXY, timeout=60):
     """查询日期 YYYY-MM-DD、起点/终点 IATA；打印并返回航班列表。"""
     origin, destination = origin.strip().upper(), destination.strip().upper()
     body = {
@@ -134,7 +135,7 @@ async def main():
     parser.add_argument('--date', default=DEFAULT_DATE, help='出发日期 YYYY-MM-DD；默认明天')
     parser.add_argument('--origin', default='ISP')
     parser.add_argument('--destination', default='BUR')
-    parser.add_argument('--proxy', default=None, help='代理地址示例：http://127.0.0.1:6696')
+    parser.add_argument('--proxy', default=DEFAULT_PROXY, help='代理地址示例：http://127.0.0.1:7890')
     parser.add_argument('--timeout', type=float, default=60)
     args = parser.parse_args()
     logger.remove()

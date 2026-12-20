@@ -112,10 +112,30 @@ class NavigationController:
                               str(url).startswith(('about:', 'blob:')) else 'strict-origin-when-cross-origin')
         self.referrer_policy = referrer_policy(
             response.headers.fn_get('referrer-policy') if response is not None else '', inherited_referrer)
-        denied = set(self.page.parent_page.navigation.denied_permissions if self.page.parent_page else ())
+        from ..web.permissions_policy import (
+            ALWAYS_DENIED_FEATURES, denied_by_permissions_policy, frame_denied_features,
+        )
+        denied = set(self.page.parent_page.navigation.denied_permissions
+                     if self.page.parent_page else ALWAYS_DENIED_FEATURES)
         if response is not None:
-            permissions = str(response.headers.fn_get('permissions-policy') or '')
-            denied.update(re.findall(r'(?:^|,)\s*([\w-]+)\s*=\s*\(\s*\)', permissions))
+            denied.update(denied_by_permissions_policy(
+                response.headers.fn_get('permissions-policy'), str(url)))
+        if self.page.parent_page is not None:
+            parent = self.page.parent_page
+            frame = getattr(self.page.window, '_frame_element', None)
+            if frame is not None:
+                attributes = frame.attributes
+                allow = str(attributes.get('allow', '') or '')
+                if 'allowfullscreen' in attributes:
+                    allow += '; fullscreen'
+                denied = frame_denied_features(
+                    denied, frame_origin=self.page.origin, parent_origin=parent.origin,
+                    allow=allow, sandboxed='sandbox' in attributes)
+            top = parent
+            while getattr(top, 'parent_page', None) is not None:
+                top = top.parent_page
+            if self.page.origin != top.origin:
+                denied.add('notifications')
         self.denied_permissions = frozenset(denied)
         renew_realm = (self.has_navigation or replace_initial or
                        isolated != self.cross_origin_isolated or bool(policy.policies))
@@ -170,17 +190,23 @@ class NavigationController:
         # Realm replacement can read the old document while retiring its frames.
         # Clear after those reads, just before relinquishing this document.
         self.page.document._invalidate_tree()
-        self.page.document = HTMLDocument(services=self.page.services, url=str(url),
-                                          ready_state="loading")
+        self.page.document = HTMLDocument(
+            services=self.page.services, url=str(url), ready_state="loading",
+            base_url=page_base_url(self.page, str(url)) or str(url))
         # A new document starts its own timeline; earlier records belong to the old one.
         hops = int(getattr(response, "_redirect_hops", 0) or 0)
         crossed = bool(getattr(response, "_redirect_crossed", False))
         counted = reportable_hops(hops, crossed)
+        facts = {}
+        if response is not None:
+            from .resources.response import response_resource_facts
+            facts = response_resource_facts(response)
         self.page.services.realm_services.performance.begin_navigation(
             url, redirects=counted,
             # A chain that reports nothing reports no window either, as Chrome does.
             redirects_span=float(getattr(response, "_redirect_span", 0.0) or 0.0) if counted else 0.0,
-            started_at=getattr(response, "_navigation_started", None))
+            started_at=getattr(response, "_navigation_started", None),
+            facts=facts)
         #: A document's referrer is the URL that asked for it: the parent's for a frame,
         #: and none for a navigation the host started.
         self.page.document._referrer = str(getattr(response, "_document_referrer", "") or "")
@@ -409,6 +435,8 @@ class NavigationController:
             self.page.lifecycle._fail_load(identity, error)
             raise
         if self.page.lifecycle._current_document(identity):
+            # A sheet that arrived before the rule that uses its family is scanned again here.
+            self.page.document_resources.load_css_fonts()
             self.page.tasks.post(self.page.scripts.run_deferred_scripts, TaskSource.PARSER)
 
     def close_document(self):

@@ -8,12 +8,13 @@ from ...css.colors import NAMED_COLORS
 
 
 def parses_as_color(value):
-    return parse_color(value) is not None
+    return parse_color(value) is not None or _parse_color_function(value) is not None
 
 
-def canvas_color(value):
-    red, green, blue, alpha = parse_color(value) or (0, 0, 0, 1.0)
-    return red, green, blue, math.floor(alpha * 255 + 0.5)
+def canvas_color(value, color_space="srgb"):
+    red, green, blue, alpha = canvas_color_float(value, color_space)
+    return (_unorm8(red, color_space), _unorm8(green, color_space),
+            _unorm8(blue, color_space), math.floor(alpha * 255 + 0.5))
 
 
 def _fraction(text):
@@ -95,3 +96,137 @@ def serialize_color(rgba):
     red, green, blue, alpha = rgba
     if alpha >= 1: return f"#{red:02x}{green:02x}{blue:02x}"
     return f"rgba({red}, {green}, {blue}, {number_text(round(alpha, 3))})"
+
+
+# -- CSS color() and canvas color-space conversion -------------------------------
+
+#: Display P3 to sRGB and back, measured from Chrome 159 on this Mac.  The two
+#: matrices are not exact inverses, which is why a P3 colour painted on a P3 canvas
+#: can shift by a tiny amount before it is stored.
+_P3_TO_SRGB = (
+    (1.22481609, -0.22511468, 0.00000401),
+    (-0.04203827, 1.04214705, 0.00001130),
+    (-0.01962346, -0.07863561, 1.09841904),
+)
+_SRGB_TO_P3 = (
+    (0.82254888, 0.17769826, -0.00000483),
+    (0.03319054, 0.96672396, -0.00001007),
+    (0.01707551, 0.07239633, 0.91037964),
+)
+_COLOR_FUNCTIONS = frozenset(("srgb", "srgb-linear", "display-p3"))
+
+
+def _srgb_decode(value):
+    sign = -1.0 if value < 0 else 1.0
+    magnitude = abs(value)
+    if magnitude <= 0.04045:
+        return sign * magnitude / 12.92
+    return sign * ((magnitude + 0.055) / 1.055) ** 2.4
+
+
+def _srgb_encode(value):
+    sign = -1.0 if value < 0 else 1.0
+    magnitude = abs(value)
+    if magnitude <= 0.0031308:
+        return sign * magnitude * 12.92
+    return sign * (1.055 * magnitude ** (1 / 2.4) - 0.055)
+
+
+def _multiply(matrix, values):
+    return tuple(sum(matrix[row][column] * values[column] for column in range(3))
+                 for row in range(3))
+
+
+def _parse_color_function(value):
+    match = re.fullmatch(r"color\(\s*([a-z0-9-]+)\s+([^()]*)\)", str(value).strip().lower())
+    if match is None or match[1] not in _COLOR_FUNCTIONS:
+        return None
+    space = match[1]
+    channels, slash, alpha_text = match[2].partition("/")
+    parts = channels.split()
+    if len(parts) != 3 or len(parts[0]) == 0:
+        return None
+    try:
+        components = []
+        for part in parts:
+            if part == "none":
+                components.append(0.0)
+            elif part.endswith("%"):
+                number = float(part[:-1]) / 100
+                if not math.isfinite(number):
+                    raise ValueError("non-finite color component")
+                components.append(number)
+            else:
+                number = float(part)
+                if not math.isfinite(number):
+                    raise ValueError("non-finite color component")
+                components.append(number)
+        if slash:
+            alpha_text = alpha_text.strip()
+            if not alpha_text:
+                return None
+            alpha = float(alpha_text[:-1]) / 100 if alpha_text.endswith("%") else float(alpha_text)
+            if not math.isfinite(alpha):
+                raise ValueError("non-finite alpha")
+            alpha = _clamp(alpha)
+        else:
+            alpha = 1.0
+    except ValueError:
+        return None
+    return space, tuple(components), alpha
+
+
+def parse_color_components(value):
+    """A CSS colour as ``(space, encoded components, alpha fraction)``."""
+    parsed = _parse_color_function(value)
+    if parsed is not None:
+        return parsed
+    legacy = parse_color(value)
+    if legacy is None:
+        return None
+    red, green, blue, alpha = legacy
+    return "srgb", (red / 255, green / 255, blue / 255), alpha
+
+
+def _components_to_space(space, components, target):
+    if space == target:
+        return components
+    if space == "srgb-linear":
+        linear = components
+    elif space == "srgb":
+        linear = tuple(_srgb_decode(component) for component in components)
+    else:
+        linear = _multiply(_P3_TO_SRGB,
+                           tuple(_srgb_decode(component) for component in components))
+    if target == "srgb":
+        return tuple(_srgb_encode(component) for component in linear)
+    return tuple(_srgb_encode(component) for component in _multiply(_SRGB_TO_P3, linear))
+
+
+def _unorm8(value, color_space):
+    clamped = _clamp(value)
+    # The P3 raster path rounds a value sitting exactly on half a step down, as
+    # Chrome's colour transform does after its P3 round trip.
+    bias = 0.5 if color_space == "srgb" else 0.5 - 1e-9
+    return int(math.floor(clamped * 255 + bias))
+
+
+def canvas_color_float(value, color_space="srgb"):
+    """A CSS colour converted to *color_space*, with components still floats."""
+    components = parse_color_components(value)
+    if components is None:
+        return 0.0, 0.0, 0.0, 1.0
+    space, values, alpha = components
+    red, green, blue = _components_to_space(space, values, color_space)
+    return red, green, blue, _clamp(alpha)
+
+
+def convert_rgba_space(values, source, target):
+    """Convert flat straight RGBA floats from *source* to *target* colour space."""
+    if source == target:
+        return values
+    out = []
+    for index in range(0, len(values), 4):
+        red, green, blue = _components_to_space(source, tuple(values[index:index + 3]), target)
+        out.extend((red, green, blue, values[index + 3]))
+    return out

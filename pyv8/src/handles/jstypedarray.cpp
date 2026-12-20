@@ -33,7 +33,8 @@ enum class ArrayType {
     Uint8ClampedArray,
     // Appended rather than inserted: the numbers a host already passes keep their meaning.
     BigInt64Array,
-    BigUint64Array
+    BigUint64Array,
+    Float16Array
 };
 
 PyTypeObject* js_typedarray_type = NULL;
@@ -95,7 +96,7 @@ parse_array_type(PyObject* value, ArrayType* array_type)
     if (PyErr_Occurred())
         return false;
     if (raw_type < static_cast<long>(ArrayType::Uint32Array) ||
-        raw_type > static_cast<long>(ArrayType::BigUint64Array)) {
+        raw_type > static_cast<long>(ArrayType::Float16Array)) {
         error_family::raise(error_family::Kind::RangeError, "%s", "unsupported typed array type");
         return false;
     }
@@ -119,6 +120,7 @@ array_type_name(ArrayType array_type)
     case ArrayType::Uint8ClampedArray: return "Uint8ClampedArray";
     case ArrayType::BigInt64Array: return "BigInt64Array";
     case ArrayType::BigUint64Array: return "BigUint64Array";
+    case ArrayType::Float16Array: return "Float16Array";
     }
     return "TypedArray";
 }
@@ -147,6 +149,8 @@ array_type_item_size(ArrayType array_type)
     case ArrayType::Int8Array:
     case ArrayType::Uint8ClampedArray:
         return sizeof(uint8_t);
+    case ArrayType::Float16Array:
+        return sizeof(uint16_t);
     case ArrayType::Float64Array:
         return sizeof(double);
     case ArrayType::BigInt64Array:
@@ -240,6 +244,8 @@ typed_array_from_buffer(Local<Value> buffer, size_t byte_offset, size_t byte_len
         PYV8_TYPED_ARRAY_ON_BUFFER(BigInt64Array);
     case ArrayType::BigUint64Array:
         PYV8_TYPED_ARRAY_ON_BUFFER(BigUint64Array);
+    case ArrayType::Float16Array:
+        PYV8_TYPED_ARRAY_ON_BUFFER(Float16Array);
     }
     error_family::raise(error_family::Kind::TypeError, "%s", "unsupported typed array type");
     return Local<Object>();
@@ -341,6 +347,9 @@ typed_array_from_list(Isolate* isolate, Local<Context> context,
     case ArrayType::BigUint64Array:
         typed_array = BigUint64Array::New(array_buffer, 0, length);
         break;
+    case ArrayType::Float16Array:
+        typed_array = Float16Array::New(array_buffer, 0, length);
+        break;
     }
     if (typed_array.IsEmpty()) {
         PyErr_SetString(PyExc_RuntimeError, "failed to create V8 typed array");
@@ -377,7 +386,8 @@ typed_array_from_list(Isolate* isolate, Local<Context> context,
     }
 
     bool is_float_array = array_type == ArrayType::Float32Array ||
-                          array_type == ArrayType::Float64Array;
+                          array_type == ArrayType::Float64Array ||
+                          array_type == ArrayType::Float16Array;
     for (Py_ssize_t i = 0; i < py_length; ++i) {
         PyObject* item = PyList_GetItem(data, i);
         if (item == NULL)
@@ -565,6 +575,8 @@ js_typedarray_repr(js_typedarray* self)
         arry_type = PyUnicode_FromString("BigUint64Array([%s])");
     else if (object->IsUint8ClampedArray())
         arry_type = PyUnicode_FromString("Uint8ClampedArray([%s])");
+    else if (object->IsFloat16Array())
+        arry_type = PyUnicode_FromString("Float16Array([%s])");
     else {
         arry_type = PyUnicode_FromString("UnKnownTypedArray([%s])");
     }

@@ -5,9 +5,22 @@ from html.parser import HTMLParser
 from ..dom.character_data import Comment, Text
 from ..dom.element import Element
 from ..dom.nodes import _bump_style_version
-from ..dom.utils import MATHML_NAMESPACE, SVG_NAMESPACE
+from ..dom.utils import MATHML_NAMESPACE, SVG_NAMESPACE, XHTML_NAMESPACE
 from .document_elements import HTMLTemplateElement
 from .construction import build_batch, build_fragment, build_fragment_batch, fragment_classes
+
+
+def _append_node(parent, node):
+    """Insert a parser-built node, merging adjacent text as HTML parsing does."""
+    if isinstance(node, Text):
+        children = getattr(parent, "_children", ())
+        last = children[-1] if children else None
+        if isinstance(last, Text):
+            last.nodeValue = (last.nodeValue or "") + (node.nodeValue or "")
+            _bump_style_version(last)
+            parent._invalidate_tree()
+            return
+    parent.append_child(node)
 
 
 class _TreeBuilderMixin:
@@ -29,11 +42,14 @@ class _TreeBuilderMixin:
             "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
             "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol",
             "p", "pre", "section", "table", "ul")},
+        "tr": {"tr", "td", "th"}, "td": {"td", "th"}, "th": {"td", "th"},
     }
     #: Tags whose character data is raw text: the rest of the content is taken verbatim.
     #: ``noscript`` is in here because scripting is always on, and with scripting on a
     #: browser keeps its content as one text node instead of parsing it.
     raw_text_tags = {"script", "style", "textarea", "title", "noscript"}
+    #: RCDATA elements decode character references in their raw text; the others do not.
+    rcdata_tags = frozenset({"textarea", "title"})
 
     #: Tags a browser puts in the head while it is still building one.
     head_tags = frozenset({
@@ -43,7 +59,7 @@ class _TreeBuilderMixin:
 
     def _append(self, node):
         """Put *node* where the parse belongs: a fragment's innermost element."""
-        self.target.append_child(node)
+        _append_node(self.target, node)
 
     @property
     def current(self): return self.stack[-1]
@@ -66,6 +82,45 @@ class _TreeBuilderMixin:
         while (len(self.stack) > 1 and isinstance(self.current, Element)
                and self.current.localName in closers):
             self.stack.pop()
+
+    #: Start tags that end an open table caption, as HTML's "in caption" mode does.
+    caption_end = frozenset({
+        "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+    })
+
+    #: Table-structure start tags are parse errors ignored in the "in body" mode.
+    table_only_tags = frozenset({
+        "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+    })
+    table_context_tags = frozenset({"table", "tbody", "thead", "tfoot", "tr", "colgroup"})
+
+    def _ignores_table_tag(self, tag):
+        if tag not in self.table_only_tags:
+            return False
+        return not any(isinstance(node, Element) and node.localName in self.table_context_tags
+                       for node in self.stack)
+
+    def _table_wrappers(self, tag):
+        """Insert the implicit table containers HTML gives a table's loose children."""
+        if tag in self.caption_end:
+            while (len(self.stack) > 1 and isinstance(self.current, Element)
+                   and self.current.localName == "caption"):
+                self.stack.pop()
+        current = self.current
+        name = getattr(current, "localName", "")
+        if (not isinstance(current, Element)
+                or getattr(current, "_namespace", None) not in (None, XHTML_NAMESPACE)):
+            return
+        if name == "table":
+            if tag == "tr":
+                self.stack.append(self._create_element("tbody", []))
+            elif tag in ("td", "th"):
+                self.stack.append(self._create_element("tbody", []))
+                self.stack.append(self._create_element("tr", []))
+            elif tag == "col":
+                self.stack.append(self._create_element("colgroup", []))
+        elif name in ("tbody", "thead", "tfoot") and tag in ("td", "th"):
+            self.stack.append(self._create_element("tr", []))
 
     def _create_element(self, tag, attrs):
         """Build the element for ``tag``, install inline handlers and attach it."""
@@ -128,12 +183,24 @@ class _TreeBuilderMixin:
 class DOMParser(_TreeBuilderMixin, HTMLParser):
     """Streaming parser for ``innerHTML``/``outerHTML`` fragments."""
 
-    def __init__(self, services, root):
-        super().__init__(convert_charrefs=False); self.services, self.stack = services, [root]
+    def __init__(self, services, root, context=None):
+        super().__init__(convert_charrefs=False)
+        self.services = services
+        self._output = root if context is not None else None
+        self.stack = [context if context is not None else root]
+
+    @property
+    def target(self):
+        if self._output is not None and len(self.stack) == 1:
+            return self._output
+        return super().target
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
+        if self._ignores_table_tag(tag):
+            return
         self._pop_auto_closing(tag)
+        self._table_wrappers(tag)
         node = self._create_element(tag, attrs)
         if tag not in self.raw_text_tags and (tag != "iframe" or node.isConnected):
             self.services.resource_services.discover_element_resource(node)
@@ -340,7 +407,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
 
     def _append(self, node):
         if not self.building or len(self.stack) > self._depth():
-            self.target.append_child(node)
+            _append_node(self.target, node)
             return
         self._place(node)
 
@@ -364,11 +431,11 @@ class IncrementalDOMParser(_TreeBuilderMixin):
                 return                          # whitespace before the head is dropped
             if self.mode == "in-head":
                 self._enter()
-                self.target.append_child(node)
+                _append_node(self.target, node)
                 return
             if self.mode == "after-head":
                 self.stack = [self.root, self.html]
-                self.html.append_child(node)
+                _append_node(self.html, node)
                 return
         if name == "html":
             if self.html is not None:
@@ -401,7 +468,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
             return
         self._open_body()
         self.stack = [self.root, self.html, self.body]
-        self.body.append_child(node)
+        _append_node(self.body, node)
 
     def _open_html(self):
         if self.html is None:
@@ -424,7 +491,10 @@ class IncrementalDOMParser(_TreeBuilderMixin):
     def _start(self, token):
         tag, attrs, closed = token
         if not tag: return
+        if self._ignores_table_tag(tag):
+            return
         self._pop_auto_closing(tag)
+        self._table_wrappers(tag)
         node = self._create_element(tag, attrs)
         if self.active:
             if (tag == 'meta' and self.building and self.mode == 'in-head' and
@@ -479,7 +549,8 @@ class IncrementalDOMParser(_TreeBuilderMixin):
             elif kind == "end": self._end(value)
             elif kind == "data":
                 if self._is_raw_text_container(self.current):
-                    self.current._raw_text = getattr(self.current, "_raw_text", "") + value
+                    text = unescape(value) if self.current.localName in self.rcdata_tags else value
+                    self.current._raw_text = getattr(self.current, "_raw_text", "") + text
                     _bump_style_version(self.current)
                 else: self._append(Text(unescape(value), services=self.services))
             elif kind == "comment": self._append(Comment(value, services=self.services))
@@ -496,9 +567,15 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         return True
 
 
-def parse_fragment(html, services, parent):
+_TABLE_CONTEXTS = frozenset({"table", "tbody", "thead", "tfoot", "tr", "colgroup"})
+
+
+def parse_fragment(html, services, parent, context=None):
     # Small fragments do not amortize the capability and class checks.
-    classes = fragment_classes(parent, services) if len(html) >= 4096 else None
+    root = parent if context is None else context
+    table_context = getattr(root, "localName", None) in _TABLE_CONTEXTS
+    classes = (fragment_classes(parent, services)
+               if len(html) >= 4096 and context is None and not table_context else None)
     if classes:
         parser = _BatchFragmentParser(services, parent, classes)
         remainder = parser._native_prefix(html)
@@ -510,7 +587,7 @@ def parse_fragment(html, services, parent):
         finally:
             parser.flush()
     else:
-        parser = DOMParser(services, parent)
+        parser = DOMParser(services, parent, context=context)
         parser.feed(html)
         parser.close()
     return parent
