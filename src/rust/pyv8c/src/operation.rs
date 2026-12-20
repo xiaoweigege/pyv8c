@@ -1,58 +1,66 @@
-use crate::errors::{budget, convert, guard};
-use pyo3::prelude::*;
-use pyv8c_host_client::{Operation, protocol::Status};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-#[pyclass(module = "pyv8c._pyv8c")]
-pub struct OperationHandle {
-    pub operation: Arc<Operation>,
-    pub output: crate::network::Output,
+//! Typed pending results. Completion posts only a wake-up to the asyncio loop;
+//! Python constructs the returned objects on the waiting thread.
+use crate::{guard, operation_error};
+use pyo3::{IntoPyObjectExt, exceptions::PyValueError, prelude::*};
+use pyv8c_host_client::Operation;
+use std::time::Duration;
+
+pub enum Kind {
+    Script(Operation<String>),
+    #[cfg(feature = "navigation")]
+    Request(Operation<pyv8c_core::Response>),
 }
+
+#[pyclass(frozen)]
+pub struct Pending(pub Kind);
+
 #[pymethods]
-impl OperationHandle {
-    fn wait(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        guard()?;
-        py.import("pyv8c.async_api")?
-            .getattr("_wait_operation")?
-            .call1((slf,))
-            .map(Bound::unbind)
-    }
-    fn _subscribe(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        guard()?;
-        let module = py.import("pyv8c._pyv8c")?;
-        let state = module.getattr("_state")?;
-        let state = state.extract::<PyRef<'_, crate::shutdown::InterpreterState>>()?;
-        let dispatcher = state.dispatcher().map_err(convert)?;
-        dispatcher.subscribe(py, self.operation.clone(), self.output.clone())
-    }
+impl Pending {
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
         guard()?;
-        py.detach(|| self.operation.cancel()).map_err(convert)
+        py.detach(|| match &self.0 {
+            Kind::Script(op) => op.cancel(),
+            #[cfg(feature = "navigation")]
+            Kind::Request(op) => op.cancel(),
+        });
+        Ok(())
     }
-    #[pyo3(signature=(timeout=None))]
-    pub fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
+
+    fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
         guard()?;
-        let duration = budget(timeout)?;
-        let deadline = (duration != 0).then(|| Instant::now() + Duration::from_nanos(duration));
-        loop {
-            // Bound signal checks without renewing the caller's total budget.
-            let signal_check = Instant::now() + Duration::from_millis(20);
-            let until = deadline.map_or(signal_check, |end| end.min(signal_check));
-            let result = py.detach(|| self.operation.result_until(until));
-            match result {
-                Err(e) if e.status == Status::Pending as i32 => {
-                    py.check_signals()?;
-                    if deadline.is_some_and(|end| Instant::now() >= end) {
-                        py.detach(|| self.operation.trace_wait_timeout());
-                        return Err(pyo3::exceptions::PyTimeoutError::new_err(
-                            "等待超时，操作仍在运行",
-                        ));
-                    }
-                }
-                value => return self.output.convert(py, value),
+        let duration = timeout
+            .map(|s| {
+                Duration::try_from_secs_f64(s)
+                    .map_err(|_| PyValueError::new_err("timeout must be finite and non-negative"))
+            })
+            .transpose()?;
+        match &self.0 {
+            Kind::Script(op) => py
+                .detach(|| op.result(duration))
+                .map_err(operation_error)?
+                .into_py_any(py),
+            #[cfg(feature = "navigation")]
+            Kind::Request(op) => {
+                let out = py.detach(|| op.result(duration)).map_err(operation_error)?;
+                crate::navigation::output(out).into_py_any(py)
             }
         }
+    }
+
+    fn subscribe(&self, notify: Py<PyAny>) -> PyResult<()> {
+        guard()?;
+        let wake = move || {
+            Python::try_attach(|py| {
+                if let Err(error) = notify.call0(py) {
+                    error.write_unraisable(py, Some(notify.bind(py)));
+                }
+            });
+        };
+        match &self.0 {
+            Kind::Script(op) => op.subscribe(wake),
+            #[cfg(feature = "navigation")]
+            Kind::Request(op) => op.subscribe(wake),
+        }
+        Ok(())
     }
 }

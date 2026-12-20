@@ -1,0 +1,66 @@
+//! Links an untrusted Window surface with executable Rust capabilities.
+mod call;
+mod environment;
+mod events;
+mod overrides;
+mod plan;
+mod service;
+
+#[repr(C)]
+#[derive(Default)]
+struct Interface {
+    name: u32,
+    parent: u32,
+    first: u32,
+    count: u32,
+    slot: u32,
+    flags: u32,
+    length: u32,
+    prototype_flags: u32,
+    shape: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Member {
+    name: u32,
+    site: u32,
+    kind: u32,
+    flags: u32,
+    length: u32,
+    slot: u32,
+    setter: u32,
+    value: u32,
+    unscopable: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Slot {
+    owner: u32,
+    member: u32,
+    kind: u32,
+    first: u32,
+    count: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Arg {
+    name: u32,
+    index: u32,
+    default_value: f64,
+}
+
+#[derive(Default)]
+struct Plan {
+    version: String,
+    actions: Vec<pyv8c_web::Action>,
+    classes: std::collections::HashMap<String, u32>,
+    static_slots: std::collections::HashSet<u32>,
+    interfaces: Vec<Interface>,
+    members: Vec<Member>,
+    strings: Vec<u8>,
+    slots: Vec<Slot>,
+    args: Vec<Arg>,
+    functions: Vec<Option<pyv8c_web::Capability>>,
+    window: u32,
+}
+pub use plan::coverage::coverage;

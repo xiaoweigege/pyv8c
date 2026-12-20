@@ -1,0 +1,227 @@
+#include "host.h"
+#include "bridge/bindings.h"
+#include "bridge/effects.h"
+#include "runtime/realm.h"
+#include <filesystem>
+#include <mutex>
+
+namespace {
+std::mutex service_mutex;
+std::unique_ptr<pyv8c::Platform> platform;
+std::shared_ptr<v8::Platform> Acquire() {
+  std::lock_guard guard(service_mutex);
+  if (!platform)
+    throw std::logic_error("Runtime is not initialized");
+  return platform->Acquire();
+}
+
+template <class Function>
+int Invoke(Sink sink, void *data, Function run) noexcept {
+  try {
+    return run();
+  } catch (const std::exception &error) {
+    const std::string_view message(error.what());
+    sink(data, message.data(), message.size());
+  } catch (...) {
+    return 255;
+  }
+  return 1;
+}
+} // namespace
+
+struct EngineSession {
+  pyv8c::Engine engine{Acquire()};
+  v8::Isolate *const vm{engine.isolate()};
+  pyv8c::Agent agent{engine};
+  pyv8c::Bindings bindings;
+  std::unique_ptr<pyv8c::Realm> realm;
+
+  EngineSession(std::span<const uint8_t> idl, const char *environment,
+                const OverrideEntry *entries, std::size_t count)
+      : bindings(engine, idl) {
+    if (environment)
+      bindings.Environment(environment);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &e = entries[i];
+      bindings.Override(e.interface_name, e.member, e.kind, e.fixed, e.callback,
+                        e.data);
+    }
+  }
+  pyv8c::Realm &Current() {
+    // The navigation owner commits about:blank immediately after creation.
+    // The standalone target instead installs a Realm on its first evaluation.
+    if (!realm)
+      realm = std::make_unique<pyv8c::Realm>(agent, bindings.installer());
+    return *realm;
+  }
+};
+
+namespace {
+std::int32_t ReadIdl(std::int32_t (*read)(const std::uint8_t *, std::size_t,
+                                          pyv8c::bridge::ByteSink, void *),
+                     const std::uint8_t *idl, std::size_t size, Sink sink,
+                     void *data) noexcept {
+  if (!idl || !size || !sink)
+    return 1;
+  try {
+    std::pair<Sink, void *> relay{sink, data};
+    return read(
+        idl, size,
+        [](void *out, const std::uint8_t *bytes, std::size_t len) {
+          auto *p = static_cast<std::pair<Sink, void *> *>(out);
+          p->first(p->second, reinterpret_cast<const char *>(bytes), len);
+        },
+        &relay);
+  } catch (...) {
+    return 255;
+  }
+}
+} // namespace
+std::int32_t nr_engine_validate_idl(const std::uint8_t *idl, std::size_t size,
+                                    Sink sink, void *data) noexcept {
+  return ReadIdl(bindings_version, idl, size, sink, data);
+}
+std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
+                                   Sink sink, void *data) noexcept {
+  return ReadIdl(bindings_catalog, idl, size, sink, data);
+}
+
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520002U; }
+
+std::int32_t nr_engine_initialize(const char *directory) noexcept {
+  if (!directory)
+    return 1;
+  try {
+    std::lock_guard guard(service_mutex);
+    if (!platform) {
+      auto path = std::filesystem::u8path(directory) / "icudtl.dat";
+      if (!std::filesystem::is_regular_file(path))
+        return 7;
+      platform = std::make_unique<pyv8c::Platform>(path.string().c_str());
+    }
+    return 0;
+  } catch (...) {
+    return 255;
+  }
+}
+
+std::int32_t nr_engine_shutdown() noexcept {
+  std::lock_guard guard(service_mutex);
+  if (platform && platform->InUse())
+    return 1;
+  platform.reset();
+  return 0;
+}
+
+std::int32_t nr_engine_create(const uint8_t *idl, std::size_t len,
+                              const char *environment,
+                              const OverrideEntry *entries, std::size_t count,
+                              EngineSession **out, Sink sink,
+                              void *data) noexcept {
+  if (!idl || !len || !out || !sink || (count && !entries))
+    return 1;
+  *out = nullptr;
+  return Invoke(sink, data, [&] {
+    *out = new EngineSession({idl, len}, environment, entries, count);
+    return 0;
+  });
+}
+std::int32_t nr_engine_eval(EngineSession *session, const char *source,
+                            std::size_t size, Sink sink, void *data) noexcept {
+  if (!session || !source || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    const auto result = session->Current().Evaluate({source, size});
+    sink(data, result.text.data(), result.text.size());
+    return static_cast<int>(result.status);
+  });
+}
+// Only this operation is allowed off-owner, protected by the current JS ticket.
+void nr_engine_interrupt(EngineSession *session) noexcept {
+  session->vm->TerminateExecution();
+}
+void nr_engine_reset(EngineSession *session) noexcept {
+  session->vm->CancelTerminateExecution();
+}
+void nr_engine_destroy(EngineSession *session) noexcept { delete session; }
+std::int32_t nr_engine_diagnostics(EngineSession *session, bool reset,
+                                   Sink sink, void *data) noexcept {
+  if (!session || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    auto report = session->bindings.Diagnostics(reset);
+    sink(data, report.data(), report.size());
+    return 0;
+  });
+}
+
+#ifdef PYV8C_NAVIGATION
+std::int32_t nr_engine_script(EngineSession *session, const char *source,
+                              std::size_t size, Sink sink,
+                              void *data) noexcept {
+  if (!session || !source || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    const auto result = session->Current().Execute({source, size});
+    if (result.status == pyv8c::Result::Exception) {
+      sink(data, result.text.data(), result.text.size());
+      return 3; // Script exception, distinct from engine failure or
+                // termination.
+    }
+    return static_cast<int>(result.status);
+  });
+}
+std::int32_t nr_engine_commit(EngineSession *session, const char *snapshot,
+                              std::size_t size, Sink sink,
+                              void *data) noexcept {
+  if (!session || !snapshot || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    auto replacement = std::make_unique<pyv8c::Realm>(
+        session->agent, session->bindings.installer());
+    {
+      v8::Isolate::Scope entered(session->vm);
+      v8::HandleScope handles(session->vm);
+      const auto context = replacement->context();
+      v8::Context::Scope scope(context);
+      session->bindings.Mount(context, {snapshot, size});
+    }
+    session->realm.swap(replacement);
+    return 0;
+  });
+}
+std::int32_t nr_engine_ready(EngineSession *session, std::int32_t state,
+                             Sink sink, void *data) noexcept {
+  if (!session || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    v8::Isolate::Scope entered(session->vm);
+    v8::HandleScope handles(session->vm);
+    const auto context = session->Current().context();
+    v8::Context::Scope scope(context);
+    session->bindings.Ready(context, state);
+    return 0;
+  });
+}
+std::int32_t nr_engine_event(EngineSession *session, bool window,
+                             const char *name, bool bubbles, Sink sink,
+                             void *data) noexcept {
+  if (!session || !sink || !name)
+    return 1;
+  return Invoke(sink, data, [&] {
+    v8::Isolate::Scope entered(session->vm);
+    v8::HandleScope handles(session->vm);
+    const auto context = session->Current().context();
+    v8::Context::Scope scope(context);
+    v8::TryCatch caught(session->vm);
+    const bool ok =
+        pyv8c::bridge::DispatchLifecycle(context, window, name, bubbles);
+    if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
+      return 2;
+    context->GetMicrotaskQueue()->PerformCheckpoint(session->vm);
+    if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
+      return 2;
+    return ok && !caught.HasCaught() ? 0 : 1;
+  });
+}
+#endif

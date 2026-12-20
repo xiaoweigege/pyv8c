@@ -1,0 +1,17 @@
+[package]
+name = "network-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone experiment: production workspace and dependency lock are unchanged.
+[workspace]
+
+[dependencies]
+wreq = { version = "=6.0.0-rc.31", features = ["ws", "json", "gzip"] }
+wreq-util = "=3.0.0-rc.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+serde_json = "1"
+
+[profile.dev]
+debug = 0

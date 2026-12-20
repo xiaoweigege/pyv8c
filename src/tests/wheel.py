@@ -1,0 +1,456 @@
+"""Run with each clean interpreter after installing the isolated wheel."""
+
+import asyncio
+import gc
+import sys
+import tempfile
+import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from pyv8c import Browser, NativeError, Response, _pyv8c
+from pyv8c.async_api import Browser as AsyncBrowser
+
+
+def check_sync():
+    root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory() as tmp:
+        invalid = Path(tmp) / "invalid.zip"
+        invalid.write_bytes(b"not a zip")
+        try:
+            Browser(idl_path=invalid)
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("Invalid IDL was accepted")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "copy.zip"
+        path.write_bytes((root / "idls/145.0.7632.162.zip").read_bytes())
+        with Browser(idl_path=path) as frozen:
+            path.write_bytes(b"changed after construction")
+            assert frozen.new_page().evaluate("1+1") == "2"
+    with Browser() as modern, Browser(idl_path=root / "idls/145.0.7632.162.zip") as old:
+        assert modern.idl_version == "154.0.8030.0"
+        assert old.idl_version == "145.0.7632.162"
+        first = modern.new_profile(environment={"locale": {"language": "de-DE"}})
+        second = modern.new_profile()
+        a, b, c = first.new_page(), second.new_page(), old.new_page()
+        assert a.evaluate("1+1") == "2"
+        op = a.submit("6*7")
+        assert op.result() == "42" and op.result(timeout=0) == "42"
+        running = a.submit("while(true){}", timeout=None)
+        try:
+            running.result(timeout=0.01)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("waiter budget ignored")
+        running.cancel()
+        try:
+            running.result(timeout=1)
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("cancelled script unexpectedly succeeded")
+        assert a.evaluate("window") == "[object Window]"
+        assert a.evaluate("window === globalThis") == "true"
+        assert a.evaluate("navigator.language") == "de-DE"
+        assert b.evaluate("navigator.language") == modern.environment["locale"]["language"]
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            values = workers.map(
+                lambda p: p.evaluate("globalThis.value = (globalThis.value || 0) + 1"), (a, b, c)
+            )
+            assert list(values) == ["1", "1", "1"]
+        assert a.evaluate("++value") == "2"
+        assert b.evaluate("value") == "1"
+        try:
+            a.evaluate("while (true) {}", timeout=0.05)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("infinite script ignored its budget")
+        assert a.evaluate("1 + 2") == "3"
+        first.close()
+        try:
+            a.evaluate("1")
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("profile close retained page")
+        assert b.evaluate("value") == "1"
+        assert c.evaluate("value") == "1"
+        try:
+            a.evaluate("1\0+2")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("NUL source must be rejected before V8 execution")
+
+
+def check_override_contracts():
+    with Browser() as browser:
+        profile = browser.new_profile()
+        overrides = profile.web_api_overrides
+        try:
+            overrides.configure(
+                {"Navigator.vendor": "must roll back", "Navigator.hardwareConcurrency": -1}
+            )
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("Invalid environment override was accepted")
+        assert (
+            profile.environment["navigator"]["vendor"] == browser.environment["navigator"]["vendor"]
+        )
+
+        language = ["fr-FR", "fr"]
+        overrides.configure({"Navigator.languages": language})
+        language[0] = "changed"
+        assert profile.environment["locale"]["language"] == "fr-FR"
+        assert profile.environment["locale"]["languages"] == ["fr-FR", "fr"]
+        page = profile.new_page()
+        assert (
+            page.evaluate("navigator.language + ':' + navigator.languages.join(',')")
+            == "fr-FR:fr-FR,fr"
+        )
+        if hasattr(_pyv8c, "Network"):
+            observed = []
+            profile2 = browser.new_profile(
+                loader=lambda request: observed.append(request.headers) or Response(200)
+            )
+            profile2.web_api_overrides.configure({"Navigator.language": "de-DE"})
+            page2 = profile2.new_page()
+            page2.request("https://fixture.invalid/header")
+            headers = dict(observed[-1])
+            assert headers["accept-language"] == "de-DE"
+
+        try:
+            profile.web_api_overrides.method("Document", "notARealMethod", lambda: None)
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("Unknown override was accepted")
+
+        profile3 = browser.new_profile()
+        profile3.web_api_overrides.method("Document", "hasFocus", lambda: "x" * (1024 * 1024 + 1))
+        try:
+            profile3.new_page().evaluate("document.hasFocus()")
+        except NativeError as error:
+            assert "1 MiB" in str(error) or "1 MiB" in str(error.__cause__)
+        else:
+            raise AssertionError("Oversized override result was accepted")
+
+
+def check_callbacks():
+    with Browser() as browser:
+        profile = browser.new_profile()
+        overrides = profile.web_api_overrides
+        overrides.configure({"Navigator.vendor": "local"})
+
+        @overrides.getter("Document", "title")
+        def title():
+            return "示例"
+
+        @overrides.method("Document", "hasFocus")
+        def focus():
+            page.evaluate("1")
+
+        page = profile.new_page()
+        assert page.evaluate("document.title + navigator.vendor") == "示例local"
+        assert "reenter" in page.evaluate("try { document.hasFocus() } catch(e) {e.message}")
+        assert page.evaluate("42") == "42"
+        sibling = profile.new_page()
+        assert page.replace_document() == 2
+        assert page.evaluate("document.title") == "示例"
+        for current in (page, sibling):
+            assert "not implemented" in current.evaluate(
+                'try { document.querySelector("p") } catch(e) {e.message}'
+            )
+        assert overrides.diagnostics(reset=True) == {"Document.querySelector.method": 2}
+        assert overrides.diagnostics() == {}
+
+        # A registered callback may close over its page. Only Python owns that
+        # cycle, so an otherwise unreferenced Profile must be collectible.
+        def cycle():
+            isolated = browser.new_profile()
+
+            @isolated.web_api_overrides.getter("Document", "title")
+            def title():
+                return "alive" if target.profile is isolated else "lost"
+
+            target = isolated.new_page()
+            assert target.evaluate("document.title") == "alive"
+            return weakref.ref(target)
+
+        reference = cycle()
+        gc.collect()
+        assert reference() is None
+
+
+def check_requests():
+    calls = []
+
+    def interceptor(request):
+        calls.append(request.method)
+
+    def loader(request):
+        if request.url.endswith("/error"):
+            raise RuntimeError("error from loader")
+        return Response(201, request.body, (("x-test", b"one"), ("x-test", b"two")))
+
+    with Browser() as browser:
+        profile = browser.new_profile(interceptor=interceptor, loader=loader)
+        page = profile.new_page()
+        result = page.request("https://fixture.invalid/post", method="POST", body=b"\x00\xff")
+        assert result.status == 201 and result.body == b"\x00\xff"
+        assert result.headers == (("x-test", b"one"), ("x-test", b"two"))
+        assert calls == ["POST"]
+        assert (
+            page.submit_request("https://fixture.invalid/post", method="POST", body=b"data")
+            .result()
+            .body
+            == b"data"
+        )
+        try:
+            page.request("https://fixture.invalid/error")
+        except NativeError as error:
+            assert "error from loader" in str(error), error
+        else:
+            raise AssertionError("Expected loader error")
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(_request):
+            started.set()
+            release.wait(5)
+            return Response(200, b"late")
+
+        blocked = browser.new_profile(loader=slow).new_page()
+        try:
+            pending = blocked.submit_request("https://fixture.invalid/late")
+            assert started.wait(3)
+            blocked.close()
+            try:
+                pending.result(timeout=1)
+            except NativeError as error:
+                assert error.status == 4
+            else:
+                raise AssertionError("Close did not revoke a pending response")
+        finally:
+            release.set()
+
+    for action in ("replace", "about-blank", "close"):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def late(_request):
+            entered.set()
+            release.wait(5)
+            return Response(200, b"stale")
+
+        with Browser() as browser:
+            page = browser.new_profile(loader=late).new_page()
+            pending = page.submit_request("https://fixture.invalid/document-pending")
+            assert entered.wait(3)
+            if action == "replace":
+                page.replace_document()
+            elif action == "about-blank":
+                assert page.goto("about:blank") == "about:blank"
+            else:
+                page.close()
+            try:
+                pending.result(1)
+            except NativeError as error:
+                assert error.status == (4 if action == "close" else 11), (action, error)
+            else:
+                raise AssertionError(f"Old document request survived {action}")
+            release.set()
+
+
+def check_close():
+    # Race profile reservation with close. Only pre-close pages may escape, and
+    # all of them must be unusable once both callers observe close completion.
+    with ThreadPoolExecutor(max_workers=3) as pool, Browser() as browser:
+        for _ in range(5):
+            profile = browser.new_profile()
+            start = threading.Barrier(3)
+
+            def race(fn):
+                start.wait(timeout=5)
+                return fn()
+
+            create = pool.submit(race, profile.new_page)
+            stops = [pool.submit(race, profile.close) for _ in range(2)]
+            for stop in stops:
+                stop.result(timeout=10)
+            try:
+                page = create.result(timeout=5)
+                page.evaluate("1")
+            except NativeError as error:
+                assert "closed" in str(error).lower(), error
+            else:
+                raise AssertionError("Profile close missed a racing page")
+
+
+def check_navigation():
+    started = threading.Event()
+    finish = threading.Event()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(
+                (self.path, self.headers.get("Cookie"), self.headers.get("Accept-Language"))
+            )
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/page")
+                self.send_header("Set-Cookie", "seen=1; Path=/")
+                self.end_headers()
+                return
+            if self.path == "/pending":
+                started.set()
+                finish.wait(8)
+                return
+            if self.path == "/page":
+                body = b"""<title>Result</title><script>
+                    window.trace=[document.readyState];
+                    document.addEventListener('readystatechange',()=>trace.push(document.readyState));
+                    document.addEventListener('DOMContentLoaded',()=>trace.push('dcl'));
+                    window.addEventListener('load',()=>trace.push('load'));
+                    Promise.resolve().then(()=>trace.push('micro'));
+                    ({toString(){trace.push('coerced')}})
+                </script><script src="/external.js" defer></script>
+                <script>trace.push('inline')</script>"""
+            elif self.path == "/external.js":
+                body = b"trace.push('defer')"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "text/html" if self.path == "/page" else "text/javascript"
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with Browser(environment={"locale": {"language": "fr"}}) as browser:
+                page = browser.new_page()
+                page.evaluate("window.old = 1")
+                assert page.goto(base + "/start") == base + "/page"
+                assert page.evaluate("typeof old") == "undefined"
+                assert page.evaluate("document.title") == "Result"
+                assert page.evaluate("document.cookie") == "seen=1"
+                order = page.evaluate("trace.join()")
+                assert order == "loading,micro,inline,interactive,defer,dcl,complete,load", order
+                assert requests[1:] == [
+                    ("/page", "seen=1", "fr"),
+                    ("/external.js", "seen=1", "fr"),
+                ], requests
+                isolated = browser.new_profile().new_page()
+                isolated.goto(base + "/page")
+                assert isolated.evaluate("document.cookie") == ""
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    for cancel in (lambda: page.goto(base + "/page"), page.close):
+                        started.clear()
+                        wait = workers.submit(page.goto, base + "/pending", 6)
+                        assert started.wait(3)
+                        assert page.evaluate("42", timeout=1) == "42"
+                        cancel()
+                        try:
+                            wait.result(timeout=2)
+                        except NativeError:
+                            pass
+                        else:
+                            raise AssertionError("Pending navigation reported success")
+        finally:
+            finish.set()
+            server.shutdown()
+            thread.join()
+
+
+async def check_async():
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    async with AsyncBrowser() as browser:
+        profile = await browser.new_profile()
+        page = await profile.new_page()
+        assert await page.evaluate("1 + 1") == "2"
+        if hasattr(_pyv8c, "Network"):
+            new = await browser.new_profile(loader=lambda _: Response(200, b"loaded"))
+            active = await new.new_page()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def block():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(8)
+
+        occupying = loop.run_in_executor(None, block)
+        await started.wait()
+        try:
+            assert await asyncio.wait_for(page.evaluate("2+3"), timeout=3) == "5"
+            if hasattr(_pyv8c, "Network"):
+                assert (
+                    await asyncio.wait_for(active.request("https://fixture.invalid/"), timeout=3)
+                ).body == b"loaded"
+                assert (
+                    await asyncio.wait_for(active.goto("about:blank"), timeout=3) == "about:blank"
+                )
+            abandoned = asyncio.create_task(page.close())
+            abandoned.cancel()
+            await asyncio.wait_for(page.close(), timeout=3)
+        finally:
+            release.set()
+            await occupying
+
+    if hasattr(_pyv8c, "Network"):
+        # A waiter is cancelled after registration but before native completion.
+        with Browser() as sync_browser:
+            entered = asyncio.Event()
+            unblock = threading.Event()
+            profile = sync_browser.new_profile()
+
+            @profile.web_api_overrides.method("Document", "hasFocus")
+            def focus():
+                loop.call_soon_threadsafe(entered.set)
+                unblock.wait(5)
+                return True
+
+            shared = profile.new_page().submit("document.hasFocus()")
+            skipped = asyncio.create_task(shared.wait())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                skipped.cancel()
+                await asyncio.gather(skipped, return_exceptions=True)
+                assert skipped.cancelled()
+            finally:
+                unblock.set()
+            assert await asyncio.gather(shared.wait(), shared.wait()) == ["true", "true"]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        assert sys._is_gil_enabled() == (sys.argv[1] == "315")
+        assert hasattr(_pyv8c, "Network") == (sys.argv[2] == "navigation")
+    check_sync()
+    check_override_contracts()
+    check_close()
+    if hasattr(_pyv8c, "Network"):
+        check_callbacks()
+        check_requests()
+        check_navigation()
+    asyncio.run(check_async())
+    print(sys.version, "GIL", sys._is_gil_enabled(), "OK")

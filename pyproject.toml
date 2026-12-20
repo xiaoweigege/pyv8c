@@ -12,6 +12,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party_licenses/*.tx
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+pythonpath = ["."]
 
 [tool.maturin]
 manifest-path = "src/rust/pyv8c/Cargo.toml"

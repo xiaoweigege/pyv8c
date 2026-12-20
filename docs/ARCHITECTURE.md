@@ -1,0 +1,66 @@
+# 当前架构
+
+pyv8c 是 Rust 主导的浏览器运行时。Python 提供公开 API、IDL/Environment 选择和明确登记的扩展点；C++ 为 V8 提供引擎适配、模板安装、JS 值转换和回调执行。普通 Web API 的默认调用路径不经过 Python，也不为每个方法增加 C++ 分支或公开 ABI opcode。
+
+## 总体数据流
+
+```mermaid
+flowchart LR
+    User[用户代码] --> PyAPI[Python sync_api / async_api]
+    PyAPI --> PyO3[PyO3 扩展]
+    PyO3 --> Client[Rust host-client]
+    Client --> SDK[Rust SDK / Browser Profile Page]
+    SDK --> Core[Rust core：导航、文档、请求、Cookie、取消与生命周期]
+    SDK --> Engine[C++ V8 Engine：Platform、Isolate、Context、owner]
+
+    IDL[版本化 IDL 包：definitions + exposure] --> Linker[Rust IDL Loader / Bindings Linker]
+    Caps[Rust Web 能力表] --> Linker
+    Linker --> Plan[只读 Binding Plan]
+    Plan --> Installer[C++ 通用 V8 安装器]
+    Installer --> Engine
+
+    JS[JavaScript] --> V8[V8 调用]
+    V8 --> Bridge[C++ 通用桥：接收者与 Web IDL 转换]
+    Bridge --> Web[Rust web / Rust core 能力]
+    Web --> Bridge
+    Bridge --> JS
+
+    Core -->|普通请求/文档数据与任务| Engine
+    Engine -->|脚本、事件等 V8 动作| V8
+    Hook[显式 Python override / loader / interceptor] -.仅显式注册.-> PyAPI
+```
+
+普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
+
+## 职责与代码位置
+
+| 组件 | 负责的状态或工作 | 主要位置 |
+| --- | --- | --- |
+| Python 公共 API | Browser/Profile/Page、同步与异步接口、用户显式扩展 | src/pyv8c/ |
+| PyO3 | Python 对象与 Rust host-client 的边界转换 | src/rust/pyv8c/ |
+| Host client / SDK | 对象句柄、操作等待、公开 Host 生命周期和配置 | src/rust/host-client/、src/rust/sdk/ |
+| Rust core | 请求策略、文档快照、导航、资源、取消和生命周期推进 | src/rust/core/ |
+| Rust IDL / bindings | IDL 校验与加载、能力链接、安装计划和覆盖分类 | src/rust/idl/、src/rust/bindings/ |
+| Rust Web | 类型化值、Web API 行为及声明式能力；不依赖 V8/Python | src/rust/web/ |
+| C++ Engine / bridge | V8 初始化、Realm、模板安装、JS 类型转换、原生包装器和回调交接 | src/cpp/embedder/、src/cpp/runtime/、src/cpp/bridge/ |
+| ABI | 跨 DLL 的明确布局和借用/释放契约 | src/abi/ |
+| 离线工具 | IDL 定义包、环境采集、覆盖分析与 Chrome 对照 | tools/idl/、tools/environment/ |
+
+正式构建入口是根目录 Cargo.toml、CMakeLists.txt 和 pyproject.toml。新实现位于 src/；src_old/ 是历史参考，不得成为构建依赖、运行时 fallback 或新功能落点。IDL 版本资产位于 idls/，普通环境配置位于 envs/。
+
+## IDL 到 V8 的绑定链
+
+1. idls/<版本>.zip 保存 manifest.json、definitions.json 和 exposure.json。它定义可见接口、继承、成员顺序/描述符、Web IDL 签名与 Realm 暴露范围。
+2. Rust IDL loader 校验包；bindings linker 将目标 Realm 的定义与可信 Rust capability 表链接成只读计划。调用槽属于该计划，不是公开 Host ABI。
+3. C++ 通用安装器按计划创建 V8 的函数/属性/原型；普通成员的 route、签名和实现来自 Rust。
+4. 未实现成员保留正确反射形状，但调用时必须表现为明确占位、非法构造或拒绝 Promise。不得伪造成功结果。
+
+Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Profile 仅对受支持字段作隔离覆盖。IDL exposure 与设备、语言、屏幕等普通环境设置保持分离。
+
+## 不能越过的边界
+
+- 普通 Web API 的业务分支和状态放在 Rust；C++ 不维护第二份 DOM、网络、文档或生命周期状态。
+- C++ adapter 只用于 V8 专有能力，例如 JS 身份、包装器、访问器/拦截器、回调和 Promise resolver。不能因方法名称而新增专用 C++ 路由。
+- Python 回调只能由用户显式注册。默认 API 调用不能先转 Python 再转 Rust。
+- 跨线程不传 V8 Handle、Context、Python 对象或活的 DOM wrapper；以数据、ID 和 ticket 交接，并在 owner 校验代次/关闭状态。
+- 不把 IDL 暴露数当作行为实现数；真实行为与占位状态以[覆盖文档](WEB-API-BRIDGE-COVERAGE.md)和测试证据为准。

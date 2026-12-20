@@ -1,128 +1,107 @@
-use crate::CompletionQueue;
-use crate::{
-    binary_reply,
-    error::{Error, Result, check},
-    ffi,
-    protocol::Status,
-};
+//! One immutable result per submission. Waiting callers have independent clocks.
+use crate::{Error, owner::State};
 use std::{
-    sync::{Arc, Condvar, Mutex},
-    time::Instant,
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
 };
-// The native mailbox is single-consumer. Only the elected reader enters
-// nr_operation_wait; followers wait on their own deadlines without holding it.
-enum ResultState {
-    Idle,
-    Reading,
-    Ready(Result<Arc<crate::ReplyBytes>>),
-}
 
-pub struct Operation {
-    pointer: crate::handle::OperationHandle,
-    result: Mutex<ResultState>,
-    changed: Condvar,
+type Notice = Box<dyn FnOnce() + Send>;
+pub(crate) struct Slot<T> {
+    ready: Condvar,
+    listeners: Mutex<Vec<Notice>>,
+    // Cloning a large HTTP response must not hold up unrelated waiters.
+    result: OnceLock<Result<T, Error>>,
 }
-impl Operation {
-    pub fn subscribe(&self, queue: &CompletionQueue, key: u64) -> Result<()> {
-        unsafe {
-            check(ffi::nr_operation_subscribe(
-                self.pointer.raw(),
-                queue.pointer.raw(),
-                key,
-            ))
+impl<T> Slot<T> {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: Condvar::new(),
+            listeners: Mutex::new(Vec::new()),
+            result: OnceLock::new(),
+        })
+    }
+    /// Call only after claiming the ticket under State and releasing that lock.
+    pub(crate) fn complete(&self, result: Result<T, Error>) {
+        let listeners = {
+            let mut pending = self.listeners.lock().unwrap();
+            if self.result.set(result).is_err() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        self.ready.notify_all();
+        for listener in listeners {
+            notify(listener);
         }
     }
-    pub(crate) fn submit(
-        call: impl FnOnce(*mut *mut crate::handle::HostOperation) -> i32,
-    ) -> Result<Arc<Self>> {
-        let mut pointer = std::ptr::null_mut();
-        check(call(&mut pointer))?;
-        Ok(Arc::new(Self {
-            pointer: crate::handle::OperationHandle::new(pointer)?,
-            result: Mutex::new(ResultState::Idle),
-            changed: Condvar::new(),
-        }))
-    }
-    pub fn trace_wait_timeout(&self) {
-        unsafe { ffi::nr_operation_trace_timeout(self.pointer.raw()) }
-    }
-    pub fn cancel(&self) -> Result<()> {
-        let status = unsafe { ffi::nr_operation_cancel(self.pointer.raw()) };
-        if [
-            Status::Ok as i32,
-            Status::Closed as i32,
-            Status::AlreadySettled as i32,
-        ]
-        .contains(&status)
-        {
-            Ok(())
-        } else {
-            check(status)
-        }
-    }
-    pub fn result_until(&self, deadline: Instant) -> Result<Arc<crate::ReplyBytes>> {
-        self.read_result(Some(deadline))
-    }
-
-    // The completion dispatcher already has a notification. It may have to
-    // join a concurrent reader publishing the reply, but must not poll the host.
-    pub fn notified_result(&self) -> Result<Arc<crate::ReplyBytes>> {
-        self.read_result(None)
-    }
-
-    fn read_result(&self, deadline: Option<Instant>) -> Result<Arc<crate::ReplyBytes>> {
-        let mut state = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match &*state {
-                ResultState::Ready(value) => return value.clone(),
-                ResultState::Idle => {
-                    *state = ResultState::Reading;
-                    break;
-                }
-                ResultState::Reading => {
-                    state = if let Some(end) = deadline {
-                        let remaining = end.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(Error {
-                                status: Status::Pending as i32,
-                                message: String::new(),
-                            });
-                        }
-                        self.changed
-                            .wait_timeout(state, remaining)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0
-                    } else {
-                        self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
-                    };
-                }
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<T, Error>
+    where
+        T: Clone,
+    {
+        if self.result.get().is_none() {
+            let start = Instant::now();
+            let guard = self.listeners.lock().unwrap();
+            let waiting = |_: &mut Vec<Notice>| self.result.get().is_none();
+            match timeout {
+                Some(duration) => drop(
+                    self.ready
+                        .wait_timeout_while(
+                            guard,
+                            duration.saturating_sub(start.elapsed()),
+                            waiting,
+                        )
+                        .unwrap(),
+                ),
+                None => drop(self.ready.wait_while(guard, waiting).unwrap()),
             }
         }
-        drop(state);
-        let timeout = deadline.map_or(0, |end| {
-            end.saturating_duration_since(Instant::now())
-                .as_nanos()
-                .min(u64::MAX as u128) as u64
-        });
-        let value =
-            binary_reply(|out| unsafe { ffi::nr_operation_wait(self.pointer.raw(), timeout, out) })
-                .map(|r| Arc::new(r.1));
-        let mut state = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(&value, Err(error) if error.status == Status::Pending as i32) {
-            *state = ResultState::Idle;
-            self.changed.notify_one();
-        } else {
-            *state = ResultState::Ready(value.clone());
-            self.changed.notify_all();
-        }
-        value
+        self.result.get().cloned().unwrap_or(Err(Error::Timeout))
     }
 }
-impl Drop for Operation {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::nr_operation_cancel(self.pointer.raw());
-            ffi::nr_operation_destroy(self.pointer.raw());
+
+fn notify(listener: Notice) {
+    // A client notification must never unwind the owner or the shared clock.
+    let _ = crate::overrides::callback(listener);
+}
+
+pub struct Operation<T = String> {
+    pub(crate) id: u64,
+    pub(crate) state: Weak<Mutex<State>>,
+    pub(crate) slot: Arc<Slot<T>>,
+}
+impl<T> Operation<T> {
+    /// Opaque submission identity, local to this owner.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn is_ready(&self) -> bool {
+        self.slot.result.get().is_some()
+    }
+    pub fn cancel(&self) {
+        self.abort(Error::Closed);
+    }
+    pub(crate) fn abort(&self, error: Error) {
+        if let Some(state) = self.state.upgrade() {
+            State::abort(&state, self.id, error);
         }
+    }
+    /// The listener must only schedule work, never block or enter the engine.
+    pub fn subscribe(&self, listener: impl FnOnce() + Send + 'static) {
+        let mut pending = self.slot.listeners.lock().unwrap();
+        if self.is_ready() {
+            drop(pending);
+            notify(Box::new(listener));
+        } else {
+            pending.push(Box::new(listener));
+        }
+    }
+    pub fn result(&self, timeout: Option<Duration>) -> Result<T, Error>
+    where
+        T: Clone,
+    {
+        if crate::in_callback() {
+            return Err(Error::Failed("Cannot wait from an owner callback".into()));
+        }
+        self.slot.wait(timeout)
     }
 }

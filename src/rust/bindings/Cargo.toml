@@ -1,0 +1,15 @@
+[package]
+name = "pyv8c-bindings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+anyhow = "1"
+pyv8c-idl = { path = "../idl" }
+pyv8c-web = { path = "../web" }
+sha2 = "0.10"
+serde_json = "1"

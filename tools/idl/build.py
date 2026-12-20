@@ -31,7 +31,7 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        help="Package path",
+        help="Definition ZIP, default: <work-dir>/definitions.zip",
     )
     parser.add_argument(
         "--check",
@@ -39,7 +39,6 @@ def main() -> int:
         help="Rebuild intermediates and compare without writing the ZIP",
     )
     args = parser.parse_args()
-    args.output = args.output or ROOT / "idls" / f"{args.chromium_version}.zip"
     if args.chromium_version != DEFAULT_CHROMIUM_VERSION and not args.chromium_out:
         parser.error("provide --chromium-out for a different Chromium version")
     args.work_dir = args.work_dir or (
@@ -47,6 +46,7 @@ def main() -> int:
         if args.chromium_version == DEFAULT_CHROMIUM_VERSION
         else ROOT / "build" / f"idl-{args.chromium_version}"
     )
+    args.output = args.output or args.work_dir / "definitions.zip"
     out = args.chromium_out or args.chromium_root / "out/Idl154Fresh"
     schema = args.work_dir / "schema-v2.json"
     normalized = args.work_dir / "normalized"

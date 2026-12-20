@@ -3,11 +3,11 @@
 import argparse
 import hashlib
 import json
-import subprocess
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+from tools.idl._rust import run
 from tools.idl.package import load, runtime_package
 
 
@@ -93,26 +93,10 @@ def main():
         args.raw_output.write_text(
             json.dumps([window, worker], ensure_ascii=False), encoding="utf-8"
         )
-    packed = subprocess.check_output(
-        [
-            "cargo",
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            "pyv8c-idl",
-            "--example",
-            "inspect",
-            "--",
-            args.idl.resolve(),
-            "--compact",
-        ],
-        cwd=Path(__file__).resolve().parents[2],
-        input=json.dumps(environment, allow_nan=False).encode(),
-    )
+    packed = run("inspect", args.idl, "--compact", data=environment)
     output.parent.mkdir(parents=True, exist_ok=True)
     args.runtime.parent.mkdir(parents=True, exist_ok=True)
-    args.runtime.write_bytes(runtime_package(args.idl, json.loads(packed)))
+    args.runtime.write_bytes(runtime_package(args.idl, packed))
     output.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     print(output, info["product"], [(r["name"], len(r["interfaces"])) for r in (window, worker)])
 

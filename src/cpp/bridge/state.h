@@ -1,0 +1,47 @@
+#pragma once
+#include "bridge.h"
+#include "bridge/bindings.h"
+#include <v8.h>
+#include <span>
+#include <memory>
+#include <unordered_map>
+
+namespace pyv8c::bridge {
+using Info = v8::FunctionCallbackInfo<v8::Value>;
+struct State {
+  explicit State(v8::Isolate*, std::span<const std::uint8_t>);
+  ~State();
+  v8::Isolate* const vm;
+  View view{};
+  Session* session;
+  static constexpr int kState = 1, kBrands = 2;
+  v8::Local<v8::Context> Install(v8::MicrotaskQueue*);
+  v8::Local<v8::String> Text(Id offset) const {
+    return v8::String::NewFromUtf8(vm, view.strings + offset, v8::NewStringType::kInternalized)
+        .ToLocalChecked();
+  }
+  std::span<const Member> Members(const Interface& type) const {
+    return {view.members + type.first, type.count};
+  }
+  static void Call(const Info&);
+  void Invoke(Id, const Info&);
+  void Service(Id, const Info&);
+  struct Override {
+    std::string fixed;
+    Bindings::Fn callback;
+    void* data;
+  };
+  std::unordered_map<Id, Override> overrides;
+  void InvokeOverride(Id, const Override&, const Info&);
+  std::uint64_t Unwrap(v8::Local<v8::Object>);
+  void Bind(v8::Local<v8::Object>, std::uint64_t);
+  v8::Local<v8::Object> Lookup(std::uint64_t);
+  v8::Local<v8::Object> Wrap(v8::Local<v8::Context>, Id, std::uint64_t);
+  struct Wrapper {
+    State* owner;
+    std::uint64_t id;
+    v8::Global<v8::Object> handle;
+  };
+  std::unordered_map<std::uint64_t, std::unique_ptr<Wrapper>> wrappers;
+};
+}  // namespace pyv8c::bridge

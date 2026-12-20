@@ -1,8 +1,10 @@
 //! Only the definition archive is consumed here. No Realm selection or environment.
+use crate::signature::{Auxiliary, Dictionary};
 use anyhow::{Context, Result, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 const PATHS: [&str; 3] = ["manifest.json", "definitions.json", "exposure.json"];
 
@@ -22,7 +24,7 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Document {
     interfaces: Vec<crate::definition::Definition>,
-    definitions: Vec<IgnoredAny>,
+    definitions: Vec<Auxiliary>,
     iterators: std::collections::BTreeMap<String, Vec<crate::definition::Property>>,
 }
 #[derive(Deserialize)]
@@ -43,7 +45,8 @@ pub struct IdlPackage {
     pub(crate) digest: [u8; 32],
 
     pub(crate) interfaces: Vec<crate::definition::Definition>,
-    definitions: usize,
+    pub auxiliary: BTreeMap<String, Auxiliary>,
+    pub iterators: BTreeMap<String, Vec<crate::definition::Property>>,
 }
 
 pub(crate) fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
@@ -200,13 +203,27 @@ impl IdlPackage {
                 "invalid source digest"
             );
         }
+        let mut auxiliary = BTreeMap::new();
+        for item in d.definitions {
+            if let Auxiliary::CallbackFunction { signatures, .. } = &item {
+                for signature in signatures {
+                    signature.validate(true)?;
+                }
+            }
+            let name = item.name().to_owned();
+            ensure!(
+                auxiliary.insert(name, item).is_none(),
+                "duplicate IDL definition"
+            );
+        }
         Ok(Self {
             exposure,
             chromium: src.chromium_version,
             digest: digest.into(),
 
             interfaces: d.interfaces,
-            definitions: m.definitions,
+            auxiliary,
+            iterators: d.iterators,
         })
     }
     pub fn exposure(&self) -> Result<crate::Exposure> {
@@ -224,12 +241,18 @@ impl IdlPackage {
         self.interfaces.len()
     }
     pub fn definition_count(&self) -> usize {
-        self.definitions
+        self.auxiliary.len()
+    }
+    pub fn dictionary(&self, name: &str) -> Option<&Dictionary> {
+        match self.auxiliary.get(name)? {
+            Auxiliary::Dictionary(dict) => Some(dict),
+            _ => None,
+        }
     }
 }
 
 impl IdlPackage {
-    pub(crate) fn definitions(
+    pub fn definitions(
         &self,
     ) -> Result<std::collections::BTreeMap<&str, &crate::definition::Definition>> {
         let map: std::collections::BTreeMap<_, _> = self

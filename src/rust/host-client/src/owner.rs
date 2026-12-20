@@ -1,0 +1,546 @@
+//! One page owner. The active interrupt is published and retired under the
+//! same lock as submission/close. Never hold that lock across V8 or I/O.
+use crate::{
+    Override,
+    engine::{Interrupt, Session},
+    in_callback,
+    operation::{Operation, Slot},
+    platform::{Clock, Watch},
+};
+#[cfg(feature = "navigation")]
+use pyv8c_core::{Cancel, Document, Request, Response, Session as Network};
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone)]
+pub enum Error {
+    Closed,
+    StaleDocument,
+    Timeout,
+    Failed(String),
+}
+type Reply = Result<String, Error>;
+type Shared = Arc<Mutex<State>>;
+struct Job {
+    id: u64,
+    work: Work,
+    deadline: Option<Instant>,
+}
+enum Work {
+    Script(String),
+    Diagnostics(bool),
+    #[cfg(feature = "navigation")]
+    Commit(Box<Document>, Cancel),
+    #[cfg(feature = "navigation")]
+    Replace,
+}
+struct Waiting {
+    slot: Arc<Slot<String>>,
+    _watch: Option<Watch>,
+}
+#[cfg(feature = "navigation")]
+struct RequestTicket {
+    cancel: Cancel,
+    deadline: Instant,
+    slot: Arc<Slot<Response>>,
+}
+#[cfg(feature = "navigation")]
+impl RequestTicket {
+    fn finish(self, result: Result<Response, Error>) {
+        self.slot.complete(if Instant::now() >= self.deadline {
+            Err(Error::Timeout)
+        } else {
+            result
+        });
+    }
+    fn retire(requests: HashMap<u64, Self>, error: Error) {
+        // Stop every transport before notifying even the first subscriber.
+        for request in requests.values() {
+            request.cancel.cancel();
+        }
+        for request in requests.into_values() {
+            request.finish(Err(error.clone()));
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct State {
+    pending: Option<mpsc::Sender<Job>>,
+    active: Option<(u64, Interrupt)>,
+    next: u64,
+    jobs: HashMap<u64, Waiting>,
+    #[cfg(feature = "navigation")]
+    navigation: Option<(u64, Cancel)>,
+    #[cfg(feature = "navigation")]
+    requests: HashMap<u64, RequestTicket>,
+    #[cfg(feature = "navigation")]
+    generation: u64,
+}
+impl State {
+    #[cfg(feature = "navigation")]
+    fn committed(shared: &Shared) -> u64 {
+        // Only a successful engine commit retires the previous document.
+        // A request either wins the race to deliver, or is removed here.
+        let mut state = shared.lock().unwrap();
+        state.generation += 1;
+        let generation = state.generation;
+        let stale = std::mem::take(&mut state.requests);
+        drop(state);
+        RequestTicket::retire(stale, Error::StaleDocument);
+        generation
+    }
+    fn ticket(&mut self) -> Result<u64, Error> {
+        if in_callback() {
+            return Err(Error::Failed(
+                "Cannot synchronously reenter an owner callback".into(),
+            ));
+        }
+        if self.pending.is_none() {
+            return Err(Error::Closed);
+        }
+        self.next = self.next.checked_add(1).ok_or(Error::Closed)?;
+        Ok(self.next)
+    }
+    fn interrupt(&self, ticket: u64) {
+        if let Some((id, engine)) = &self.active
+            && *id == ticket
+        {
+            engine.terminate();
+        }
+    }
+    #[cfg(feature = "navigation")]
+    fn cancel_navigation(&mut self) -> Option<Waiting> {
+        let (ticket, cancel) = self.navigation.take()?;
+        cancel.cancel();
+        self.interrupt(ticket);
+        self.jobs.remove(&ticket)
+    }
+    #[cfg(feature = "navigation")]
+    fn current(&self, id: u64) -> bool {
+        self.navigation
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+    }
+    pub(crate) fn abort(shared: &Shared, id: u64, error: Error) {
+        let mut state = shared.lock().unwrap();
+        #[cfg(feature = "navigation")]
+        if let Some(ticket) = state.requests.remove(&id) {
+            drop(state);
+            ticket.cancel.cancel();
+            return ticket.finish(Err(error));
+        }
+        #[cfg(feature = "navigation")]
+        if state.current(id) {
+            let pending = state.cancel_navigation();
+            drop(state);
+            if let Some(waiting) = pending {
+                waiting.slot.complete(Err(error));
+            }
+            return;
+        }
+        if let Some(pending) = state.jobs.remove(&id) {
+            state.interrupt(id);
+            drop(state);
+            pending.slot.complete(Err(error));
+        }
+    }
+    fn stop(shared: &Shared) {
+        let mut state = shared.lock().unwrap();
+        if state.pending.take().is_none() {
+            return;
+        }
+        #[cfg(feature = "navigation")]
+        if let Some((_, cancel)) = state.navigation.take() {
+            cancel.cancel();
+        }
+        if let Some((_, engine)) = &state.active {
+            engine.terminate();
+        }
+        let jobs = std::mem::take(&mut state.jobs);
+        #[cfg(feature = "navigation")]
+        let requests = std::mem::take(&mut state.requests);
+        drop(state);
+        #[cfg(feature = "navigation")]
+        RequestTicket::retire(requests, Error::Closed);
+        for waiting in jobs.into_values() {
+            waiting.slot.complete(Err(Error::Closed));
+        }
+    }
+}
+
+// Declared before the engine session: drop order ensures the signal follows
+// destruction of all V8 handles, even if the worker unwinds.
+struct Finished(Arc<Slot<()>>);
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.complete(Ok(()));
+    }
+}
+
+pub struct Owner {
+    state: Shared,
+    thread: Mutex<Result<Option<JoinHandle<()>>, String>>,
+    stopped: Arc<Slot<()>>,
+    clock: Clock,
+}
+impl Owner {
+    pub fn start(
+        idl: Arc<[u8]>,
+        environment: Option<CString>,
+        overrides: Vec<Override>,
+    ) -> Result<Self, String> {
+        if in_callback() {
+            return Err("Cannot start a page from an owner callback".into());
+        }
+        let clock = Clock::get()?;
+        let stopped = Slot::new();
+        let signal = stopped.clone();
+        let (send, receive) = mpsc::channel::<Job>();
+        let state = Arc::new(Mutex::new(State {
+            pending: Some(send),
+            #[cfg(feature = "navigation")]
+            generation: 1,
+            ..State::default()
+        }));
+        let shared = Arc::clone(&state);
+        let (ready, result) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("pyv8c-page".into())
+            .spawn(move || {
+                let _done = Finished(signal);
+                let session = match Session::open(&idl, environment.as_deref(), overrides) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                #[cfg(feature = "navigation")]
+                if let Err(error) = session
+                    .commit(&Document::blank().snapshot())
+                    .and_then(|_| session.ready(2))
+                {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                for job in receive {
+                    {
+                        let mut state = shared.lock().unwrap();
+                        if state.pending.is_none() {
+                            break;
+                        }
+                        if !state.jobs.contains_key(&job.id) {
+                            continue;
+                        }
+                        if job.deadline.is_some_and(|end| end <= Instant::now()) {
+                            drop(state);
+                            State::abort(&shared, job.id, Error::Timeout);
+                            continue;
+                        }
+                        state.active = Some((job.id, session.interrupt()));
+                    }
+                    let outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
+                            Work::Script(source) => {
+                                session.evaluate(&source).map_err(Error::Failed)
+                            }
+                            Work::Diagnostics(reset) => {
+                                session.diagnostics(reset).map_err(Error::Failed)
+                            }
+                            #[cfg(feature = "navigation")]
+                            Work::Commit(document, cancel) => crate::navigation::commit(
+                                &session,
+                                *document,
+                                &cancel,
+                                job.deadline.unwrap(),
+                                || {
+                                    State::committed(&shared);
+                                },
+                            ),
+                            #[cfg(feature = "navigation")]
+                            Work::Replace => {
+                                session
+                                    .commit(&Document::blank().snapshot())
+                                    .map_err(Error::Failed)?;
+                                let old = shared.lock().unwrap().cancel_navigation();
+                                if let Some(old) = old {
+                                    old.slot.complete(Err(Error::Closed));
+                                }
+                                let generation = State::committed(&shared);
+                                session.ready(2).map_err(Error::Failed)?;
+                                Ok(generation.to_string())
+                            }
+                        }));
+                    let mut state = shared.lock().unwrap();
+                    state.active = None;
+                    session.reset();
+                    #[cfg(feature = "navigation")]
+                    if state.current(job.id) {
+                        state.navigation = None;
+                    }
+                    let waiting = state.jobs.remove(&job.id);
+                    drop(state);
+                    let Ok(result) = outcome else {
+                        State::stop(&shared);
+                        if let Some(waiting) = waiting {
+                            waiting
+                                .slot
+                                .complete(Err(Error::Failed("Page owner panicked".to_owned())));
+                        }
+                        break;
+                    };
+                    if let Some(waiting) = waiting {
+                        waiting.slot.complete(
+                            if job.deadline.is_some_and(|end| end <= Instant::now()) {
+                                Err(Error::Timeout)
+                            } else {
+                                result
+                            },
+                        );
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let owner = Self {
+            state,
+            thread: Mutex::new(Ok(Some(thread))),
+            clock,
+            stopped,
+        };
+        result.recv().map_err(|e| e.to_string())??;
+        Ok(owner)
+    }
+    pub fn evaluate(&self, source: String, deadline: Option<Instant>) -> Reply {
+        self.call(Work::Script(source), deadline)
+    }
+    pub fn submit(&self, source: String, deadline: Option<Instant>) -> Result<Operation, Error> {
+        self.enqueue(Work::Script(source), deadline, true)
+    }
+    pub fn diagnostics(&self, reset: bool) -> Reply {
+        self.call(Work::Diagnostics(reset), None)
+    }
+    #[cfg(feature = "navigation")]
+    pub fn replace_document(&self) -> Result<u64, Error> {
+        self.call(Work::Replace, None)?
+            .parse()
+            .map_err(|_| Error::Failed("Invalid document generation".to_owned()))
+    }
+    #[cfg(feature = "navigation")]
+    pub fn request(
+        &self,
+        net: &Network,
+        request: Request,
+        deadline: Instant,
+    ) -> Result<Response, Error> {
+        self.submit_request(net, request, deadline)?.result(None)
+    }
+    #[cfg(feature = "navigation")]
+    pub fn submit_request(
+        &self,
+        net: &Network,
+        request: Request,
+        deadline: Instant,
+    ) -> Result<Operation<Response>, Error> {
+        let cancel = Cancel::new();
+        let slot = Slot::new();
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            let id = state.ticket()?;
+            state.requests.insert(
+                id,
+                RequestTicket {
+                    cancel: cancel.clone(),
+                    deadline,
+                    slot: slot.clone(),
+                },
+            );
+            id
+        };
+        let weak = Arc::downgrade(&self.state);
+        let result = net.submit(request, deadline, cancel, move |result| {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let pending = shared.lock().unwrap().requests.remove(&id);
+            if let Some(ticket) = pending {
+                ticket.finish(result.map_err(|e| Error::Failed(e.to_string())));
+            }
+        });
+        if let Err(error) = result {
+            State::abort(&self.state, id, Error::Failed(error.to_string()));
+        }
+        Ok(Operation {
+            id,
+            state: Arc::downgrade(&self.state),
+            slot,
+        })
+    }
+    #[cfg(feature = "navigation")]
+    pub fn goto(&self, net: &Network, url: &str, deadline: Instant) -> Reply {
+        self.submit_navigation(net, url.to_owned(), deadline)?
+            .result(None)
+    }
+    #[cfg(feature = "navigation")]
+    pub fn submit_navigation(
+        &self,
+        net: &Network,
+        url: String,
+        deadline: Instant,
+    ) -> Result<Operation, Error> {
+        let cancel = Cancel::new();
+        let mut state = self.state.lock().unwrap();
+        let op = self.reserve(&mut state, Some(deadline))?;
+        let old = state.cancel_navigation();
+        let id = op.id;
+        state.navigation = Some((id, cancel.clone()));
+        drop(state);
+        if let Some(old) = old {
+            old.slot.complete(Err(Error::Closed));
+        }
+        // Network completion only enqueues a commit. All calls to the engine
+        // and their completion notifications remain on the owning thread.
+        let weak = Arc::downgrade(&self.state);
+        let token = cancel.clone();
+        let submission = Document::submit(net, url, deadline, cancel, move |result| {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let state = shared.lock().unwrap();
+            if !state.current(id) {
+                return;
+            }
+            let error = match result {
+                _ if Instant::now() >= deadline => Error::Timeout,
+                Err(error) => Error::Failed(error.to_string()),
+                Ok(document) => {
+                    let job = Job {
+                        id,
+                        work: Work::Commit(Box::new(document), token),
+                        deadline: Some(deadline),
+                    };
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|send| send.send(job).is_ok())
+                    {
+                        return;
+                    }
+                    Error::Closed
+                }
+            };
+            drop(state);
+            State::abort(&shared, id, error);
+        });
+        if let Err(error) = submission {
+            let cause = if Instant::now() >= deadline {
+                Error::Timeout
+            } else {
+                Error::Failed(error.to_string())
+            };
+            op.abort(cause);
+        }
+        Ok(op)
+    }
+    fn call(&self, work: Work, deadline: Option<Instant>) -> Reply {
+        let operation = self.enqueue(work, deadline, false)?;
+        let result =
+            operation.result(deadline.map(|end| end.saturating_duration_since(Instant::now())));
+        if matches!(result, Err(Error::Timeout)) {
+            operation.abort(Error::Timeout);
+        }
+        result
+    }
+    fn enqueue(
+        &self,
+        work: Work,
+        deadline: Option<Instant>,
+        watch: bool,
+    ) -> Result<Operation, Error> {
+        let mut state = self.state.lock().unwrap();
+        let op = self.reserve(&mut state, deadline.filter(|_| watch))?;
+        let job = Job {
+            id: op.id,
+            work,
+            deadline,
+        };
+        let sent = state
+            .pending
+            .as_ref()
+            .is_some_and(|send| send.send(job).is_ok());
+        drop(state);
+        if !sent {
+            op.cancel();
+            return Err(Error::Closed);
+        }
+        Ok(op)
+    }
+    fn reserve(&self, state: &mut State, deadline: Option<Instant>) -> Result<Operation, Error> {
+        let id = state.ticket()?;
+        let timer = if let Some(end) = deadline {
+            let weak = Arc::downgrade(&self.state);
+            let key = (end, weak.as_ptr() as usize, id);
+            Some(
+                self.clock
+                    .watch(key, move || {
+                        if let Some(shared) = weak.upgrade() {
+                            State::abort(&shared, id, Error::Timeout);
+                        }
+                    })
+                    .ok_or(Error::Closed)?,
+            )
+        } else {
+            None
+        };
+        let slot = Slot::new();
+        state.jobs.insert(
+            id,
+            Waiting {
+                slot: slot.clone(),
+                _watch: timer,
+            },
+        );
+        Ok(Operation {
+            id,
+            state: Arc::downgrade(&self.state),
+            slot,
+        })
+    }
+    pub fn request_close(&self) {
+        State::stop(&self.state);
+    }
+    pub fn close(&self) -> Result<(), String> {
+        if in_callback() {
+            return Err("Cannot join an owner from its callback".into());
+        }
+        self.request_close();
+        self.stopped
+            .wait(Some(Duration::from_secs(5)))
+            .map_err(|_| {
+                "Page owner has not stopped; a host callback may still be running".to_string()
+            })?;
+        let mut handle = self.thread.lock().unwrap();
+        if let Ok(worker) = &mut *handle
+            && let Some(worker) = worker.take()
+            && worker.join().is_err()
+        {
+            *handle = Err("Page owner panicked".into());
+        }
+        handle.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.request_close();
+        if !in_callback() {
+            let _ = self.close();
+        }
+    }
+}

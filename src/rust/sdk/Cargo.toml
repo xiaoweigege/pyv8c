@@ -1,0 +1,16 @@
+[package]
+name = "pyv8c-sdk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "pyv8c_runtime"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyv8c-host-client = { path = "../host-client", features = ["navigation"] }
+pyv8c-core = { path = "../core" }
+anyhow = "1"
+serde_json = "1"
+serde = "1"

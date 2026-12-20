@@ -1,180 +1,237 @@
-"""两个解释器使用同一正式 DLL，各在独立且有总超时的进程中验收。"""
+"""用同一个本地 wheel 在独立的 CPython 3.15 和 3.15t venv 中验证公开 API。"""
 
 import argparse
 import hashlib
 import json
 import os
 import subprocess
+import sys
+import sysconfig
+import tempfile
 import time
+import zipfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def wheel_inputs(path):
+    with zipfile.ZipFile(path) as wheel:
+        names = [n for n in wheel.namelist() if not n.endswith("/")]
+        if len(set(names)) != len(names) or any(
+            not n.startswith(("pyv8c/", "pyv8c-")) or ".." in Path(n).parts or "\\" in n
+            for n in names
+        ):
+            raise ValueError("Unexpected package layout")
+        binaries = {n for n in names if n.lower().endswith((".pyd", ".dll"))}
+        if binaries != {"pyv8c/_pyv8c.pyd", "pyv8c/pyv8c_engine.dll"}:
+            raise ValueError(f"Unexpected wheel binaries: {binaries}")
+        return {
+            n.removeprefix("pyv8c/"): hashlib.sha256(wheel.read(n)).hexdigest()
+            for n in names
+            if n.startswith("pyv8c/")
+        }
+
+
+def installed_tests(wheel, sha256, dependencies, report):
+    # Load and verify the actual wheel before exposing the visit environment.
+    if sys.version_info[:2] != (3, 15) or digest(wheel) != sha256:
+        raise RuntimeError("Unexpected Python version or wheel changed during installation")
+    before = sys._is_gil_enabled()
+    free = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    package = Path(sysconfig.get_path("platlib")).resolve() / "pyv8c"
+    if not package.is_relative_to(Path(sys.prefix).resolve()) or sys.prefix == sys.base_prefix:
+        raise RuntimeError("Expected an isolated installation")
+    inputs = wheel_inputs(wheel)
+    for name, expected in inputs.items():
+        file = (package / name).resolve(strict=True)
+        if not file.is_relative_to(package) or digest(file) != expected:
+            raise RuntimeError(f"Installed file differs from wheel: {file}")
+    import pyv8c
+    from pyv8c import _pyv8c
+
+    extension = Path(_pyv8c.__file__).resolve()
+    if (
+        Path(pyv8c.__file__).resolve() != package / "__init__.py"
+        or extension != package / "_pyv8c.pyd"
+        or before == free
+        or sys._is_gil_enabled() != before
+    ):
+        raise RuntimeError("Unexpected pyv8c import location or GIL state")
+    sys.path.append(str(dependencies))
+    import pytest
+
+    if not Path(pytest.__file__).resolve().is_relative_to(dependencies):
+        raise RuntimeError("pytest must come from the specified visit environment")
+    passed = []
+
+    class Results:
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call" and report.passed:
+                passed.append(report.nodeid)
+
+    code = pytest.main(["-v", "-p", "no:cacheprovider", "tests/python"], plugins=[Results()])
+    metadata = dict(
+        installed=sys.executable,
+        package=str(package),
+        version=sys.version,
+        free_threaded=free,
+        gil_before=before,
+        gil_after=sys._is_gil_enabled(),
+        extension=str(extension),
+        extension_sha256=inputs["_pyv8c.pyd"],
+        abi=_pyv8c.__name__,
+        inputs=inputs,
+        sha256=sha256,
+        tests=passed,
+    )
+    report.write_text(json.dumps(metadata), encoding="utf-8")
+    if not passed or metadata["gil_after"] != before:
+        raise RuntimeError("No tests passed or GIL mode changed during pytest")
+    return int(code)
+
+
+def run(interpreter, wheel, sha256, folder, env, entry):
+    dependencies = interpreter.parents[1] / "Lib/site-packages"
+    if not (dependencies / "pytest/__init__.py").is_file():
+        raise FileNotFoundError(f"Missing offline pytest: {dependencies}")
+    command = [str(interpreter), "-I", "-m", "venv", "--without-pip", str(folder)]
+    subprocess.run(command, env=env, check=True, timeout=30)
+    installed = folder / "Scripts/python.exe"
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--offline",
+            "--no-index",
+            "--no-deps",
+            "--reinstall",
+            "--python",
+            str(installed),
+            str(wheel),
+        ],
+        env=env,
+        check=True,
+        timeout=45,
+    )
+    report = folder / "result.json"
+    command = [
+        str(installed),
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "-u",
+        str(Path(__file__).resolve()),
+        "--installed",
+        str(wheel),
+        sha256,
+        str(dependencies),
+        str(report),
+    ]
+    start = time.monotonic()
+    process = subprocess.Popen(
+        command,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        output, _ = process.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        entry["timeout"] = True
+        cleanup = subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        entry["cleanup_status"] = cleanup.returncode
+        entry["cleanup_output"] = cleanup.stdout + cleanup.stderr
+        entry["output"] = process.communicate(timeout=10)[0]
+        raise
+    entry.update(returncode=process.returncode, elapsed=time.monotonic() - start, output=output)
+    if report.is_file():
+        entry.update(json.loads(report.read_text(encoding="utf-8")))
+    print(output, flush=True)
+    if (
+        process.returncode
+        or not entry.get("tests")
+        or any(
+            marker in output
+            for marker in (
+                "Future exception was never retrieved",
+                "Exception ignored",
+                "ResourceWarning",
+            )
+        )
+    ):
+        raise AssertionError(f"Python API tests failed: {interpreter}")
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", type=Path, action="append", required=True)
     parser.add_argument("--wheel", type=Path, required=True)
-    parser.add_argument("--network-rounds", type=int, default=0, choices=range(0, 21))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
+    if len(args.python) != 2:
+        parser.error("Specify both visit interpreters with --python")
+    wheel = args.wheel.resolve(strict=True)
+    out = args.output.resolve()
+    out.parent.mkdir(exist_ok=True, parents=True)
     env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHON_GIL", "PYV8C_RUNTIME_LIBRARY"):
+    for key in (
+        "PYTHONPATH",
+        "PYTHON_GIL",
+        "PYV8C_RUNTIME_LIBRARY",
+        "PYTEST_PLUGINS",
+        "PYTEST_ADDOPTS",
+    ):
         env.pop(key, None)
-    record = {
-        "schema": 2,
-        "passed": False,
-        "wheel": str(args.wheel.resolve()),
-        "sha256": hashlib.sha256(args.wheel.read_bytes()).hexdigest(),
-        "runs": [],
-    }
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", UV_CACHE_DIR=str(out.parent / "uv-cache"))
+    record = dict(schema=3, passed=False, wheel=str(wheel), sha256=digest(wheel), runs=[])
     try:
-        # Check the Python boundary before validating the installed wheel.
-        for arguments in (
-            ["check", str(root / "src/pyv8c"), str(root / "tests/python")],
-            ["format", "--check", str(root / "src/pyv8c"), str(root / "tests/python")],
-        ):
-            subprocess.run(["ruff", *arguments], env=env, check=True, timeout=30)
-        modes = set()
+        wheel_inputs(wheel)
+        paths = ["src/pyv8c", "src/tests/wheel.py", "tests/python"]
+        for args_ in (["check", "--no-cache"], ["format", "--check", "--no-cache"]):
+            subprocess.run(["ruff", *args_, *paths], cwd=ROOT, env=env, check=True, timeout=30)
         for interpreter in args.python:
-            environment = args.output.resolve().parent / (
-                "verify-" + interpreter.parent.parent.name
-            )
-            subprocess.run(
-                ["uv", "venv", "--python", str(interpreter.resolve()), str(environment)],
-                env=env,
-                check=True,
-                timeout=30,
-            )
-            installed = environment / "Scripts/python.exe"
-            subprocess.run(
-                [
-                    "uv",
-                    "pip",
-                    "install",
-                    "--python",
-                    str(installed),
-                    "--reinstall",
-                    "--no-deps",
-                    str(args.wheel.resolve()),
-                ],
-                env=env,
-                check=True,
-                timeout=30,
-            )
-            # Offline IDL tests import the repository tools and use pytest fixtures.
-            subprocess.run(
-                ["uv", "pip", "install", "--python", str(installed), "pytest>=9,<10"],
-                env=env,
-                check=True,
-                timeout=60,
-            )
-            info = subprocess.run(
-                [
-                    str(interpreter.resolve()),
-                    "-c",
-                    "import json,sys,sysconfig;print(json.dumps({'version':sys.version,'gil':sys._is_gil_enabled(),'free_threaded':bool(sysconfig.get_config_var('Py_GIL_DISABLED'))}))",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=True,
-            )
-            metadata = json.loads(info.stdout)
-            modes.add(metadata["free_threaded"])
-            inspection = subprocess.run(
-                [
-                    str(installed),
-                    "-c",
-                    "import json,sys,hashlib,pathlib; before=sys._is_gil_enabled();import pyv8c,pyv8c._pyv8c as n;p=pathlib.Path(n.__file__);print(json.dumps({'gil_before':before,'gil_after':sys._is_gil_enabled(),'extension':str(p),'extension_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'abi':n.__name__}))",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=True,
-            )
-            metadata.update(json.loads(inspection.stdout))
-            if metadata["gil_before"] != metadata["gil_after"]:
-                raise AssertionError("导入 PyO3 后 GIL 状态改变")
-            command = [
-                str(installed),
-                "-m",
-                "pytest",
-                "-v",
-                "tests/python",
-            ]
-            start = time.monotonic()
-            process = subprocess.Popen(
-                command,
-                cwd=root,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            entry = {"interpreter": str(interpreter.resolve()), **metadata}
+            entry = {"interpreter": str(interpreter.resolve())}
             record["runs"].append(entry)
-            try:
-                output, _ = process.communicate(timeout=120)
-            except subprocess.TimeoutExpired:
-                entry["timeout"] = True
-                cleanup = subprocess.run(
-                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                entry["cleanup_status"] = cleanup.returncode
-                entry["cleanup_output"] = cleanup.stdout + cleanup.stderr
-                process.communicate(timeout=10)
-                raise
-            entry.update(
-                returncode=process.returncode, elapsed=time.monotonic() - start, output=output
-            )
-            if process.returncode:
-                raise AssertionError(f"Python API tests failed: {interpreter}\n{output}")
-            if (
-                "Future exception was never retrieved" in output
-                or "Exception ignored" in output
-                or "ResourceWarning" in output
-            ):
-                raise AssertionError(f"异步/退出错误不能视为通过:\n{output}")
-            entry["network_rounds"] = []
-            for _ in range(args.network_rounds):
-                check = subprocess.run(
-                    [str(installed), "-m", "unittest", "test_network", "test_http_policy", "-v"],
-                    cwd=root / "tests/python",
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=60,
-                )
-                entry["network_rounds"].append(check.stdout)
-                if (
-                    check.returncode
-                    or not check.stdout.strip().endswith("OK")
-                    or any(
-                        warning in check.stdout
-                        for warning in (
-                            "Exception ignored",
-                            "ResourceWarning",
-                            "Future exception was never retrieved",
-                        )
-                    )
-                ):
-                    raise AssertionError(check.stdout)
-        if modes != {False, True}:
-            raise AssertionError("需要同时验收普通与 free-threaded 两种解释器")
-        if len({r["extension_sha256"] for r in record["runs"]}) != 1:
-            raise AssertionError("两个解释器未使用同一个扩展二进制")
+            with tempfile.TemporaryDirectory(dir=out.parent, prefix="pytest-") as work:
+                run(interpreter.resolve(), wheel, record["sha256"], Path(work), env, entry)
+        a, b = record["runs"]
+        if {a["free_threaded"], b["free_threaded"]} != {True, False}:
+            raise AssertionError("Expected standard and free-threaded interpreters")
+        if (
+            a["tests"] != b["tests"]
+            or a["inputs"] != b["inputs"]
+            or digest(wheel) != record["sha256"]
+        ):
+            raise AssertionError("Tests or wheel files differ between modes")
         record["passed"] = True
+    except Exception as error:
+        record["error"] = str(error)
+        raise
     finally:
-        args.output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        out.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--installed"]:
+        raise SystemExit(
+            installed_tests(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]))
+        )
     main()

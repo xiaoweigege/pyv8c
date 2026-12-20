@@ -1,20 +1,18 @@
-mod completion;
-pub mod error;
-mod ffi;
-mod group;
-mod handle;
-mod host;
-pub mod network;
+//! Host-side Rust client for the native engine. The final executable or
+//! extension links the matching SDK; this crate does not import Python.
+mod engine;
+mod idl;
+pub use idl::Idl;
+#[cfg(feature = "navigation")]
+mod navigation;
 mod operation;
-pub mod protocol;
-mod reply;
-pub use completion::CompletionQueue;
-pub use ffi::ExtensionResult;
-pub use group::ExecutionGroup;
-pub use host::{Host, PageEntry, initialize, shutdown};
-pub use operation::Operation;
-mod config;
-pub use config::{BrowserConfig, Environment};
+mod overrides;
+mod owner;
+mod platform;
 
-pub use reply::ReplyBytes;
-use reply::{binary_reply, reply, string};
+pub use operation::Operation;
+pub use overrides::{Override, in_callback};
+pub use owner::{Error, Owner};
+pub use platform::{initialize, shutdown};
+#[cfg(feature = "navigation")]
+pub use pyv8c_core::Session as Network;

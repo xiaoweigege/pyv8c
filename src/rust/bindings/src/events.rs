@@ -1,0 +1,411 @@
+//! Effect adapters own no V8 values: callbacks and wrapper associations stay in V8.
+#[path = "collections.rs"]
+mod collections;
+use pyv8c_web::events::Dispatch;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct Effects {
+    next_callback: u64,
+    dispatches: HashMap<u64, Dispatch>,
+    values: collections::Values,
+}
+
+impl Effects {
+    pub(crate) fn release(&mut self, id: u64) {
+        self.dispatches.remove(&id);
+        self.values.cancel(id);
+    }
+}
+
+pub(crate) fn supports(interface: &str, key: &str) -> bool {
+    matches!(
+        (interface, key),
+        (
+            "EventTarget",
+            "constructor" | "addEventListener" | "removeEventListener" | "dispatchEvent"
+        ) | (
+            "Event",
+            "constructor"
+                | "type"
+                | "bubbles"
+                | "cancelable"
+                | "composed"
+                | "target"
+                | "currentTarget"
+                | "eventPhase"
+                | "isTrusted"
+                | "defaultPrevented"
+                | "cancelBubble"
+                | "preventDefault"
+                | "stopPropagation"
+                | "stopImmediatePropagation"
+                | "returnValue"
+                | "srcElement"
+                | "composedPath"
+        ) | ("Window", "queueMicrotask")
+            | ("Blob", "constructor" | "text" | "size")
+            | (
+                "URLSearchParams",
+                "constructor"
+                    | "append"
+                    | "delete"
+                    | "size"
+                    | "toString"
+                    | "entries"
+                    | "keys"
+                    | "values"
+            )
+    )
+}
+
+use crate::call::Session;
+use pyv8c_web::events::{self, Listener};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    slice,
+};
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum Input {
+    Empty = 1,
+    TextOptions,
+    CallbackOptions,
+    Wrapped,
+    Function,
+    OptionalText,
+    Strings,
+    Parts,
+}
+
+#[repr(C)]
+struct Spec {
+    input: Input,
+    required: u32,
+    options: *const u8,
+}
+#[repr(C)]
+struct Args {
+    receiver: u64,
+    argument: u64,
+    callback: u64,
+    text: *const u16,
+    length: usize,
+    bits: u32,
+    present: u32,
+}
+#[repr(u32)]
+#[derive(Default)]
+enum Kind {
+    #[default]
+    Undefined,
+    Boolean,
+    Integer,
+    Text,
+    Bind,
+    Retain,
+    Release,
+    Associate,
+    Invoke,
+    Reference,
+    Sequence,
+    InvalidState,
+    Enqueue,
+    Iterator,
+    Deferred,
+}
+#[repr(C)]
+#[derive(Default)]
+struct Output {
+    kind: Kind,
+    release: u32,
+    value: u64,
+    text: *const u16,
+    length: usize,
+}
+const _: () =
+    assert!(size_of::<Spec>() == 16 && size_of::<Args>() == 48 && size_of::<Output>() == 32);
+
+impl Output {
+    fn new(kind: Kind, value: u64) -> Self {
+        Self {
+            kind,
+            value,
+            ..Default::default()
+        }
+    }
+    fn boolean(value: bool) -> Self {
+        Self::new(Kind::Boolean, value.into())
+    }
+}
+
+fn operation(session: &Session, slot: u32) -> Option<(&str, &str)> {
+    let slot = session.plan.slots.get(slot as usize)?;
+    let owner = session.plan.interfaces.get(slot.owner as usize)?;
+    let interface = session.name(owner.name);
+    let key = session.name(slot.member);
+    supports(interface, key).then_some((interface, key))
+}
+
+fn spec(session: &Session, slot: u32, id: u64, global: bool) -> Option<Spec> {
+    use Input::*;
+    let (owner, key) = operation(session, slot)?;
+    if key != "constructor"
+        && !(global && owner == "Window")
+        && !session
+            .objects
+            .get(&id)
+            .is_some_and(|obj| obj.supports(owner))
+    {
+        return None;
+    }
+    let (input, required, options) = match (owner, key) {
+        ("Event", "constructor") => (TextOptions, 1, &b"bubbles\0cancelable\0composed\0\0"[..]),
+        ("Blob", "constructor") => (Parts, 0, &b"\0"[..]),
+        ("URLSearchParams", "constructor") => (OptionalText, 0, &b"\0"[..]),
+        ("URLSearchParams", "append") => (Strings, 2, &b"\0"[..]),
+        ("URLSearchParams", "delete") => (Strings, 1, &b"\0"[..]),
+        (_, "addEventListener") => (CallbackOptions, 2, &b"capture\0once\0passive\0\0"[..]),
+        (_, "removeEventListener") => (CallbackOptions, 2, &b"capture\0\0"[..]),
+        (_, "dispatchEvent") => (Wrapped, 1, &b"\0"[..]),
+        (_, "queueMicrotask") => (Function, 1, &b"\0"[..]),
+        _ => (Empty, 0, &b"\0"[..]),
+    };
+    Some(Spec {
+        input,
+        required,
+        options: options.as_ptr(),
+    })
+}
+
+fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<Output> {
+    let plan = session.plan.clone();
+    let index = plan.slots.get(slot as usize)?;
+    let owner = std::ffi::CStr::from_bytes_until_nul(
+        &plan.strings[plan.interfaces.get(index.owner as usize)?.name as usize..],
+    )
+    .ok()?
+    .to_str()
+    .ok()?;
+    let key = std::ffi::CStr::from_bytes_until_nul(&plan.strings[index.member as usize..])
+        .ok()?
+        .to_str()
+        .ok()?;
+    if !supports(owner, key) {
+        return None;
+    }
+    if matches!(owner, "Blob" | "URLSearchParams") {
+        return collections::execute(session, owner, key, args, text);
+    }
+    let receiver = args.receiver;
+    let flag = |bit: u32| args.bits & (1 << bit) != 0;
+    if key == "constructor" {
+        let object = if owner == "EventTarget" {
+            events::target()
+        } else {
+            events::event(text, flag(0), flag(1), flag(2))
+        };
+        return Some(Output::new(Kind::Bind, session.insert(object)));
+    }
+    if key == "queueMicrotask" {
+        return Some(Output::new(Kind::Enqueue, 0));
+    }
+    let add = key == "addEventListener";
+    if add || key == "removeEventListener" {
+        if args.present == 0 {
+            return Some(Output::default());
+        }
+        let target = session.objects.get_mut(&receiver)?;
+        let callback = args.callback;
+        if add {
+            let callback = if callback == 0 {
+                session.effects.next_callback = session.effects.next_callback.checked_add(1)?;
+                session.effects.next_callback
+            } else {
+                callback
+            };
+            let listener = Listener {
+                callback,
+                capture: flag(0),
+                once: flag(1),
+                passive: flag(2),
+            };
+            if events::add(target, text, listener) && args.callback == 0 {
+                return Some(Output::new(Kind::Retain, callback));
+            }
+        } else if callback != 0
+            && events::remove(target, text, callback, flag(0))
+            && !events::retained(target, callback)
+        {
+            return Some(Output::new(Kind::Release, callback));
+        }
+        return Some(Output::default());
+    }
+    if key == "dispatchEvent" {
+        if receiver == args.argument {
+            return None;
+        }
+        let [target, event] = session
+            .objects
+            .get_disjoint_mut([&receiver, &args.argument]);
+        let event = event?;
+        events::state(event)?;
+        let Some(dispatch) = Dispatch::begin(receiver, target?, event) else {
+            return Some(Output::new(Kind::InvalidState, 0));
+        };
+        session.effects.dispatches.insert(args.argument, dispatch);
+        return Some(Output::new(Kind::Associate, args.argument));
+    }
+    let event = session.objects.get_mut(&receiver)?;
+    let state = events::state(event)?;
+    Some(match key {
+        "type" => Output {
+            kind: Kind::Text,
+            text: state.kind.as_ptr(),
+            length: state.kind.len(),
+            ..Default::default()
+        },
+        "target" | "srcElement" => Output::new(Kind::Reference, state.target),
+        "currentTarget" => Output::new(Kind::Reference, state.current_target),
+        "composedPath" => Output::new(Kind::Sequence, state.current_target),
+        "eventPhase" => Output::new(Kind::Integer, if state.current_target == 0 { 0 } else { 2 }),
+        "bubbles" => Output::boolean(state.bubbles),
+        "cancelable" => Output::boolean(state.cancelable),
+        "composed" => Output::boolean(state.composed),
+        "isTrusted" => Output::boolean(state.trusted),
+        "defaultPrevented" => Output::boolean(state.default_prevented),
+        "returnValue" => Output::boolean(!state.default_prevented),
+        "cancelBubble" => Output::boolean(state.stopped),
+        "preventDefault" => {
+            events::prevent_default(event);
+            Output::default()
+        }
+        "stopPropagation" | "stopImmediatePropagation" => {
+            events::stop(event, key == "stopImmediatePropagation");
+            Output::default()
+        }
+        _ => return None,
+    })
+}
+
+fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> Option<Output> {
+    if receiver == argument {
+        return None;
+    }
+    let [target, event] = session.objects.get_disjoint_mut([&receiver, &argument]);
+    let (target, event) = (target?, event?);
+    if events::state(event)?.current_target != receiver {
+        return None;
+    }
+    let calls = &mut session.effects.dispatches;
+    if !cancel && let Some(listener) = calls.get_mut(&argument)?.next(target, event) {
+        let mut result = Output::new(Kind::Invoke, listener.callback);
+        result.release = (listener.once && !events::retained(target, listener.callback)).into();
+        return Some(result);
+    }
+    Some(Output::boolean(calls.remove(&argument)?.finish(event)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_lifecycle(
+    session: *mut Session,
+    target: u64,
+    name: *const std::ffi::c_char,
+    bubbles: bool,
+    out: *mut Output,
+) -> bool {
+    reply(out, || {
+        let session = unsafe { session.as_mut() }?;
+        if name.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
+        let interface = session
+            .plan
+            .interfaces
+            .iter()
+            .position(|ty| session.name(ty.name) == "Event")?;
+        let mut event = events::event(
+            &name.encode_utf16().collect::<Vec<_>>(),
+            bubbles,
+            false,
+            false,
+        );
+        let dispatch = Dispatch::lifecycle(target, session.objects.get(&target)?, &mut event)?;
+        let id = session.insert(event);
+        session.effects.dispatches.insert(id, dispatch);
+        Some(Output {
+            kind: Kind::Associate,
+            value: id,
+            release: 0,
+            length: interface,
+            ..Default::default()
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_global(session: *mut Session) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { session.as_mut() }.map_or(0, |session| session.insert(events::target()))
+    }))
+    .unwrap_or(0)
+}
+
+fn reply<T>(out: *mut T, action: impl FnOnce() -> Option<T>) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(Some(value)) => {
+            unsafe { out.write(value) };
+            true
+        }
+        _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_effect_spec(
+    session: *const Session,
+    slot: u32,
+    receiver: u64,
+    global: bool,
+    out: *mut Spec,
+) -> bool {
+    reply(out, || {
+        spec(unsafe { session.as_ref() }?, slot, receiver, global)
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_effect(
+    session: *mut Session,
+    slot: u32,
+    args: *const Args,
+    out: *mut Output,
+) -> bool {
+    reply(out, || {
+        let args = unsafe { args.as_ref() }?;
+        let text = if args.length == 0 {
+            &[]
+        } else if args.text.is_null() || args.length > i32::MAX as usize {
+            return None;
+        } else {
+            unsafe { slice::from_raw_parts(args.text, args.length) }
+        };
+        begin(unsafe { session.as_mut() }?, slot, args, text)
+    })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_resume(
+    session: *mut Session,
+    receiver: u64,
+    argument: u64,
+    cancel: bool,
+    out: *mut Output,
+) -> bool {
+    reply(out, || {
+        resume(unsafe { session.as_mut() }?, receiver, argument, cancel)
+    })
+}

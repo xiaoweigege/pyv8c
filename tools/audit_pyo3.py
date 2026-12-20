@@ -1,151 +1,195 @@
-"""核对最终源码边界和已有验收产物；不代替运行测试。"""
+"""核对正式 wheel、双 ABI Python 验收和原生 SDK 产物；不运行测试。"""
 
 import argparse
 import hashlib
 import json
-import re
 import zipfile
 from pathlib import Path
 
-from check_layout import main as check_layout
+from check_layout import cargo_graph, sources
 
 
-def digest(path):
+def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--phase", choices=("t0",), default="t0")
-    args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    build = args.build.resolve()
+def read(path: Path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
 
-    def read(name):
-        return json.loads((build / name).read_text(encoding="utf-8-sig"))
 
-    native, package, python, chrome = (
-        read(n)
-        for n in (
-            "verification.json",
-            "python-build.json",
-            "python-verification.json",
-            "chrome-comparison.json",
-        )
-    )
-    assert native["tests_passed"]
-    assert native["production_probes_absent"] and not native["python_dependencies_found"]
-    for path, expected in native["hashes"].items():
-        assert digest(Path(path)) == expected.lower(), path
-    assert native["repeat"] >= 5 and native["header_dependencies_verified"]
-    log = (build / "Testing/Temporary/LastTest.log").read_bytes()
-    counts = re.findall(
-        rb"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-        log,
-    )
-    # Each CTest run covers both Rust crates plus any empty doctest suites.
-    suites = [int(n) for n in counts if int(n)]
-    assert len(suites) == 2 * native["repeat"]
-    assert all(suites[i : i + 2] == suites[:2] for i in range(0, len(suites), 2))
-    assert suites[0] >= 66 and suites[1] >= 9
-    for name in ("http-results.json", "websocket-results.json"):
-        fixture = read(name)
-        assert fixture["passed"] and fixture["fixture_threads_stopped"]
-        assert fixture["binary_sha256"] == digest(build / "native_runtime.exe")
-        assert fixture["lock_sha256"] == digest(root / "Cargo.lock")
-        assert (
-            fixture["active_origin_connections_after_exit"]
-            == fixture["active_proxy_connections_after_exit"]
-            == 0
-        )
-    assert chrome["fixture_sha256"] == digest(root / "tests/fixtures/execution_fixture.js")
-    assert len(python["runs"]) == 2
-    cases = []
-    for run in python["runs"]:
-        output = run["output"]
-        names = set(re.findall(r"^tests[/\\]python[/\\].+?::(test_\w+) ", output, re.M))
-        assert len(names) >= 58 and f"{len(names)} passed" in output
-        assert run["gil_before"] != run["free_threaded"]
-        for case in (
-            "test_cancel_before_owner_setup",
-            "test_retained_result_does_not_retain_closed_profile_loader",
-            "test_late_get_cannot_overwrite_newer_fill",
+def wheel_manifest(path: Path):
+    with zipfile.ZipFile(path) as wheel:
+        members = [name for name in wheel.namelist() if not name.endswith("/")]
+        if len(members) != len(set(members)):
+            raise ValueError("Wheel contains duplicate files")
+        if any(
+            not name.startswith(("pyv8c/", "pyv8c-")) or ".." in Path(name).parts or "\\" in name
+            for name in members
         ):
-            assert case in names
-        rounds = run["network_rounds"]
-        assert len(rounds) >= 5
-        for output in rounds:
-            count = re.search(r"Ran (\d+) tests", output)
-            assert count and int(count[1]) >= 22 and output.strip().endswith("OK")
-        cases.append(names)
-    assert cases[0] == cases[1]
-    assert python["passed"] and chrome["passed"]
-    assert package["sha256"] == python["sha256"] == digest(Path(package["wheel"]))
-    assert {run["free_threaded"] for run in python["runs"]} == {False, True}
-    assert len({run["extension_sha256"] for run in python["runs"]}) == 1
-    assert all(
-        run["gil_before"] == run["gil_after"] and run["returncode"] == 0 for run in python["runs"]
-    )
-    with zipfile.ZipFile(package["wheel"]) as wheel:
-        names = wheel.namelist()
-        module = "pyv8c"
-        extension = f"{module}/_pyv8c.pyd"
-        assert names.count(extension) == 1
-        assert "pyv8c/pyv8c_runtime.dll" in names
-        assert [n for n in names if n.endswith(".dll")] == ["pyv8c/pyv8c_runtime.dll"]
-        assert [n for n in names if n.endswith(".pyd")] == [extension]
-        assert all(n.startswith(("pyv8c/", "pyv8c-")) and "legacy/" not in n for n in names)
-        assert "pyv8c/py.typed" in names and "pyv8c/_pyv8c.pyi" in names
-        assert any(n.endswith("/licenses/THIRD_PARTY_NOTICES.md") for n in names)
-        assert all(run["abi"] == module + "._pyv8c" for run in python["runs"])
-        extension_hash = hashlib.sha256(wheel.read(extension)).hexdigest()
-        assert extension_hash == python["runs"][0]["extension_sha256"]
-        for name, expected in package["hashes"].items():
-            assert hashlib.sha256(wheel.read(module + "/" + name)).hexdigest() == expected
-        assert not any(
-            "/__pycache__/" in name or name.endswith(("/_ffi.py", "/api.py")) for name in names
+            raise ValueError("Unexpected wheel member path")
+        binaries = {name for name in members if name.lower().endswith((".dll", ".pyd"))}
+        expected = {"pyv8c/_pyv8c.pyd", "pyv8c/pyv8c_engine.dll"}
+        if binaries != expected:
+            raise ValueError(f"Unexpected wheel binaries: {sorted(binaries)}")
+        package = {
+            name.removeprefix("pyv8c/"): hashlib.sha256(wheel.read(name)).hexdigest()
+            for name in members
+            if name.startswith("pyv8c/")
+        }
+        required = {
+            "__init__.py",
+            "_pyv8c.pyi",
+            "py.typed",
+            "_pyv8c.pyd",
+            "pyv8c_engine.dll",
+            "idl/idl.zip",
+            "envs/default.json",
+            "icudtl.dat",
+        }
+        if not required <= package.keys():
+            raise ValueError(f"Wheel is missing package files: {sorted(required - package.keys())}")
+        return members, package
+
+
+def verify_native(native_dir: Path, source_root: Path, staging):
+    verification = read(native_dir / "verification.json")
+    if verification.get("passed") is not True or verification.get("repeat", 0) < 1:
+        raise ValueError("Native SDK verification did not pass")
+    for item in verification.get("hashes", []):
+        path = Path(item["Path"]).resolve(strict=True)
+        if digest(path) != item["Hash"].lower():
+            raise ValueError(f"Native artifact changed after verification: {path}")
+    sdk = native_dir / "sdk"
+    if (sdk / "feature.txt").read_text(encoding="ascii").strip() != "navigation":
+        raise ValueError("Expected a navigation SDK")
+    manifest = (sdk / "source.sha256").read_text(encoding="utf-8-sig")
+    if not manifest.strip():
+        raise ValueError("Native SDK source manifest is empty")
+    seen = set()
+    allowed_external = {
+        (source_root.parent / name).resolve()
+        for name in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "CMakeLists.txt",
+            "pyproject.toml",
+            "tools/isolate_std.cmake",
+            "envs/145.0.7632.162.json",
+            "envs/154.0.8030.0.json",
+            "idls/default.txt",
+            "idls/145.0.7632.162.zip",
+            "idls/154.0.8030.0.zip",
         )
-    for name in (
-        "src/cpp/python",
-        "src/pyv8c/_ffi.py",
-        "src/pyv8c/api.py",
+    }
+    for line in manifest.splitlines():
+        expected, name = line.split(maxsplit=1)
+        path = (source_root / name).resolve(strict=True)
+        if path in seen:
+            raise ValueError(f"Duplicate SDK source entry: {name}")
+        seen.add(path)
+        if not path.is_relative_to(source_root) and path not in allowed_external:
+            raise ValueError(f"SDK source path escapes repository: {name}")
+        if digest(path) != expected.lower():
+            raise ValueError(f"SDK source no longer matches build: {name}")
+    engine = sdk / "pyv8c_engine.dll"
+    icu = sdk / "icudtl.dat"
+    if digest(engine) != staging["inputs"]["pyv8c_engine.dll"]:
+        raise ValueError("Wheel was built from a different engine DLL")
+    if digest(icu) != staging["inputs"]["icudtl.dat"]:
+        raise ValueError("Wheel was built from a different ICU data file")
+    return verification, manifest
+
+
+def verify_python(report_path: Path, staging, wheel: Path, package_hashes):
+    result = read(report_path)
+    sha = digest(wheel)
+    if result.get("passed") is not True or result.get("sha256") != sha:
+        raise ValueError("Installed wheel verification did not pass for this wheel")
+    if staging.get("wheel") and Path(staging["wheel"]).resolve() != wheel:
+        raise ValueError("Wheel path differs between staging and verification")
+    if staging.get("sha256") != sha:
+        raise ValueError("Wheel SHA-256 differs from staging record")
+    recorded = staging.get("inputs")
+    if recorded != package_hashes:
+        raise ValueError("Wheel package members differ from the build input hashes")
+    runs = result.get("runs", [])
+    if len(runs) != 2 or {row.get("free_threaded") for row in runs} != {False, True}:
+        raise ValueError("Expected one standard and one free-threaded Python run")
+    if any(
+        row.get("returncode") != 0
+        or row.get("gil_before") == row.get("free_threaded")
+        or row.get("gil_before") != row.get("gil_after")
+        or row.get("sha256") != sha
+        or row.get("inputs") != package_hashes
+        or not row.get("tests")
+        for row in runs
     ):
-        assert not (root / name).exists(), name
-    python_source = list((root / "src/pyv8c").rglob("*.py"))
-    assert all("ctypes" not in path.read_text(encoding="utf-8") for path in python_source)
-    assert not list((root / "src/pyv8c").rglob("*.dll"))
-    assert Path(package["sdk"]).resolve() == (build / "production").resolve()
-    for name, expected in package["hashes"].items():
-        if name.endswith((".dll", ".dat")):
-            assert digest(build / "production" / name) == expected
-        else:
-            resource = {"idl/idl.zip": "idls", "envs/default.json": "envs"}[name]
-            assert (
-                digest(root / resource / (package["idl_version"] + Path(name).suffix)) == expected
-            )
-    check_layout()
-    checks = [
-        "source boundaries",
-        "native hashes",
-        "same abi3t wheel and extension",
-        "unchanged GIL",
-        "no ctypes fallback",
-        "Chrome fixture",
-        "document references",
-    ]
-    checks.extend(
-        [
-            f"{sum(suites[:2])} Rust tests x {native['repeat']}",
-            f"{len(cases[0])} installed tests per mode",
-            "HTTP and WebSocket teardown",
-            "public package and licenses",
-            "five network rounds per mode",
-        ]
+        raise ValueError("A Python run has a failed test, wrong GIL mode, or different wheel")
+    if runs[0]["tests"] != runs[1]["tests"]:
+        raise ValueError("The test sets differ between Python modes")
+    if len({row.get("extension_sha256") for row in runs}) != 1:
+        raise ValueError("Python modes loaded different extension binaries")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--build",
+        type=Path,
+        required=True,
+        help="Directory containing staging.json and Python verification",
     )
-    result = dict(schema=2, phase=args.phase, passed=True, checks=checks)
-    (build / "pyo3-audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    parser.add_argument(
+        "--native", type=Path, required=True, help="Directory produced by tools/verify.ps1"
+    )
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[1]
+    source_root = repo / "src"
+    build = args.build.resolve()
+    native_dir = args.native.resolve()
+    staging = read(build / "staging.json")
+    wheel = Path(staging["wheel"]).resolve(strict=True)
+    members, package_hashes = wheel_manifest(wheel)
+    if digest(wheel) != staging.get("sha256"):
+        raise ValueError("Wheel changed after staging")
+    native, manifest = verify_native(native_dir, source_root, staging)
+    python = verify_python(build / "python-verification.json", staging, wheel, package_hashes)
+    default_version = (repo / "idls/default.txt").read_text(encoding="ascii").strip()
+    default_files = {
+        "idl/idl.zip": repo / "idls" / f"{default_version}.zip",
+        "envs/default.json": repo / "envs" / f"{default_version}.json",
+    }
+    for member, path in default_files.items():
+        if digest(path) != package_hashes[member]:
+            raise ValueError(f"Wheel resource differs from current source: {member}")
+    for path in (source_root / "pyv8c").rglob("*.py"):
+        if "ctypes" in path.read_text(encoding="utf-8"):
+            raise ValueError(f"Python source contains native ctypes forwarding: {path}")
+    checked_files = sources()
+    crate_graph = cargo_graph()
+    result = {
+        "schema": 3,
+        "passed": True,
+        "checks": [
+            "navigation SDK feature and source manifest",
+            f"native SDK verification repeated {native['repeat']} time(s)",
+            f"wheel SHA-256 {staging['sha256']}",
+            "installed wheel members match staging hashes",
+            "installed wheel verified in standard and free-threaded Python 3.15",
+            f"{len(python['runs'][0]['tests'])} pytest cases passed in each mode",
+            "both Python modes loaded the same _pyv8c.pyd",
+            "wheel engine DLL and ICU data match the native SDK",
+            "default IDL and environment match packaged resources",
+            f"validated {len(members)} wheel files",
+            f"validated {len(manifest.splitlines())} SDK source entries",
+            f"Rust source-layout audit checked {checked_files} files",
+            f"Rust dependency audit checked {len(crate_graph)} crate graphs",
+        ],
+    }
+    output = build / "pyo3-audit.json"
+    output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False))
 
 

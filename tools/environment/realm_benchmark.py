@@ -1,10 +1,10 @@
 """Measure Window creation, first use, forced reflection and navigation separately."""
 
 import json
-from zipfile import ZipFile
 import sys
 from pathlib import Path
 from time import perf_counter_ns
+from zipfile import ZipFile
 
 from pyv8c import Browser
 
@@ -14,7 +14,7 @@ def main():
     samples = []
     with Browser() as browser:
         with ZipFile(root / "idls" / f"{browser.idl_version}.zip") as archive:
-            env=json.loads(archive.read("exposure.json"))
+            env = json.loads(archive.read("exposure.json"))
         window = next(r for r in env["bindings"]["realms"] if r["name"] == "Window")
         names = list(window["interfaces"])
         reflect = f"""{json.dumps(names)}.reduce((n, name) => {{
@@ -30,7 +30,7 @@ def main():
             touched = perf_counter_ns()
             count = page.evaluate(reflect)
             scanned = perf_counter_ns()
-            page.replace_document()
+            page.goto("about:blank")
             replaced = perf_counter_ns()
             page.close()
             if first != "true" or not int(count):

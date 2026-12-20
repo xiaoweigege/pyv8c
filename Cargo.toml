@@ -1,7 +1,8 @@
 [workspace]
-members = ["src/rust/core", "src/rust/host-client", "src/rust/pyv8c", "src/rust/idl"]
-default-members = ["src/rust/core"]
 resolver = "3"
+members = ["src/rust/*"]
+exclude = ["src_old", "legacy", "tools/network-probe"]
+default-members = ["src/rust/idl", "src/rust/web", "src/rust/bindings"]
 
 [profile.release]
 panic = "unwind"

@@ -1,23 +1,29 @@
 # IDL 离线工具
 
-**E3 归档规则**：离线 `tools.idl.build` 生成 manifest.json 和 definitions.json，无需 Chrome。用 `python -m tools.environment.capture --chrome <同版chrome.exe> --idl <定义.zip> --runtime <运行.zip> --output <环境.json>` 生成含 exposure.json 的运行包和独立的普通环境。Browser 只加载运行包，按 ZIP 内容缓存计划；环境覆盖不参与链接。切换版本时显式传入对应环境以匹配 UA。
+日常构建直接使用 [idls/](../../idls/) 中的运行包和 [envs/](../../envs/) 中的环境文件。只有更新归档时才需要 Chromium 源码和对应版本的 Chrome。以下命令在仓库根目录执行。
+
+## 检查归档和实现覆盖
 
 
-[schema.py](schema.py) 校验当前 v2 提取快照。[model.py](model.py) 定义离线编译器的标准模型，正式 ZIP 只接受标准化定义 v3；提取快照不是归档格式。
+```powershell
+python -m tools.environment.verify
+python -m tools.idl.audit --archive idls/154.0.8030.0.zip --output build/runtime/coverage/154.json
+```
 
-日常构建从 [idls/](../../idls/) 读取已有定义包，默认版本见 [default.txt](../../idls/default.txt)。[envs/](../../envs/) 保存独立环境。两者随 wheel 分发，使用已有归档无需 Chromium、Chrome 或 Playwright。
+两条命令使用本地 Cargo 缓存和 release 增量目录（默认路径 `build/runtime/rust`，可用 `CARGO_TARGET_DIR` 指定）。审计直接读取 [Rust 链接计划](../../src/rust/bindings/src/plan/coverage.rs)，可选 `--idl build/idl154/schema-v2.json` 核对提取快照。仅有定义包时尚未选择暴露范围，不能统计运行时覆盖。
+
+- `actions` 按 Realm、接口、安装位置、成员键和动作区分，例如 `Window:Response:interface:json:call` 与 `Window:Response:prototype:json:call`。属性的 get 和 set 分开，构造调用与原型上的 constructor 引用分开。
+- `counts` 区分 Rust 值对象、字典、回调、服务、环境、全局引用、V8 内建、别名、反射数据、非法构造、普通未实现和未实现 Promise。别名只记录目标，不重复计算实现。已接线不等于已通过 Chrome 行为验证。
+- `installed_members` 是安装记录数；`slots` 是实际调用槽数。两者统计单位不同。只统计 Window 主世界的默认计划，不含 Profile 自定义覆盖和非 IDL 全局对象。
 
 ## 生成定义包
 
-在仓库根目录执行。只需要 Chromium 源码与生成绑定，当前基线为 154.0.8030.0。
-
 ```powershell
 python -m tools.idl.build
+python -m tools.idl.build --check
 ```
 
-可指定 `--chromium-root`、`--chromium-out`、`--work-dir`、`--output`。加 `--check` 会重新提取并比较 ZIP，不覆盖归档。
-
-切换来源时显式传入 `--chromium-version`、`--v8-version`、`--chromium-root`、`--chromium-out`，版本必须分别匹配源码 `chrome/VERSION` 和 `v8/include/v8-version.h`。后者并非运行时 V8 版本。未指定输出时写入 `idls/<Chromium 版本>.zip`，非默认版本使用独立工作目录。生成后用[同版 Chrome 采集环境](../environment/README.md)。
+默认生成 `build/idl154/definitions.zip`，包含 manifest.json 和 definitions.json。`--check` 比较已生成的定义包。可传入 `--output` 自定义输出；避免覆盖含 exposure.json 的正式运行包。生成后使用[同版本 Chrome 采集暴露数据](../environment/README.md)。提取快照采用 [schema v2](schema.py)，[离线编译器](compile.py) 生成标准定义 v3，证据摘要保留在 normalized/audit.json。
 
 ### 从原生 Ninja 生成目录提取 145
 
@@ -29,7 +35,7 @@ python -m tools.idl.build --chromium-version 145.0.7632.162 --v8-version 14.5.20
     --work-dir build/idl145/direct --check
 ```
 
-首次生成时去掉 `--check`。直接读取 `gen/third_party/blink/renderer/bindings/web_idl_database.pickle`，用 `build.ninja` 的 Cronet 版本核对来源，从 `toolchain.ninja` 的 core、modules 及两组测试输入还原清单。原始 Ninja 目录只读。145 的 indexed handler 缺少两个可选回调，按未安装处理。归档后运行 `python -m tools.environment.capture --idl idls/145.0.7632.162.zip --chrome build/idl145/cft/chrome-win64/chrome.exe`。
+首次生成时去掉 `--check`。直接读取 `gen/third_party/blink/renderer/bindings/web_idl_database.pickle`，用 `build.ninja` 的 Cronet 版本核对来源，从 `toolchain.ninja` 的 core、modules 及两组测试输入还原清单。原始 Ninja 目录只读。145 的 indexed handler 缺少两个可选回调，按未安装处理。生成后按[环境工具说明](../environment/README.md)，从 `build/idl145/direct/definitions.zip` 采集 145 运行包。
 
 ### 154 分步提取
 
@@ -47,21 +53,5 @@ python -m tools.idl.extract --chromium-root $src `
 
 python -m tools.idl.compile --idl "$work/schema-v2.json" `
     --bindings-dir "$out/gen/third_party/blink/renderer/bindings" --output-dir "$work/normalized"
-python -m tools.idl.package --input-dir "$work/normalized" --output idls/154.0.8030.0.zip
+python -m tools.idl.package --input-dir "$work/normalized" --output "$work/definitions.zip"
 ```
-
-## 离线编译与对照
-
-`normalized/definitions.json` 是正式定义。`normalized/audit.json` 保存证据位置和摘要，打包时校验，不随 ZIP 分发。`--check` 验证整个流程可复现。更新定义后需重新采集配对环境。
-
-```powershell
-python -m tools.idl.build --check
-python -m tools.idl.audit --idl build/idl154/schema-v2.json --archive idls/154.0.8030.0.zip --output build/idl154/static-audit.json
-cargo test --locked -p pyv8c-idl
-```
-
-## 环境与绑定
-
-环境由[环境工具](../environment/README.md)单独采集。Rust 在 Browser 创建时读取 ZIP 与环境 JSON，解析并共享只读绑定计划。运行 `python -m tools.environment.verify` 可离线检查所有配对归档，需安装 Rust 工具链。详见[数据包说明](../../docs/IDL.md)。
-
-静态审计使用 Cargo 从 [Rust 登记](../../src/rust/idl/registry/mod.rs) 导出能力表。省略归档时只检查声明和分派；提供包含曝光表的运行包时，`unused_window_bindings` 列出该版 Window 未暴露的登记，`unassigned_operations` 列出未分配的回调号名称。单独查看登记可运行 `cargo run --locked --quiet -p pyv8c-idl --example bindings`。

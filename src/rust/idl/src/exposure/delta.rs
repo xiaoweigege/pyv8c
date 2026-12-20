@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 type Definitions<'a> = BTreeMap<&'a str, &'a Definition>;
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(crate) enum Entry {
+pub enum Entry {
     Reference(String),
     Literal(String, Vec<Value>),
 }
@@ -43,7 +43,7 @@ impl<'de> Deserialize<'de> for Entry {
 }
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Surface {
+pub struct Surface {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<Vec<Entry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,7 +54,7 @@ pub(crate) struct Surface {
     pub prototype_only: bool,
 }
 impl Realm {
-    pub(crate) fn root(&self) -> Result<&'static str> {
+    pub fn root(&self) -> Result<&'static str> {
         match self.name.as_str() {
             "Window" => Ok("Window"),
             "DedicatedWorker" => Ok("DedicatedWorkerGlobalScope"),
@@ -133,14 +133,14 @@ impl<'a> Baseline<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Shape<'a> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shape<'a> {
     Data,
     Accessor(bool, bool),
     Function(u32, Option<&'a str>),
 }
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Descriptor<'a> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Descriptor<'a> {
     pub flags: u8,
     pub shape: Shape<'a>,
 }
@@ -170,18 +170,18 @@ impl Entry {
         }
     }
 }
-pub(crate) struct Row<'a> {
+pub struct Row<'a> {
     pub key: &'a str,
     pub property: Option<&'a Property>,
     pub desc: Descriptor<'a>,
 }
 // Scratch space is scoped to one interface. Neither the plan nor the cache
 // retains references to the environment or to the decoded package.
-pub(crate) struct LinkedSurface<'a> {
+pub struct LinkedSurface<'a> {
     pub sites: [Vec<Row<'a>>; 3],
 }
 impl Surface {
-    pub(crate) fn link<'a>(
+    pub fn link<'a>(
         &'a self,
         definitions: &'a Definitions<'a>,
         name: &str,
@@ -196,7 +196,7 @@ impl Surface {
         })?;
         Ok(linked)
     }
-    pub(crate) fn visit<'a>(
+    pub fn visit<'a>(
         &'a self,
         definitions: &'a Definitions<'a>,
         name: &str,
@@ -245,7 +245,7 @@ impl Surface {
     }
 }
 impl Exposure {
-    pub(crate) fn realms(&self, package: &IdlPackage) -> Result<&[Realm]> {
+    pub fn realms(&self, package: &IdlPackage) -> Result<&[Realm]> {
         ensure!(
             package.chromium == self.chromium_version,
             "exposure version mismatch"

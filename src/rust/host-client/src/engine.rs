@@ -1,0 +1,172 @@
+//! The owner alone may create, evaluate or drop a session. The only shared
+//! capability is an interrupt, borrowed while the current ticket is published.
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
+
+use crate::overrides::{Entry, Override};
+pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+unsafe extern "C" {
+    pub fn nr_engine_abi() -> u32;
+    pub fn nr_engine_validate_idl(idl: *const u8, len: usize, sink: Sink, data: *mut c_void)
+    -> i32;
+    pub fn nr_engine_catalog_idl(idl: *const u8, len: usize, sink: Sink, data: *mut c_void) -> i32;
+    pub fn nr_engine_initialize(directory: *const c_char) -> i32;
+    pub fn nr_engine_shutdown() -> i32;
+    fn nr_engine_create(
+        idl: *const u8,
+        idl_len: usize,
+        environment: *const c_char,
+        entries: *const Entry,
+        count: usize,
+        out: *mut *mut c_void,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
+    fn nr_engine_eval(
+        page: *mut c_void,
+        source: *const u8,
+        len: usize,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
+    fn nr_engine_diagnostics(page: *mut c_void, reset: bool, sink: Sink, data: *mut c_void) -> i32;
+    fn nr_engine_interrupt(page: *mut c_void);
+    fn nr_engine_reset(page: *mut c_void);
+    #[cfg(feature = "navigation")]
+    fn nr_engine_script(
+        page: *mut c_void,
+        source: *const u8,
+        len: usize,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
+    fn nr_engine_destroy(page: *mut c_void);
+    #[cfg(feature = "navigation")]
+    fn nr_engine_commit(
+        page: *mut c_void,
+        bytes: *const u8,
+        len: usize,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
+    #[cfg(feature = "navigation")]
+    fn nr_engine_ready(page: *mut c_void, state: i32, sink: Sink, data: *mut c_void) -> i32;
+    #[cfg(feature = "navigation")]
+    fn nr_engine_event(
+        page: *mut c_void,
+        window: bool,
+        name: *const c_char,
+        bubbles: bool,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
+}
+
+pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size: usize) {
+    if size != 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(text, size) };
+        let output = unsafe { &mut *data.cast::<String>() };
+        *output = String::from_utf8_lossy(bytes).into_owned();
+    }
+}
+
+pub struct Session(NonNull<c_void>, Vec<Override>);
+pub struct Interrupt(NonNull<c_void>);
+// The owner unpublishes this under the same mutex before resetting or dropping
+// the session. V8 explicitly permits TerminateExecution from another thread.
+unsafe impl Send for Interrupt {}
+impl Interrupt {
+    pub fn terminate(&self) {
+        unsafe { nr_engine_interrupt(self.0.as_ptr()) }
+    }
+}
+
+impl Session {
+    pub fn open(
+        idl: &[u8],
+        environment: Option<&CStr>,
+        overrides: Vec<Override>,
+    ) -> Result<Self, String> {
+        let entries: Vec<_> = overrides.iter().map(Override::entry).collect();
+        let mut out = std::ptr::null_mut();
+        let mut text = String::new();
+        let status = unsafe {
+            nr_engine_create(
+                idl.as_ptr(),
+                idl.len(),
+                environment.map_or(std::ptr::null(), CStr::as_ptr),
+                entries.as_ptr(),
+                entries.len(),
+                &mut out,
+                collect,
+                std::ptr::from_mut(&mut text).cast(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("Realm creation failed ({status}): {text}"));
+        }
+        NonNull::new(out)
+            .map(|handle| Self(handle, overrides))
+            .ok_or_else(|| "Empty session".into())
+    }
+    pub fn interrupt(&self) -> Interrupt {
+        Interrupt(self.0)
+    }
+    pub fn diagnostics(&self, reset: bool) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe { nr_engine_diagnostics(p, reset, sink, data) })
+    }
+    pub fn reset(&self) {
+        unsafe { nr_engine_reset(self.0.as_ptr()) }
+    }
+    #[cfg(feature = "navigation")]
+    pub fn commit(&self, snapshot: &[u8]) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe {
+            nr_engine_commit(p, snapshot.as_ptr(), snapshot.len(), sink, data)
+        })
+    }
+    #[cfg(feature = "navigation")]
+    pub fn ready(&self, state: i32) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe { nr_engine_ready(p, state, sink, data) })
+    }
+    #[cfg(feature = "navigation")]
+    pub fn event(&self, window: bool, name: &CStr, bubbles: bool) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe {
+            nr_engine_event(p, window, name.as_ptr(), bubbles, sink, data)
+        })
+    }
+    #[cfg(feature = "navigation")]
+    pub fn execute(&self, source: &str) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe {
+            nr_engine_script(p, source.as_ptr(), source.len(), sink, data)
+        })
+    }
+    pub fn evaluate(&self, source: &str) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe {
+            nr_engine_eval(p, source.as_ptr(), source.len(), sink, data)
+        })
+    }
+    fn call(
+        &self,
+        run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32,
+    ) -> Result<String, String> {
+        let mut text = String::new();
+        let status = run(
+            self.0.as_ptr(),
+            collect,
+            std::ptr::from_mut(&mut text).cast(),
+        );
+        match status {
+            0 => Ok(text),
+            #[cfg(feature = "navigation")]
+            3 => Ok(text),
+            2 => Err("JavaScript execution was terminated".into()),
+            _ => Err(format!("JavaScript evaluation failed ({status}): {text}")),
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { nr_engine_destroy(self.0.as_ptr()) }
+        self.1.clear();
+    }
+}

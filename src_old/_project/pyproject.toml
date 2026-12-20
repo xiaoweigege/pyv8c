@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin==1.14.1"]
+build-backend = "maturin"
+
+[project]
+name = "pyv8c"
+version = "0.1.0"
+description = "Python API for the Rust browser runtime"
+requires-python = ">=3.15"
+
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party_licenses/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+
+[tool.maturin]
+manifest-path = "src/rust/pyv8c/Cargo.toml"
+python-source = "src"
+module-name = "pyv8c._pyv8c"
+bindings = "pyo3"
+exclude = ["**/__pycache__/**", "**/*.pyc"]
+include = [
+  { path = "src/pyv8c/*.dll", format = "wheel" },
+  { path = "src/pyv8c/idl/idl.zip", format = "wheel" },
+  { path = "src/pyv8c/envs/default.json", format = "wheel" },
+  { path = "src/pyv8c/icudtl.dat", format = "wheel" },
+]

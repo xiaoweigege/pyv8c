@@ -1,0 +1,33 @@
+# pyv8c
+
+pyv8c 在 Windows x64 上通过 Python 驱动 V8。Rust 持有绑定计划、浏览器对象和导航状态，C++ 负责 V8 接入。公开 API 提供同步和异步两种调用方式。
+
+```python
+from pyv8c.sync_api import Browser
+
+with Browser() as browser:
+    page = browser.new_profile().new_page()
+    print(page.evaluate("1 + 1"))  # 返回字符串 "2"
+```
+
+异步入口为 `pyv8c.async_api.Browser`，使用 `async with` 和 `await page.evaluate(...)`。Browser 可用 `idl_path` 选择 Chromium 145 或 154 的运行包，默认 154；环境设置按 Browser 和 Profile 分层覆盖。
+
+## 构建和验收
+
+准备 MSVC x64、CMake、Ninja、Rust、V8 SDK 15.4.68、Python 3.15 和 3.15t、Maturin 与 uv。离线构建需要本地 Cargo 依赖缓存。在仓库根目录执行：
+
+```powershell
+pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThreaded build/visit315t/Scripts/python.exe
+```
+
+`-V8Root` 默认指向 `build/v8-sdk/versions/15.4.68/v8`。重复构建复用 `build/runtime`。省略 `-Wheel` 时只构建和验证原生 SDK；带上该参数会在 `build/runtime/wheels/` 生成一个适用于两种解释器的 wheel，并分别安装验收。构建清单见 `build/runtime/staging.json`。
+
+与本机 Chrome 对照时使用 build/verification/chrome145/chrome-win64/chrome.exe 和 build/verification/chrome154/chrome-win64/chrome.exe。两份浏览器用于版本匹配的反射与本地行为 fixture 复核，不是构建依赖，详见 [IDL 对照说明](docs/IDL.md)。
+
+## 当前范围
+
+`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 文档快照、部分 DOM 读写、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
+
+正式代码位于 [src/pyv8c](src/pyv8c/)、[src/rust](src/rust/)、[src/cpp](src/cpp/) 与 [src/abi](src/abi/)；`src_old/` 为参考存档。运行资产在 [idls](idls/) 和 [envs](envs/)。
+
+[开发文档索引](docs/README.md) · [架构图](docs/ARCHITECTURE.md) · [开发规范](docs/DEVELOPMENT.md) · [重构设计](refactoring-plan/ARCHITECTURE.md) · [实施与验收](refactoring-plan/IMPLEMENTATION.md)

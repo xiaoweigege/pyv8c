@@ -1,73 +1,65 @@
-use crate::view::Fixed;
+pub use crate::signature::{
+    Argument, Dictionary, Field, Handler, Optionality, Signature, Special, Type,
+};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Definition {
+pub struct Definition {
     pub name: String,
     pub parent: Option<String>,
     pub kind: String,
     pub object: InterfaceObject,
     pub members: Vec<Declaration>,
-    pub constructors: Vec<IgnoredAny>,
-    #[serde(rename = "exposure")]
-    _exposure: Vec<String>,
-    #[serde(rename = "extended_attributes")]
-    _extended_attributes: Vec<String>,
+    pub constructors: Vec<Signature>,
+    pub exposure: Vec<String>,
+    pub extended_attributes: Vec<String>,
     pub properties: Vec<Property>,
-    specials: Vec<IgnoredAny>,
-    #[serde(rename = "includes")]
-    _includes: IgnoredAny,
-    #[serde(rename = "handlers")]
-    _handlers: IgnoredAny,
+    pub specials: Vec<Special>,
+    pub includes: Vec<String>,
+    pub handlers: Vec<Handler>,
 }
 #[derive(Debug, Deserialize)]
-pub(crate) struct InterfaceObject {
+pub struct InterfaceObject {
     pub shape: String,
     pub length: Option<u32>,
     pub prototype_flags: Option<u8>,
     pub global_flags: Option<u8>,
 }
 #[derive(Debug, Deserialize)]
-pub(crate) struct Declaration {
+pub struct Declaration {
     pub name: String,
     pub kind: String,
     #[serde(rename = "type", default)]
     pub result: Type,
     pub value: Option<String>,
-    #[serde(rename = "exposure")]
-    _exposure: Vec<String>,
+    #[serde(rename = "static")]
+    pub is_static: bool,
+    pub exposure: Vec<String>,
     pub extended_attributes: Vec<String>,
+    #[serde(default)]
+    pub overloads: Vec<Signature>,
+    pub readonly: Option<bool>,
+    pub stringifier: Option<bool>,
+    pub special: Option<String>,
+    pub declared_in: String,
 }
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct Type {
-    pub kind: String,
-    pub name: Option<String>,
-    pub inner: Option<Box<Type>>,
-}
-impl Type {
-    pub fn fixed(&self) -> Fixed {
-        if self.kind == "frozen_array"
-            && self.inner.as_ref().and_then(|inner| inner.name.as_deref()) == Some("DOMString")
-        {
-            return Fixed::Strings;
-        }
-        match self.name.as_deref() {
-            Some("DOMString" | "USVString") => Fixed::String,
-            Some("boolean") => Fixed::Boolean,
-            Some("long") => Fixed::Int,
-            Some("unsigned long") => Fixed::Uint,
-            Some("unsigned long long") => Fixed::SafeUint,
-            Some("double" | "float") => Fixed::Number,
-            _ => Fixed::None,
-        }
-    }
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    pub receiver: bool,
+    pub cross_origin: bool,
+    pub setter_cross_origin: Option<bool>,
+    pub side_effect: bool,
+    pub cached_accessor: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Install {
+#[repr(u32)]
+pub enum Install {
     Accessor,
     Method,
     Constant,
@@ -81,14 +73,15 @@ pub(crate) enum Install {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Site {
+#[repr(u32)]
+pub enum Site {
     Interface,
     Prototype,
     Instance,
 }
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum Key {
+pub enum Key {
     Name(String),
     Symbol { symbol: String },
 }
@@ -102,15 +95,15 @@ impl Key {
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Property {
+pub struct Property {
     pub key: Key,
     pub site: Site,
     pub install: Install,
     pub world: String,
-    phase: String,
+    pub phase: String,
     pub flags: u8,
     pub member: Option<usize>,
-    special: Option<usize>,
+    pub special: Option<usize>,
     pub getter: Option<bool>,
     pub setter: Option<bool>,
     pub length: Option<u32>,
@@ -120,12 +113,12 @@ pub(crate) struct Property {
     pub promise: bool,
     #[serde(default)]
     pub unscopable: bool,
-    #[serde(rename = "access")]
-    _access: Option<IgnoredAny>,
+    pub access: Option<Access>,
 }
 impl Property {
     pub fn same_install(&self, other: &Self) -> bool {
         self.phase != other.phase
+            && self.access == other.access
             && self.world == other.world
             && self.install == other.install
             && self.member == other.member
@@ -140,11 +133,11 @@ impl Property {
             && self.unscopable == other.unscopable
     }
 }
-pub(crate) type Candidates<'a> =
+pub type Candidates<'a> =
     std::collections::HashMap<(Site, std::borrow::Cow<'a, str>), &'a Property>;
 
 impl Definition {
-    pub(crate) fn candidates(&self) -> Result<Candidates<'_>> {
+    pub fn candidates(&self) -> Result<Candidates<'_>> {
         let mut candidates = Candidates::with_capacity(self.properties.len());
         for p in &self.properties {
             if p.world == "nonmainworlds" {
@@ -165,6 +158,18 @@ impl Definition {
 
     pub fn validate(&self) -> Result<()> {
         use Install::*;
+        for constructor in &self.constructors {
+            constructor.validate(false)?;
+        }
+        for member in &self.members {
+            ensure!(
+                (member.kind == "operation") != member.overloads.is_empty(),
+                "invalid member overloads"
+            );
+            for overload in &member.overloads {
+                overload.validate(true)?;
+            }
+        }
         ensure!(
             matches!(
                 (self.kind.as_str(), self.object.shape.as_str()),

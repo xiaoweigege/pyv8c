@@ -1,0 +1,61 @@
+# 开发规范
+
+本文件用于约束新增功能，使实现继续符合[当前架构](ARCHITECTURE.md)。如果需求似乎必须打破以下边界，先更新架构方案并说明所有权变化，再开始改功能代码。
+
+## 新增 Web API 的步骤
+
+1. **确认接口定义和版本。** 检查目标 idls/<版本>.zip 中的 exposure、继承、成员种类、签名和描述符。IDL 负责声明浏览器表面，不直接实现行为；不要在运行时临时重写 IDL 或用 profile override 代替正式实现。
+2. **确认状态所有者。** 无 V8 身份的值运算放 src/rust/web/；依赖 DOM、请求、导航或生命周期状态的行为放 src/rust/core/；公开对象和操作协调放 SDK/host-client。不要把状态复制到 C++。
+3. **优先走通用绑定计划。** 在 Rust bindings/Web capability 中声明成员、参数与结果，由 linker 关联 IDL。已有类型组合的普通方法不新增 C++ method switch、固定 ABI 字段或 Python 转发。
+4. **只在 V8 确实需要时加 adapter。** 对 JS 对象身份、回调、Promise resolver、特殊属性拦截、跨 Realm wrapper 等 V8 能力，C++ 只做转换与执行；Rust 仍决定业务状态、route、校验、调度和生命周期。
+5. **把未实现状态写清楚。** 正确安装形状不代表接口可用。未知行为必须保持明确占位；按 Web IDL 规则区分普通未实现、非法构造和 Promise 拒绝，不能返回伪造的成功值。
+6. **补最小行为回归并更新覆盖说明。** 覆盖正常输入及相关 receiver、异常、身份、关闭/导航替换场景。更新 WEB-API-BRIDGE-COVERAGE.md，写明哪些还未实现。
+
+## 所有权、并发与错误
+
+- V8 与 Realm 只能由对应 owner 执行。不得在 owner 中同步等待另一个尚未完成的 owner 操作，也不得引入嵌套事件循环泵来绕过等待。
+- 排队操作使用现有绝对 deadline、operation ticket、取消和关闭机制；重试/转发不能重置预算。迟到结果只释放资源，不执行已关闭或已替换文档的脚本。
+- 调用 JavaScript 前释放 Rust 状态锁和可变借用。JS 异常、Rust 错误、C++ 异常及 V8 termination 分层处理；任何语言异常都不能 unwind 越过 C ABI。普通 JS listener 异常按事件规则报告，不能与宿主故障混淆。
+- 所有跨 DLL 输入必须说明是同步借用还是转移所有权；分配内存必须由所属 DLL 的释放函数释放。详情见[ABI 文档](ABI.md)。
+- Web API 默认实现不得回调 Python。只有用户主动注册的 WebAPIOverrides、loader 或 interceptor 可进入 Python，而且应通过既有受控入口和生命周期机制。
+
+## 目录放置
+
+- IDL 包读取、定义、exposure：src/rust/idl/；能力链接和安装计划：src/rust/bindings/。
+- 无状态类型化值与普通 API 语义：src/rust/web/。不要让该 crate 依赖 V8、Python、网络或完整执行组。
+- 浏览器对象、网络、文档、任务、导航和资源状态：src/rust/core/、src/rust/sdk/。
+- Python 公开封装：src/pyv8c/；Python 边界：src/rust/pyv8c/。
+- V8 安装、值转换、JS wrapper/回调：src/cpp/bridge/ 和 src/cpp/runtime/；平台初始化：src/cpp/embedder/。
+- 只有跨 DLL 的布局才放 src/abi/。不因内部函数调用新增 ABI。
+- C++/Rust 通用回归分别放 src/tests/ 与领域 crate 的 tests；用户 API 测试放 tests/python/。只为可观察的重要行为写测试，避免重复镜像实现的测试。
+
+## 验收流程
+
+先运行受影响的定向测试，再扩大范围。日常增量路径复用已有 build 目录：
+
+    pwsh -NoProfile -File tools/verify-incremental.ps1 -BuildDirectory build/runtime
+
+该脚本只构建绑定、Realm 及默认 Rust crate，不重建 V8、Engine SDK 或 wheel。涉及 C ABI、发布产物、依赖图、导航或跨语言生命周期时，使用完整 SDK 验收：
+
+    pwsh -NoProfile -File tools/verify.ps1 -BuildDirectory build/runtime -Repeat 1
+
+Python API 修改需构建 wheel 并在 Python 3.15 与 3.15t 验证。正式 wheel 用一个 abi3t 扩展，并检查两个解释器实际加载相同文件；完整入口见根目录 build.ps1。Chrome 对照按 IDL 版本串行运行，必须使用对应版本的 Chrome 和同一份本地 fixture；对照反射结果不能代替行为测试。
+
+修改 ABI 或 Rust/C++ 通用布局后运行：
+
+    python tools/check_layout.py
+
+在提交前至少检查：
+
+- cargo fmt --all --check、受影响 crate tests/Clippy、git diff --check；
+- 公开 wheel、SDK source manifest、IDL/Environment 文件来自当前源码版本；
+- 同源 Profile 隔离、Realm/跨 Realm 身份、close/navigation 竞态及迟到回调；
+- README、IDL、ABI 和覆盖率文档没有过时路径、旧字段名或无证据的兼容性声明。
+
+## 禁止的捷径
+
+- 不恢复 src_old/、legacy/ 的隐藏运行时回退或旧 API 兼容别名。
+- 不通过扩大测试排除、放宽断言、延长超时来把失败改成通过。先定位失败或证明是夹具问题，再修复并复测。
+- 不用站点专用脚本、环境伪装常量、批量探针一致或日志减少代替通用浏览器语义。
+- 不在 src/cpp 为普通 Web API 堆叠业务 switch，也不在 src/rust/web 引入页面/V8/网络全局状态。
+- 不声称接口已经实现，除非它的 route、正常行为、错误行为和必要生命周期都有可复现证据。

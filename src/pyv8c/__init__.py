@@ -1,19 +1,27 @@
+"""Python entry to the isolated binding runtime."""
+
+import atexit as _atexit
 import os as _os
 from pathlib import Path as _Path
 
-# Keep the handle alive so Windows can load this package's matching native DLLs.
-_dll_directory_handle = _os.add_dll_directory(str(_Path(__file__).resolve().parent))
-from ._pyv8c import Browser, NativeError, OperationHandle, Page, Profile
-from .network import Request, Response
-from .web_api_overrides import WebAPIOverrides
+_package = _Path(__file__).resolve().parent
+with _os.add_dll_directory(str(_package)):
+    from . import _pyv8c as _native
+    from ._pyv8c import NativeError
+    from .network import Request, Response
+    from .operation import OperationHandle
+    from .sync_api import Browser, Page, Profile, _shutdown
+    from .web_api_overrides import WebAPIOverrides
 
+_native.initialize(str(_package))
+_atexit.register(_shutdown)
 __all__ = [
-    "Request",
-    "Response",
+    "OperationHandle",
     "Browser",
     "Profile",
     "Page",
-    "OperationHandle",
     "NativeError",
     "WebAPIOverrides",
+    "Request",
+    "Response",
 ]

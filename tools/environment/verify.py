@@ -3,10 +3,10 @@
 import argparse
 import json
 import re
-import subprocess
 import zipfile
 from pathlib import Path
 
+from tools.idl._rust import run
 from tools.idl.package import load
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,30 +21,21 @@ def verify(version):
     if manifest["sources"]["chromium_version"] != version:
         raise ValueError(f"{archive}: mislabeled Chromium version")
     with zipfile.ZipFile(archive) as package:
-        if "exposure.json" not in package.namelist():
-            raise ValueError(f"{archive}: expected runtime archive")
+        exposure = json.loads(package.read("exposure.json"))
     settings = json.loads(env.read_bytes())
     if set(settings) != {"navigator", "device", "locale", "viewport", "screen"}:
         raise ValueError(f"{env}: invalid archived environment groups")
     if f"Chrome/{version.split('.')[0]}." not in settings["navigator"]["user_agent"]:
         raise ValueError(f"{env}: wrong default user agent version")
-    subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--locked",
-            "--quiet",
-            "-p",
-            "pyv8c-idl",
-            "--example",
-            "inspect",
-            "--",
-            archive,
-            env,
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    observations = run("inspect", archive, "--expand")
+    expanded = {**exposure, "bindings": {**exposure["bindings"], "realms": observations}}
+    if run("inspect", archive, "--compact", data=expanded) != exposure:
+        raise ValueError(f"{archive}: exposure round trip mismatch")
+    counts = {realm["name"]: len(realm["interfaces"]) for realm in observations}
+    plan = run("coverage", archive, env)
+    if set(counts) != {"Window", "DedicatedWorker"} or counts["Window"] != plan["interfaces"]:
+        raise ValueError(f"{archive}: incomplete exposure")
+    print(version, counts, plan["installed_members"], "Window properties")
 
 
 def main():

@@ -1,0 +1,193 @@
+#include "bridge/bindings.h"
+#include "bridge/state.h"
+#include "bridge/effects.h"
+#include <stdexcept>
+#include <cmath>
+#include <vector>
+
+namespace pyv8c {
+Bindings::Bindings(Engine& engine, std::span<const uint8_t> idl)
+    : state_(std::make_unique<bridge::State>(engine.isolate(), idl)) {}
+std::string_view Bindings::Diagnostics(bool reset) {
+  size_t size = 0;
+  auto* bytes = bindings_report(state_->session, reset, &size);
+  if (!bytes) throw std::runtime_error("Failed to report diagnostics");
+  return {bytes, size};
+}
+Bindings::~Bindings() = default;
+Realm::Installer Bindings::installer() {
+  return [this](v8::Isolate* vm, v8::MicrotaskQueue* queue) {
+    if (vm != state_->vm) throw std::logic_error("binding plan belongs to another isolate");
+    return state_->Install(queue);
+  };
+}
+namespace bridge {
+State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
+  char error[1024]{};
+  session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
+  if (!session) throw std::runtime_error(error);
+  if (view.version != 1 || view.size != sizeof(View) || view.window >= view.count) {
+    bindings_close(session);
+    throw std::runtime_error("Invalid IDL plan ABI");
+  }
+}
+State::~State() {
+  wrappers.clear();
+  bindings_close(session);
+}
+
+void State::Bind(v8::Local<v8::Object> object, std::uint64_t id) {
+  if (!id || !object->InternalFieldCount() || wrappers.contains(id))
+    throw std::logic_error("invalid native wrapper");
+  auto entry = std::make_unique<Wrapper>();
+  entry->owner = this;
+  entry->id = id;
+  entry->handle.Reset(vm, object);
+  object->SetInternalField(0, v8::BigInt::NewFromUnsigned(vm, id));
+  auto* weak = entry.get();
+  wrappers.emplace(id, std::move(entry));
+  weak->handle.SetWeak(
+      weak,
+      [](const v8::WeakCallbackInfo<Wrapper>& info) {
+        auto* item = info.GetParameter();
+        item->handle.Reset();
+        auto* owner = item->owner;
+        const auto id = item->id;
+        bindings_release(owner->session, id);
+        owner->wrappers.erase(id);
+      },
+      v8::WeakCallbackType::kParameter);
+}
+v8::Local<v8::Object> State::Lookup(std::uint64_t id) {
+  auto it = wrappers.find(id);
+  return it == wrappers.end() ? v8::Local<v8::Object>() : it->second->handle.Get(vm);
+}
+std::uint64_t State::Unwrap(v8::Local<v8::Object> object) {
+  if (object.IsEmpty() || !object->InternalFieldCount()) return 0;
+  auto data = object->GetInternalField(0);
+  if (!data->IsValue() || !data.As<v8::Value>()->IsBigInt()) return 0;
+  const auto id = data.As<v8::BigInt>()->Uint64Value();
+  return Lookup(id) == object ? id : 0;
+}
+v8::Local<v8::Object> State::Wrap(v8::Local<v8::Context> ctx, Id type, std::uint64_t id) {
+  if (auto existing = Lookup(id); !existing.IsEmpty()) return existing;
+  if (type >= view.count) throw std::logic_error("invalid interface id");
+  auto brand = ctx->GetEmbedderDataV2(kBrands + type);
+  v8::Local<v8::Object> object;
+  if (!brand->IsObjectTemplate() || !brand.As<v8::ObjectTemplate>()->NewInstance(ctx).ToLocal(&object)) {
+    bindings_release(session, id);
+    return {};
+  }
+  Bind(object, id);
+  return object;
+}
+
+void State::Call(const Info& info) {
+  auto* vm = info.GetIsolate();
+  auto data = vm->GetCurrentContext()->GetEmbedderData(kState);
+  try {
+    auto* state = static_cast<State*>(data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+    state->Invoke(info.Data().As<v8::Uint32>()->Value(), info);
+  } catch (...) {
+    if (!vm->IsExecutionTerminating())
+      vm->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8Literal(vm, "native binding failed")));
+  }
+}
+void State::Invoke(Id index, const Info& info) {
+  const auto& slot = view.slots[index];
+  const auto& owner = view.interfaces[slot.owner];
+  const auto ctx = vm->GetCurrentContext();
+  const auto receiver = info.This();
+  const auto type_error = [&](const char* message) {
+    vm->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(vm, message).ToLocalChecked()));
+  };
+  if (owner.slot == index && !info.IsConstructCall()) return type_error("Illegal constructor");
+  if (!overrides.empty()) {
+    auto entry = overrides.find(index);
+    if (entry != overrides.end()) return InvokeOverride(index, entry->second, info);
+  }
+  switch (slot.route) {
+    case Route::Global:
+      return info.GetReturnValue().Set(ctx->Global());
+    case Route::Effect:
+      return ExecuteEffect(*this, index, info);
+    case Route::Service:
+      return Service(index, info);
+    case Route::Illegal:
+      return type_error("Illegal constructor");
+    case Route::Rejected:
+    case Route::Stub: {
+      bindings_miss(session, index);
+      auto message = v8::String::Concat(vm, Text(owner.name), v8::String::NewFromUtf8Literal(vm, "."));
+      message = v8::String::Concat(vm, message, Text(slot.member));
+      auto error = v8::Exception::Error(
+          v8::String::Concat(vm, message, v8::String::NewFromUtf8Literal(vm, " is not implemented")));
+      if (!error.As<v8::Object>()
+               ->CreateDataProperty(ctx, v8::String::NewFromUtf8Literal(vm, "name"),
+                                    v8::String::NewFromUtf8Literal(vm, "NotSupportedError"))
+               .FromMaybe(false))
+        return;
+      if (slot.route == Route::Rejected) {
+        v8::Local<v8::Promise::Resolver> resolver;
+        if (v8::Promise::Resolver::New(ctx).ToLocal(&resolver) &&
+            resolver->Reject(ctx, error).FromMaybe(false))
+          info.GetReturnValue().Set(resolver->GetPromise());
+      } else
+        vm->ThrowException(error);
+      return;
+    }
+    case Route::Dictionary:
+    case Route::Native:
+      break;
+  }
+  const auto id = Unwrap(receiver);
+  if (!bindings_accepts(session, index, id)) return type_error("Illegal invocation");
+  const bool dictionary = slot.route == Route::Dictionary;
+  if (!dictionary && slot.count && std::isnan(view.args[slot.first].fallback) && !info.Length())
+    return type_error("Missing argument");
+  if (dictionary && !info[0]->IsNullOrUndefined() && !info[0]->IsObject())
+    return type_error("Expected a dictionary");
+  // Input conversion can run arbitrary JS. No Rust state is borrowed here.
+  double local[8];
+  std::vector<double> overflow;
+  if (slot.count > std::size(local)) overflow.resize(slot.count);
+  double* values = overflow.empty() ? local : overflow.data();
+  for (Id i = 0; i < slot.count; ++i) {
+    const auto& arg = view.args[slot.first + i];
+    v8::Local<v8::Value> value = v8::Undefined(vm);
+    if (!dictionary)
+      value = info[i];
+    else if (info[0]->IsObject() && !info[0].As<v8::Object>()->Get(ctx, Text(arg.name)).ToLocal(&value))
+      return;
+    if (value->IsUndefined())
+      values[arg.index] = arg.fallback;
+    else if (!value->NumberValue(ctx).To(&values[arg.index]))
+      return;
+  }
+  Reply reply{};
+  if (!bindings_call(session, index, id, values, slot.count, &reply)) return type_error("Invalid receiver");
+  switch (reply.type) {
+    case Reply::Undefined:
+      return;
+    case Reply::Number:
+      return info.GetReturnValue().Set(reply.number);
+    case Reply::Object: {
+      if (info.IsConstructCall()) return Bind(receiver, reply.object);
+      auto object = Wrap(ctx, reply.interface_id, reply.object);
+      if (!object.IsEmpty()) info.GetReturnValue().Set(object);
+      return;
+    }
+    case Reply::Record: {
+      auto result = v8::Object::New(vm);
+      for (auto& field : std::span(reply.fields, reply.count)) {
+        auto key = v8::String::NewFromUtf8(vm, field.name, v8::NewStringType::kInternalized,
+                                           static_cast<int>(field.len))
+                       .ToLocalChecked();
+        if (!result->CreateDataProperty(ctx, key, v8::Number::New(vm, field.value)).FromMaybe(false)) return;
+      }
+      return info.GetReturnValue().Set(result);
+    }
+  }
+}
+}  // namespace bridge
+}  // namespace pyv8c

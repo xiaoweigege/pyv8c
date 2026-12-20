@@ -1,0 +1,43 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+// Engine primitives shared by all owner threads. Calls never transfer allocator
+// ownership; the sink copies the borrowed bytes before the call returns.
+struct EngineSession;
+using Sink = void (*)(void*, const char*, std::size_t);
+using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
+struct OverrideEntry {
+  const char *interface_name, *member, *kind, *fixed;
+  Extension callback;
+  void* data;
+};
+static_assert(sizeof(OverrideEntry) == 48 && offsetof(OverrideEntry, data) == 40);
+extern "C" {
+// Engine ABI has its own namespace and version, independent of the legacy Host SDK.
+__declspec(dllexport) std::uint32_t nr_engine_abi() noexcept;
+__declspec(dllexport) std::int32_t nr_engine_initialize(const char* directory) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_shutdown() noexcept;
+__declspec(dllexport) std::int32_t nr_engine_create(const std::uint8_t* idl, std::size_t idl_len,
+                                                    const char* environment, const OverrideEntry*,
+                                                    std::size_t count, EngineSession** out, Sink sink,
+                                                    void* data) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char*, std::size_t, Sink sink,
+                                                  void* data) noexcept;
+__declspec(dllexport) void nr_engine_interrupt(EngineSession*) noexcept;
+__declspec(dllexport) void nr_engine_reset(EngineSession*) noexcept;
+__declspec(dllexport) void nr_engine_destroy(EngineSession*) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_diagnostics(EngineSession*, bool, Sink, void*) noexcept;
+#ifdef PYV8C_NAVIGATION
+__declspec(dllexport) std::int32_t nr_engine_script(EngineSession*, const char*, std::size_t, Sink sink,
+                                                    void* data) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_commit(EngineSession*, const char*, std::size_t, Sink sink,
+                                                    void* data) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_ready(EngineSession*, std::int32_t state, Sink sink,
+                                                   void* data) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_event(EngineSession*, bool window, const char* name,
+                                                   bool bubbles, Sink sink, void* data) noexcept;
+#endif
+}
