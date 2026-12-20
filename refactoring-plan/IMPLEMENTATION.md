@@ -4,7 +4,7 @@
 
 ## 正式实现
 
-- 新架构已进入根目录 [src/](../src/) 并用于正式构建；[src_old/](../src_old/) 只供参考，不参与 Cargo workspace、CMake 或 wheel 运行时。
+- 新架构已进入根目录 [src/](../src/) 并用于正式构建；[legacy/](../legacy/) 只供参考，不参与 Cargo workspace、CMake 或 wheel 运行时。
 - Rust workspace 位于仓库根目录，CMake 从 `src/CMakeLists.txt` 进入。Python 公开 API 在 `src/pyv8c/`，PyO3 扩展在 `src/rust/pyv8c/`；Rust 持有 IDL 链接、Web 能力及浏览器/网络状态，C++ 仅承担 V8 与通用桥接职责。
 - Browser 可选择版本化 IDL 包；145.0.7632.162 与 154.0.8030.0 两包均能在原生绑定和 Python 运行路径加载。IDL 与普通 Environment 资产分离，Profile 使用受校验的环境覆盖。
 - 有限导航闭环进入正式 wheel。Rust 管理请求策略、重定向/Cookie、文档快照及生命周期数据；C++/V8 在 owner 上安装绑定并执行脚本。此范围不代表完整 HTML、DOM、CSS/layout、Fetch 或 Worker 实现。

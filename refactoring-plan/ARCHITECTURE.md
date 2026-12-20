@@ -66,7 +66,7 @@ Rust 决定接口及动作如何链接、接收者品牌许可、当前操作是
 
 Rust 依赖方向以 idl/web 为基础：bindings 使用 idl 与 web；core 提供网络和文档服务并使用 web；SDK/host-client 连接 public host contract 与运行时；PyO3 位于外层。web 不依赖 V8、Python、网络或执行组。Rust 已实现能力不应反向调用 Python。C++ 只作为运行库中的 V8 引擎适配，不把 V8 句柄导出成 SDK ABI。
 
-根 Cargo.toml 和 CMakeLists.txt 是唯一正式 workspace/构建入口。src_old 是只读历史实现，不参加正式 wheel 和 DLL。idls/ 与 envs/ 是可随版本选择的运行资产，不由当前 Chromium 源码树或临时构建目录隐式替换。
+根 Cargo.toml 和 CMakeLists.txt 是唯一正式 workspace/构建入口。idls/ 与 envs/ 是可随版本选择的运行资产，不由当前 Chromium 源码树或临时构建目录隐式替换。
 
 ## 6. N0–N4 分批重构与门槛
 
@@ -88,4 +88,4 @@ N0–N4 的设计是逐步隔离、验证并进入正式入口，不要求在切
 
 性能按同机成对测量，重点看短 evaluate 的中位/P99、Realm 创建、热点属性调用、网络并发、关闭时资源回收。初期不承诺吞吐提升；性能结果不得用放宽断言、扩大排除或修改基线掩盖回退。
 
-如果普通页面成员仍必须经过 Python、每个普通成员仍要新增集中 opcode、Rust web 引入整个 Runtime 才能实现值行为，或已切换目录仍隐式链接 src_old，则架构目标尚未达到。若业务逻辑落进 C++ 分支，应优先迁回 Rust 再扩大功能。功能数量不能替代依赖边界和资源生命周期验收。
+如果普通页面成员仍必须经过 Python、每个普通成员仍要新增集中 opcode、Rust web 引入整个 Runtime 才能实现值行为，或正式构建仍隐式链接旧实现，则架构目标尚未达到。若业务逻辑落进 C++ 分支，应优先迁回 Rust 再扩大功能。功能数量不能替代依赖边界和资源生命周期验收。

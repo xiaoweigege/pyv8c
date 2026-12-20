@@ -46,7 +46,7 @@ flowchart LR
 | ABI | 跨 DLL 的明确布局和借用/释放契约 | src/abi/ |
 | 离线工具 | IDL 定义包、环境采集、覆盖分析与 Chrome 对照 | tools/idl/、tools/environment/ |
 
-正式构建入口是根目录 Cargo.toml、CMakeLists.txt 和 pyproject.toml。新实现位于 src/；src_old/ 是历史参考，不得成为构建依赖、运行时 fallback 或新功能落点。IDL 版本资产位于 idls/，普通环境配置位于 envs/。
+正式构建入口是根目录 Cargo.toml、CMakeLists.txt 和 pyproject.toml。正式源码位于 src/。legacy/ 仅供行为参考，不参与构建或运行。IDL 版本资产位于 idls/，普通环境配置位于 envs/。
 
 ## IDL 到 V8 的绑定链
 

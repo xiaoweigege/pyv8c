@@ -28,6 +28,6 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 `page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 文档快照、部分 DOM 读写、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
 
-正式代码位于 [src/pyv8c](src/pyv8c/)、[src/rust](src/rust/)、[src/cpp](src/cpp/) 与 [src/abi](src/abi/)；`src_old/` 为参考存档。运行资产在 [idls](idls/) 和 [envs](envs/)。
+正式代码位于 [src/pyv8c](src/pyv8c/)、[src/rust](src/rust/)、[src/cpp](src/cpp/) 与 [src/abi](src/abi/)。运行资产在 [idls](idls/) 和 [envs](envs/)。
 
 [开发文档索引](docs/README.md) · [架构图](docs/ARCHITECTURE.md) · [开发规范](docs/DEVELOPMENT.md) · [重构设计](refactoring-plan/ARCHITECTURE.md) · [实施与验收](refactoring-plan/IMPLEMENTATION.md)
