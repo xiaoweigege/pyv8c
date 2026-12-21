@@ -57,16 +57,6 @@ unsafe extern "C" {
     fn nr_engine_task_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
     fn nr_engine_reset(page: *mut c_void);
-    #[cfg(feature = "navigation")]
-    fn nr_engine_script(
-        page: *mut c_void,
-        source: *const u8,
-        len: usize,
-        filename: *const u8,
-        filename_len: usize,
-        sink: Sink,
-        data: *mut c_void,
-    ) -> i32;
     fn nr_engine_destroy(page: *mut c_void);
     #[cfg(feature = "navigation")]
     fn nr_engine_commit(
@@ -78,16 +68,7 @@ unsafe extern "C" {
         data: *mut c_void,
     ) -> i32;
     #[cfg(feature = "navigation")]
-    fn nr_engine_ready(page: *mut c_void, state: i32, sink: Sink, data: *mut c_void) -> i32;
-    #[cfg(feature = "navigation")]
-    fn nr_engine_event(
-        page: *mut c_void,
-        window: bool,
-        name: *const c_char,
-        bubbles: bool,
-        sink: Sink,
-        data: *mut c_void,
-    ) -> i32;
+    fn nr_engine_cancel_load(page: *mut c_void);
 }
 
 pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size: usize) {
@@ -99,6 +80,8 @@ pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size
 }
 
 pub(crate) enum TaskWait {
+    #[cfg(feature = "navigation")]
+    Loaded,
     Resources,
     Deadline(Duration),
     Idle,
@@ -169,6 +152,8 @@ impl Session {
         match unsafe { nr_engine_task_wait(self.0.as_ptr()) } {
             u64::MAX => TaskWait::Idle,
             n if n == u64::MAX - 1 => TaskWait::Resources,
+            #[cfg(feature = "navigation")]
+            n if n == u64::MAX - 2 => TaskWait::Loaded,
             nanos => TaskWait::Deadline(Duration::from_nanos(nanos)),
         }
     }
@@ -241,28 +226,8 @@ impl Session {
         })
     }
     #[cfg(feature = "navigation")]
-    pub fn ready(&self, state: i32) -> Result<String, String> {
-        self.call(|p, sink, data| unsafe { nr_engine_ready(p, state, sink, data) })
-    }
-    #[cfg(feature = "navigation")]
-    pub fn event(&self, window: bool, name: &CStr, bubbles: bool) -> Result<String, String> {
-        self.call(|p, sink, data| unsafe {
-            nr_engine_event(p, window, name.as_ptr(), bubbles, sink, data)
-        })
-    }
-    #[cfg(feature = "navigation")]
-    pub fn execute(&self, source: &str, filename: &str) -> Result<String, String> {
-        self.call(|p, sink, data| unsafe {
-            nr_engine_script(
-                p,
-                source.as_ptr(),
-                source.len(),
-                filename.as_ptr(),
-                filename.len(),
-                sink,
-                data,
-            )
-        })
+    pub fn cancel_load(&self) {
+        unsafe { nr_engine_cancel_load(self.0.as_ptr()) }
     }
     pub fn evaluate(&self, source: &str, filename: &str) -> Result<String, String> {
         self.call(|p, sink, data| unsafe {
@@ -293,8 +258,6 @@ impl Session {
         let (status, text) = self.invoke(run);
         match status {
             0 => Ok(text),
-            #[cfg(feature = "navigation")]
-            3 => Ok(text),
             2 => Err("JavaScript execution was terminated".into()),
             _ => Err(format!("JavaScript evaluation failed ({status}): {text}")),
         }

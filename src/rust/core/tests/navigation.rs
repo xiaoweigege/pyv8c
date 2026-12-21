@@ -1,5 +1,5 @@
 use anyhow::Result;
-use pyv8c_core::{Cancel, Document, Environment, Session};
+use pyv8c_core::{Cancel, Document, DocumentResource, Environment, Session};
 use pyv8c_web::document::Snapshot;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -60,7 +60,6 @@ fn redirect_script_snapshot_and_private_profile() -> Result<()> {
         Instant::now() + Duration::from_secs(10),
         &Cancel::new(),
     )?;
-    server.join().unwrap()?;
     assert_eq!(doc.status, 200);
     assert_eq!(doc.url, format!("{origin}/dir/page"));
     let mut tree: Snapshot = serde_json::from_slice(&doc.snapshot())?;
@@ -73,17 +72,41 @@ fn redirect_script_snapshot_and_private_profile() -> Result<()> {
     );
     tree.nodes[0].children.push(0);
     assert!(!tree.is_valid());
-    assert_eq!(doc.scripts.len(), 2);
-    assert_eq!(doc.scripts[0].source, "inline()");
-    assert_eq!(doc.scripts[1].source, "external()");
-    assert!(doc.scripts[1].defer);
+    let scripts: Vec<_> = doc
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.name == "script")
+        .collect();
+    assert_eq!(scripts.len(), 2);
+    assert_eq!(doc.text_content(scripts[0].0 as u32), "inline()");
+    let external = scripts[1].1;
+    assert_eq!(external.attr("src"), Some("b.js"));
+    assert!(external.attr("defer").is_some());
+    let (send, receive) = mpsc::channel();
+    session.submit_resource(
+        DocumentResource::Script(format!("{origin}/scripts/b.js")),
+        &doc.url,
+        Instant::now() + Duration::from_secs(5),
+        Cancel::new(),
+        move |result| {
+            send.send(result).unwrap();
+        },
+    )?;
+    let asset = receive.recv_timeout(Duration::from_secs(3))??.response;
+    assert_eq!(asset.body, b"external()");
+    server.join().unwrap()?;
     let blank = Document::load(
         &session,
         "about:blank",
         Instant::now() + Duration::from_secs(5),
         &Cancel::new(),
     )?;
-    assert!(blank.is_valid() && blank.cookie.is_empty() && blank.scripts.is_empty());
+    assert!(
+        blank.is_valid()
+            && blank.cookie.is_empty()
+            && !blank.nodes.iter().any(|n| n.name == "script")
+    );
     assert_eq!(session.clone().cookie(&origin), tree.cookie);
     assert_eq!(Session::new()?.cookie(&origin), "");
     Ok(())

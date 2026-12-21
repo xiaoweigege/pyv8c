@@ -82,12 +82,12 @@ fn string(arg: &Arg<'_>) -> Result<String, Return> {
         Err(Return::TypeError("Expected a string"))
     }
 }
-fn document(session: &Session, realm: u32) -> Option<&str> {
+fn document(session: &Session, realm: u32) -> Option<String> {
     session
         .timelines
         .get(&realm)?
         .window
-        .and_then(|(_, id)| session.services.document_url(id))
+        .and_then(|(_, id)| session.services.base_uri(id))
 }
 
 pub(super) fn body(session: &mut Session, arg: &Arg<'_>) -> Result<Option<Blob>, Return> {

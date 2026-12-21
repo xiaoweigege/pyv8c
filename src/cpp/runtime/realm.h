@@ -42,6 +42,10 @@ struct Result {
   std::string text;
 };
 
+// Compile and run in the current Context. The entry boundary owns the
+// checkpoint; nested invocations must leave the outer JS stack intact.
+Result RunScript(v8::Local<v8::Context>, std::string_view source, std::string_view filename, bool stringify);
+
 class Realm final {
  public:
   // The installer runs under an isolate and handle scope, on the owner thread.

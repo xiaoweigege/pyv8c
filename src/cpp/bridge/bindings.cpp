@@ -42,6 +42,15 @@ State& Current(v8::Local<v8::Context> ctx) {
 }
 }  // namespace
 
+void CancelLoad(v8::Local<v8::Context> ctx) noexcept {
+  auto& state = Current(ctx);
+  const auto root = state.RealmId(ctx);
+  for (auto& [id, context] : state.contexts) {
+    if (bindings_cancel_load(state.session, root, id))
+      context.Get(state.vm)->SetEmbedderData(state.LoadKey(), v8::Undefined(state.vm));
+  }
+}
+
 void ResetDelivery(v8::Local<v8::Context> ctx) noexcept {
   auto& state = Current(ctx);
   bindings_cancel_deliveries(state.session, state.RealmId(ctx));
@@ -51,8 +60,16 @@ void ResetDelivery(v8::Local<v8::Context> ctx) noexcept {
 
 void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
   auto& state = Current(ctx);
+  const auto id = state.RealmId(ctx);
+  while (const auto child = bindings_retire_child(state.session, id)) {
+    auto next = state.FindContext(child);
+    if (next.IsEmpty()) break;
+    RetireRealm(next);
+  }
   ResetObservers(state, ctx, true);
-  bindings_close_timeline(state.session, state.RealmId(ctx));
+  bindings_close_timeline(state.session, id);
+  state.contexts.erase(id);
+  ctx->SetEmbedderData(state.LoadKey(), v8::Undefined(state.vm));
   ctx->SetEmbedderData(state.TimerKey(), v8::Undefined(state.vm));
   ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
 }
@@ -61,12 +78,13 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 10 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 11 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
 }
 State::~State() {
+  contexts.clear();
   wrappers.clear();
   bindings_close(session);
 }
@@ -148,8 +166,12 @@ void State::Invoke(Id index, const Info& info) try {
     if (entry != overrides.end()) return InvokeOverride(index, entry->second, info);
   }
   switch (slot.route) {
-    case Route::Global:
-      return info.GetReturnValue().Set(ctx->Global());
+    case Route::Global: {
+      const auto target = bindings_global_realm(session, RealmId(ctx), index);
+      auto realm = target == RealmId(ctx) ? ctx : FindContext(target);
+      if (realm.IsEmpty()) return info.GetReturnValue().SetNull();
+      return info.GetReturnValue().Set(realm->Global());
+    }
     case Route::Data:
       return ExecuteData(*this, index, info);
     case Route::Effect:

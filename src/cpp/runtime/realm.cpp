@@ -88,6 +88,16 @@ Result Realm::Run(std::string_view source, std::string_view filename, bool strin
   const bool top_level = !vm->InContext();
   v8::Context::Scope scope(ctx);
   v8::TryCatch catcher(vm);
+  auto result = RunScript(ctx, source, filename, stringify);
+  if (result.status == Result::Terminated) return result;
+  if (top_level) agent_.queue()->PerformCheckpoint(vm);
+  if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+  return result;
+}
+
+Result RunScript(v8::Local<v8::Context> ctx, std::string_view source, std::string_view filename, bool stringify) {
+  auto* vm = v8::Isolate::GetCurrent();
+  v8::TryCatch catcher(vm);
   if (source.size() > v8::String::kMaxLength) return {Result::Exception, "Source exceeds V8 string limit"};
   std::optional<v8::ScriptOrigin> origin;
   if (!filename.empty()) {
@@ -116,8 +126,6 @@ Result Realm::Run(std::string_view source, std::string_view filename, bool strin
     text = message.IsEmpty() ? v8::String::NewFromUtf8Literal(vm, "JavaScript exception") : message->Get();
     catcher.Reset();
   }
-  if (top_level) agent_.queue()->PerformCheckpoint(vm);
-  if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
   if (ok && !stringify) return {Result::Ok, {}};
   v8::String::Utf8Value utf8(vm, text);
   if (!*utf8) throw std::bad_alloc();

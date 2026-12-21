@@ -136,6 +136,19 @@ void State::Service(Id index, const Info& info) {
   ServiceReply out{};
   if (!bindings_service(session, index, id, global ? RealmId(ctx) : 0, args.data(), args.size(), &out))
     throw std::runtime_error("Service failed");
+  // Consume all borrowed output, including links, before a nested script
+  // can mutate the backing storage or detach the current Realm.
+  ReturnService(index, info, out);
+  if (out.pending && !vm->IsExecutionTerminating()) {
+    auto result = RunLoad(RealmId(ctx), true);
+    if (result.status == Result::Exception) throw std::runtime_error(result.text);
+  }
+}
+
+void State::ReturnService(Id index, const Info& info, const ServiceReply& out) {
+  const auto ctx = vm->GetCurrentContext();
+  const auto& slot = view.slots[index];
+  const auto base = kBrands + view.count;
   if (out.kind == ServiceReply::Bind) Bind(info.This(), out.handle, out.brand);
   if (out.kind != ServiceReply::Object && !LinkObjects(ctx, info.This(), out)) return;
   auto result = info.GetReturnValue();
@@ -168,6 +181,13 @@ void State::Service(Id index, const Info& info) {
           info.This()->SetPrivate(realm, key, value).FromMaybe(false))
         result.Set(value);
       return;
+    }
+    case ServiceReply::Window:
+    case ServiceReply::Document: {
+      auto realm = FindContext(static_cast<Id>(out.handle));
+      if (realm.IsEmpty()) return result.SetNull();
+      if (out.kind == ServiceReply::Window) return result.Set(realm->Global());
+      return result.Set(realm->GetEmbedderData(base));
     }
     case ServiceReply::Singleton: {
       const int key = base + static_cast<int>(out.number);
@@ -206,19 +226,21 @@ void Bindings::Environment(std::string_view json) {
     throw std::invalid_argument("Invalid environment");
 }
 void Bindings::Mount(v8::Local<v8::Context> ctx, std::string_view snapshot) {
-  bridge::ServiceReply out{};
-  const auto global = bridge::GlobalId(*state_, ctx);
-  if (!bridge::bindings_mount(state_->session, state_->RealmId(ctx), global, snapshot.data(), snapshot.size(), &out))
-    throw std::invalid_argument("Invalid document snapshot");
-  auto doc = state_->Wrap(ctx, out.brand, out.handle);
-  if (doc.IsEmpty() || !state_->LinkObjects(ctx, doc, out)) throw std::runtime_error("Document creation failed");
-  auto base = bridge::State::kBrands + state_->view.count;
-  ctx->SetEmbedderData(base, doc);
-}
-void Bindings::Ready(v8::Local<v8::Context> ctx, int ready) {
-  auto doc = ctx->GetEmbedderData(bridge::State::kBrands + state_->view.count);
-  if (!doc->IsObject() ||
-      !bridge::bindings_ready(state_->session, state_->Unwrap(doc.As<v8::Object>()), ready))
-    throw std::logic_error("Invalid document transition");
+  state_->Mount(ctx, snapshot);
 }
 }  // namespace pyv8c
+
+namespace pyv8c::bridge {
+void State::Mount(v8::Local<v8::Context> ctx, std::string_view snapshot) {
+  ServiceReply out{};
+  const auto global = GlobalId(*this, ctx);
+  const auto id = RealmId(ctx);
+  if (!bindings_mount(session, id, global, snapshot.data(), snapshot.size(), &out))
+    throw std::invalid_argument("Invalid document snapshot");
+  if (auto token = bindings_origin_token(session, id))
+    ctx->SetSecurityToken(v8::Integer::NewFromUnsigned(vm, token));
+  auto doc = Wrap(ctx, out.brand, out.handle);
+  if (doc.IsEmpty() || !LinkObjects(ctx, doc, out)) throw std::runtime_error("Document creation failed");
+  ctx->SetEmbedderData(kBrands + view.count, doc);
+}
+}  // namespace pyv8c::bridge

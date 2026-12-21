@@ -1,0 +1,125 @@
+#include "bridge/state.h"
+#include "bridge/effects.h"
+#include <effects.h>
+#include <cstdio>
+#include <stdexcept>
+
+namespace pyv8c::bridge {
+namespace {
+using namespace v8;
+
+struct LoadScope {
+  Session* session;
+  std::uint64_t id;
+  ~LoadScope() { bindings_end_load(session, id); }
+};
+
+// Active continuations retain their target in the *owning* Context. Neither
+// the load record in Rust nor the transport holds a persistent V8 root.
+bool Pin(State& state, Local<Context> ctx, const LoadStep& step) {
+  auto* vm = state.vm;
+  auto field = ctx->GetEmbedderData(state.LoadKey());
+  Local<Map> pins;
+  if (field->IsMap()) {
+    pins = field.As<Map>();
+  } else {
+    pins = Map::New(vm);
+    ctx->SetEmbedderData(state.LoadKey(), pins);
+  }
+  auto key = BigInt::NewFromUnsigned(vm, step.ticket);
+  if (step.kind == LoadStep::Release) return pins->Delete(ctx, key).FromMaybe(false);
+  auto target = state.Lookup(step.target);
+  return !target.IsEmpty() && !pins->Set(ctx, key, target).IsEmpty();
+}
+}  // namespace
+
+v8::Local<v8::Context> State::FindContext(Id id) const {
+  auto found = contexts.find(id);
+  return found == contexts.end() ? v8::Local<v8::Context>() : found->second.Get(vm);
+}
+
+void State::CreateContext(v8::Local<v8::Context> parent, Id replace) {
+  v8::Local<v8::Object> proxy;
+  if (replace) {
+    auto old = FindContext(replace);
+    if (old.IsEmpty()) throw std::logic_error("Unknown replacement Realm");
+    // V8 resets the global object, retaining only the proxy identity. Ordinary
+    // removal does not steal it from a detached, still-referenced Window.
+    proxy = old->Global();
+    RetireRealm(old);
+    old->DetachGlobal();
+  }
+  const auto id = bindings_open_timeline(session, 0);
+  if (!id) throw std::runtime_error("Failed to open Realm timeline");
+  try {
+    auto ctx = Install(parent->GetMicrotaskQueue(), id, proxy);
+    if (ctx.IsEmpty()) throw std::runtime_error("Realm installation failed");
+    v8::Context::Scope scope(ctx);
+    Mount(ctx, {});  // Rust already owns the pending snapshot.
+  } catch (...) {
+    if (auto ctx = FindContext(id); !ctx.IsEmpty()) RetireRealm(ctx);
+    else bindings_close_timeline(session, id);
+    throw;
+  }
+}
+
+Result State::RunLoad(Id origin, bool nested) {
+  const auto id = bindings_begin_load(session, origin, nested);
+  if (!id) return {Result::Ok, {}};
+  LoadScope run{session, id};
+  while (!vm->IsExecutionTerminating()) {
+    v8::HandleScope handles(vm);
+    LoadStep step{};
+    if (!bindings_load_step(session, id, &step)) throw std::logic_error("Invalid load instruction");
+    if (step.kind == LoadStep::Done) return {Result::Ok, {}};
+    auto ctx = FindContext(step.realm);
+    if (ctx.IsEmpty()) throw std::logic_error("Unknown load Realm");
+    if (step.kind == LoadStep::Create) {
+      CreateContext(ctx, static_cast<Id>(step.target));
+      continue;
+    }
+    if (step.kind == LoadStep::Drop) {
+      RetireRealm(ctx);
+      continue;
+    }
+    v8::Context::Scope scope(ctx);
+    v8::TryCatch caught(vm);
+    auto* queue = ctx->GetMicrotaskQueue();
+    auto doc = ctx->GetEmbedderData(kBrands + view.count).As<v8::Object>();
+    if (step.result.kind == ServiceReply::Object && WrapService(ctx, doc, step.result).IsEmpty())
+      throw std::logic_error("Invalid load target");
+    bool ok = true;
+    switch (step.kind) {
+      case LoadStep::Links:
+        ok = LinkObjects(ctx, doc, step.result);
+        break;
+      case LoadStep::Retain:
+      case LoadStep::Release:
+        ok = Pin(*this, ctx, step);
+        break;
+      case LoadStep::Script: {
+        auto script = RunScript(ctx, {step.data, step.len}, {step.url, step.url_len}, false);
+        bindings_finish_script(session, step.realm);
+        if (script.status == Result::Terminated) return script;
+        if (script.status == Result::Exception) std::fprintf(stderr, "%s\n", script.text.c_str());
+        break;
+      }
+      case LoadStep::Lifecycle:
+        ok = DispatchLifecycle(ctx, step.target & 1, step.data, step.target & 2, !nested);
+        break;
+      case LoadStep::Dispatch:
+        ok = DispatchTrusted(*this, step.target, step.data, !nested);
+        break;
+      default:
+        throw std::logic_error("Invalid load instruction kind");
+    }
+    if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+    if (!ok || caught.HasCaught()) return {Result::Exception, "Engine load action failed"};
+    const bool invoked = step.kind == LoadStep::Script || step.kind == LoadStep::Lifecycle ||
+                         step.kind == LoadStep::Dispatch;
+    if (!nested && invoked && queue) queue->PerformCheckpoint(vm);
+    if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+  }
+  return {Result::Terminated, {}};
+}
+}  // namespace pyv8c::bridge

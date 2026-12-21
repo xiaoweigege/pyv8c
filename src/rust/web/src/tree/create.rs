@@ -91,6 +91,7 @@ impl Tree {
             } else {
                 2
             },
+            ..Default::default()
         });
         let mut add = |parent: NodeId, kind: u16, name: &str, text: &str| {
             let mut node = LiveNode::new(doc, kind, name, text);

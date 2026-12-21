@@ -40,7 +40,7 @@ flowchart LR
 
 ## 页面任务与时间
 
-- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)在到期定时器、二进制读取、资源交付和取消信号的截止时间之间轮转。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
+- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)先在同一页面树的就绪 Realm 间轮转，再选择到期定时器、二进制读取、资源交付、取消信号或文档加载任务。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
 - [V8 适配器](../src/cpp/bridge/tasks.cpp)只在当前 Context 保存回调、参数和 resolver。一次取出一个就绪任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
 - [时间基准](../src/rust/web/src/timing.rs)使用单调时钟。导航请求在途时旧文档仍可运行，提交后新文档的 `performance.now()` 包含从发起导航到提交的时间。不同文档的 `performance` 对象和 timer ID 空间相互独立。
 
@@ -51,8 +51,8 @@ flowchart LR
 | Python 公共 API | Browser/Profile/Page、同步与异步接口、用户显式扩展 | src/pyv8c/ |
 | PyO3 | Python 对象与 Rust host-client 的边界转换 | src/rust/pyv8c/ |
 | Host client / SDK | 对象句柄、操作等待、公开 Host 生命周期和配置 | src/rust/host-client/、src/rust/sdk/ |
-| Rust core | 请求策略、文档快照、导航、资源、取消和生命周期推进 | src/rust/core/ |
-| Rust IDL / bindings | IDL 校验与加载、能力链接、安装计划和覆盖分类 | src/rust/idl/、src/rust/bindings/ |
+| Rust core | 请求策略、HTML 解析、文档快照、导航与资源传输取消 | src/rust/core/ |
+| Rust IDL / bindings | IDL 校验与加载、能力链接、安装计划、文档推进、窗口关系和覆盖分类 | src/rust/idl/、src/rust/bindings/ |
 | Rust Web | 活动 DOM、选择器、集合、类型化值与 Web API 行为；不依赖 V8/Python | src/rust/web/ |
 | C++ Engine / bridge | V8 初始化、Realm、模板安装、JS 类型转换、原生包装器和回调交接 | src/cpp/embedder/、src/cpp/runtime/、src/cpp/bridge/ |
 | ABI | 跨 DLL 的明确布局和借用/释放契约 | src/abi/ |
@@ -87,6 +87,18 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - [URL 和参数列表](../src/rust/web/src/values.rs)按身份双向更新。V8 让 URL 保留同一个参数列表，单独保留列表不会反向保活 URL。迭代和 `forEach` 共用 Rust 游标，每一步读取最新条目。
 - [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。同文档的 Fetch 和异步 XHR 可以获取 Blob URL。
 - [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。[Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先按类型和重复身份检查列表，序列化运行 getter 后再判断分离和可转移状态。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
+
+## 文档加载与子窗口
+
+- Rust 在 [bindings 的文档控制器](../src/rust/bindings/src/service/loading.rs)管理每个文档的解析位置、脚本资格、子窗口关系、来源、加载屏障及退役决定。core 解析 HTML 为纯数据，owner 将网络结果按票据送回，不能在 owner 等待网络。
+- 由 Rust 逐步下发通用引擎动作，C++ 只在所属 Isolate 上挂载或释放 Context、维护 V8 对象身份和句柄、执行脚本与派发回调。每次回调结束后重新进入 Rust；禁止持有跨回调的借用。同步嵌套执行不提前清空微任务。
+- 顶层与子文档共用加载状态机。导航等待者在顶层加载回调结束后才收到成功。替换、移除或关闭先让旧请求失效，释放对应 Realm 的定时器、监听器及待交付结果。跨文档引用只经 Rust 授权的窗口或文档结果返回。
+
+[分段挂载](../src/rust/web/src/tree/parser.rs)让解析中的脚本只能访问已挂载节点。[脚本队列](../src/rust/bindings/src/service/loading/scripts.rs)区分解析阻塞、defer、完成即执行的 async 和显式关闭 async 的动态外链脚本。内联动态脚本同步执行，退出时恢复外层 currentScript。解析完成后按 interactive → defer → DOMContentLoaded 推进；待外链脚本和子文档解除阻塞，再进入 complete 并派发 load。
+
+[窗口关系](../src/rust/bindings/src/service/loading/frames.rs)以 iframe 节点身份关联活动 Realm。插入时同步创建初始空文档，srcdoc 优先于 src。导航复用窗口代理并换掉 Context；移除后结束整个子树，重插分配新窗口。Rust 根据继承关系、最终 URL 和 sandbox 的同源与脚本限制分配访问身份，[V8 适配器](../src/cpp/bridge/realms.cpp)执行 Context 切换，按 Rust 返回的允许项处理跨源读取。
+
+当前只支持完整缓冲后的 HTML 和经典脚本。未实现流式分词、document.write、模块图、HTML 内联事件属性、完整 CSP/MIME 与 sandbox、站点隔离或跨窗口消息。iframe 使用同一 Isolate 和微任务队列；当前限制为每棵页面树至多 1,000 个 iframe、嵌套 32 层。子文档解析与网络任务不为每个 iframe 另建执行线程。
 
 ## 页面网络与取消
 

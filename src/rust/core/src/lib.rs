@@ -6,7 +6,7 @@ mod network;
 mod request;
 
 pub use anyhow::Error as HttpError;
-pub use document::{Document, Node, Script};
+pub use document::{Document, DocumentResource, Node};
 pub use fetch::{FetchOptions, FetchResponse};
 pub use network::{Cancel, Session};
 pub use pyv8c_web::environment::Environment;

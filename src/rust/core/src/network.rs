@@ -215,12 +215,7 @@ impl Session {
         self.spawn(
             cancel,
             deadline,
-            move |client| async move {
-                let mut remaining = 32 * 1024 * 1024;
-                session
-                    .fetch(&client, request, None, &mut remaining, Some(policy))
-                    .await
-            },
+            move |client| async move { session.fetch(&client, request, None, Some(policy)).await },
             reply,
         )
     }
@@ -250,11 +245,7 @@ impl Session {
     }
 
     async fn host_request(&self, client: Client, request: Request) -> Result<Response> {
-        let mut remaining = 32 * 1024 * 1024;
-        Ok(self
-            .fetch(&client, request, None, &mut remaining, None)
-            .await?
-            .response)
+        Ok(self.fetch(&client, request, None, None).await?.response)
     }
 
     pub(crate) async fn get(
@@ -262,24 +253,13 @@ impl Session {
         client: &Client,
         url: Url,
         document: Option<&Url>,
-        remaining: &mut usize,
-    ) -> Result<TextResponse> {
+    ) -> Result<FetchResponse> {
         let request = Request {
             url: url.into(),
             method: "GET".into(),
             ..Default::default()
         };
-        let response = self
-            .fetch(client, request, document, remaining, None)
-            .await?
-            .response;
-        let body = String::from_utf8(response.body)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        Ok(TextResponse {
-            url: Url::parse(&response.url)?,
-            status: response.status,
-            body,
-        })
+        self.fetch(client, request, document, None).await
     }
 
     async fn fetch(
@@ -287,7 +267,6 @@ impl Session {
         client: &Client,
         mut request: Request,
         document: Option<&Url>,
-        remaining: &mut usize,
         mut policy: Option<FetchOptions>,
     ) -> Result<FetchResponse> {
         request.validate()?;
@@ -361,10 +340,11 @@ impl Session {
             if policy.as_ref().is_some_and(FetchOptions::opaque) {
                 return Ok(FetchResponse::filtered(None));
             }
+            let mut remaining = 32usize * 1024 * 1024;
             let mut bytes = Vec::new();
             while let Some(frame) = response.frame().await {
                 if let Ok(chunk) = frame?.into_data() {
-                    *remaining = remaining
+                    remaining = remaining
                         .checked_sub(chunk.len())
                         .context("navigation body limit exceeded")?;
                     bytes.extend_from_slice(&chunk);
@@ -395,10 +375,4 @@ impl Session {
         }
         bail!("too many redirects")
     }
-}
-
-pub(crate) struct TextResponse {
-    pub url: Url,
-    pub status: u16,
-    pub body: String,
 }

@@ -55,7 +55,9 @@ impl Builder<'_> {
                 (NativeSequence, 1)
             }
             ("AbortSignal", "timeout", Static) => (Scalar, 1),
-            ("AbortSignal", "onabort", Get | Set)
+            ("Window" | "HTMLElement" | "Document", "onload" | "onerror", Get | Set)
+            | ("Document", "onreadystatechange", Get | Set)
+            | ("AbortSignal", "onabort", Get | Set)
             | ("XMLHttpRequest", "onreadystatechange", Get | Set)
             | (
                 "XMLHttpRequestEventTarget",

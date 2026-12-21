@@ -1,5 +1,5 @@
 use anyhow::Result;
-use pyv8c_core::{Cancel, Document, Environment, Request, Response, Session};
+use pyv8c_core::{Cancel, Document, DocumentResource, Environment, Request, Response, Session};
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -94,7 +94,21 @@ fn host_requests_and_documents_share_per_hop_policy() -> Result<()> {
     );
     let page = Document::load(&session, "http://local.invalid/page", deadline, &cancel)?;
     assert_eq!(page.title(), "loaded");
-    assert_eq!(page.scripts[0].source, "ok()");
+    assert_eq!(seen.lock().unwrap().len(), 5); // No eager script I/O before commit.
+    let (send, receive) = mpsc::channel();
+    session.submit_resource(
+        DocumentResource::Script("http://local.invalid/asset".into()),
+        &page.url,
+        deadline,
+        cancel.clone(),
+        move |result| {
+            send.send(result).unwrap();
+        },
+    )?;
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(3))??.response.body,
+        b"ok()"
+    );
     assert_eq!(
         session
             .request(post("error"), deadline, &cancel)

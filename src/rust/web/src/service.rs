@@ -20,6 +20,10 @@ pub enum ResultValue {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Param {
     String,
+    UsvString,
+    ScriptUrl,
+    ScriptText,
+    HtmlText,
     NullableString,
     Node,
     NullableNode,

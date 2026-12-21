@@ -152,7 +152,7 @@ bool QueueObservation(State& state, Local<Object> observer, const ObjectLink& li
     Local<Function> task;
     if (!Function::New(ctx, Notify, pending, 0, ConstructorBehavior::kThrow).ToLocal(&task)) return false;
     ctx->SetEmbedderData(key, pending);
-    ctx->GetMicrotaskQueue()->EnqueueMicrotask(vm, task);
+    if (auto* queue = ctx->GetMicrotaskQueue()) queue->EnqueueMicrotask(vm, task);
   }
   auto pending = ctx->GetEmbedderData(key);
   return pending->IsSet() && !pending.As<Set>()->Add(ctx, observer).IsEmpty();

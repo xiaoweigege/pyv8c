@@ -5,6 +5,7 @@
 namespace pyv8c::bridge {
 struct State;
 std::uint64_t GlobalId(State&, v8::Local<v8::Context>);
+void CancelLoad(v8::Local<v8::Context>) noexcept;
 void ResetDelivery(v8::Local<v8::Context>) noexcept;
 void RetireRealm(v8::Local<v8::Context>) noexcept;
 bool DispatchLifecycle(v8::Local<v8::Context>, bool window, const char* name, bool bubbles, bool top_level);

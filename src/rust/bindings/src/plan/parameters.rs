@@ -86,6 +86,10 @@ fn matches_type(param: Param, ty: &Type) -> bool {
         CreationOptions => union(ty, &["DOMString", "ElementCreationOptions"]),
         ImportOptions => named(ty, "boolean") || union(ty, &["boolean", "ImportNodeOptions"]),
         String | OptionalString(_) | OptionalText => named(ty, "DOMString"),
+        UsvString => named(ty, "USVString"),
+        ScriptUrl => union(ty, &["TrustedScriptURL", "USVString"]),
+        ScriptText => union(ty, &["TrustedScript", "DOMString"]),
+        HtmlText => union(ty, &["DOMString", "TrustedHTML"]),
         NullableString => {
             ty.kind == "nullable"
                 && nested.is_some_and(|inner| {
@@ -222,7 +226,11 @@ impl Builder<'_> {
     fn parameter(&mut self, param: Param) -> Result<Parameter> {
         use Conversion::*;
         let (kind, flags) = match param {
-            Param::String => (Text, 0),
+            Param::String
+            | Param::UsvString
+            | Param::ScriptUrl
+            | Param::ScriptText
+            | Param::HtmlText => (Text, 0),
             Param::Index => (Index, 0),
             Param::Boolean => (Boolean, 0),
             Param::NullToEmpty => (NullToEmpty, 0),

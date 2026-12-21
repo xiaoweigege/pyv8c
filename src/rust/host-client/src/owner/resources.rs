@@ -5,7 +5,7 @@
 use super::{Cancel, Instant, Message, State};
 use super::{Network, Session, Shared};
 #[cfg(feature = "navigation")]
-use pyv8c_core::{FetchOptions, FetchResponse, Request};
+use pyv8c_core::{DocumentResource, FetchOptions, FetchResponse, Request};
 #[cfg(feature = "navigation")]
 use std::{sync::Arc, time::Duration};
 
@@ -28,23 +28,44 @@ pub(super) fn drain(session: &Session, shared: &Shared, network: Option<&Network
         }
         #[cfg(feature = "navigation")]
         if let Some(net) = network
-            && let Some((request, policy, deadline)) = decode(&cmd.meta, cmd.body)
+            && let Some(work) = decode(&cmd.meta, cmd.body)
         {
             let id = cmd.ticket;
             let cancel = Cancel::new();
-            let generation = {
+            let (generation, deadline) = {
                 let mut state = shared.lock().unwrap();
                 if state.pending.is_none() || state.resources.contains_key(&id) {
                     return false;
                 }
+                let deadline = match &work {
+                    Work::Fetch(_, _, deadline) => *deadline,
+                    Work::Resource(..) => {
+                        if let Some(load) = &state.loading {
+                            // Discard any stale outgoing work until CancelLoad
+                            // reaches the owner; never start a fresh transport.
+                            if !state.current(load.id) {
+                                continue;
+                            }
+                            load.deadline
+                        } else {
+                            Instant::now() + Duration::from_secs(300)
+                        }
+                    }
+                };
                 state.resources.insert(id, cancel.clone());
-                state.generation
+                (state.generation, deadline)
             };
+            let document_resource = matches!(work, Work::Resource(..));
             let weak = Arc::downgrade(shared);
-            let submitted = net.submit_fetch(request, policy, deadline, cancel, move |result| {
+            let reply = move |result: Result<FetchResponse, pyv8c_core::HttpError>| {
                 let Some(shared) = weak.upgrade() else { return };
-                let delivery =
-                    Delivery::new(id, generation, result.ok(), Instant::now() >= deadline);
+                let delivery = Delivery::new(
+                    id,
+                    generation,
+                    result.ok(),
+                    Instant::now() >= deadline,
+                    document_resource,
+                );
                 let state = shared.lock().unwrap();
                 if state.generation == generation
                     && state.resources.contains_key(&id)
@@ -52,7 +73,15 @@ pub(super) fn drain(session: &Session, shared: &Shared, network: Option<&Network
                 {
                     let _ = pending.send(Message::Resource(delivery));
                 }
-            });
+            };
+            let submitted = match work {
+                Work::Fetch(request, policy, _) => {
+                    net.submit_fetch(request, policy, deadline, cancel, reply)
+                }
+                Work::Resource(resource, parent) => {
+                    net.submit_resource(resource, &parent, deadline, cancel, reply)
+                }
+            };
             if submitted.is_ok() {
                 continue;
             }
@@ -68,8 +97,27 @@ pub(super) fn drain(session: &Session, shared: &Shared, network: Option<&Network
 }
 
 #[cfg(feature = "navigation")]
-fn decode(meta: &[u8], body: Vec<u8>) -> Option<(Request, FetchOptions, Instant)> {
+enum Work {
+    Fetch(Request, FetchOptions, Instant),
+    Resource(DocumentResource, String),
+}
+
+#[cfg(feature = "navigation")]
+fn decode(meta: &[u8], body: Vec<u8>) -> Option<Work> {
     let mut m: serde_json::Value = serde_json::from_slice(meta).ok()?;
+    if let Some(destination) = m.get("destination") {
+        let parent = m["referrer"].as_str()?.to_owned();
+        let url = || Some(m["url"].as_str()?.to_owned());
+        let resource = match destination.as_str()? {
+            "script" => DocumentResource::Script(url()?),
+            "document" => match m["srcdoc"].as_str() {
+                Some(source) => DocumentResource::Srcdoc(source.to_owned()),
+                None => DocumentResource::Frame(url()?),
+            },
+            _ => return None,
+        };
+        return Some(Work::Resource(resource, parent));
+    }
     let timeout = m["timeout_ms"]
         .as_u64()
         .filter(|t| *t != 0)
@@ -88,7 +136,7 @@ fn decode(meta: &[u8], body: Vec<u8>) -> Option<(Request, FetchOptions, Instant)
         m["redirect"].as_str()?,
     )
     .ok()?;
-    Some((request, options, deadline))
+    Some(Work::Fetch(request, options, deadline))
 }
 
 #[cfg(feature = "navigation")]
@@ -109,21 +157,35 @@ pub(super) struct Delivery {
 }
 #[cfg(feature = "navigation")]
 impl Delivery {
-    fn new(id: u64, generation: u64, result: Option<FetchResponse>, expired: bool) -> Self {
+    fn new(
+        id: u64,
+        generation: u64,
+        result: Option<FetchResponse>,
+        expired: bool,
+        document_resource: bool,
+    ) -> Self {
         let (meta, body) = if expired {
             (br#"{"error":"timeout"}"#.to_vec(), Vec::new())
         } else if let Some(fetched) = result {
             let response = fetched.response;
-            // HTTP field values are ByteStrings, not UTF-8 strings.
-            let headers = response
-                .headers
-                .into_iter()
-                .map(|(key, value)| (key, value.into_iter().map(char::from).collect::<String>()))
-                .collect::<Vec<_>>();
-            let meta = serde_json::json!({
-                "url": response.url, "status": response.status, "statusText": fetched.status_text,
-                "type": fetched.kind, "headers": headers, "redirected": fetched.redirected,
-            });
+            let meta = if document_resource {
+                // Script and frame consumers only need the final URL and status;
+                // raw HTTP headers (including Set-Cookie) stay in the transport.
+                serde_json::json!({"url":response.url,"status":response.status})
+            } else {
+                // HTTP field values are ByteStrings, not UTF-8 strings.
+                let headers = response
+                    .headers
+                    .into_iter()
+                    .map(|(key, value)| {
+                        (key, value.into_iter().map(char::from).collect::<String>())
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "url": response.url, "status": response.status, "statusText": fetched.status_text,
+                    "type": fetched.kind, "headers": headers, "redirected": fetched.redirected,
+                })
+            };
             (meta.to_string().into_bytes(), response.body)
         } else {
             (FAILED.to_vec(), Vec::new())

@@ -29,8 +29,22 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 200 | 66 | 138 | 7979 | 394 |
-| 154.0.8030.0 | 917 | 200 | 66 | 139 | 8309 | 394 |
+| 145.0.7632.162 | 896 | 226 | 80 | 138 | 7939 | 394 |
+| 154.0.8030.0 | 917 | 226 | 80 | 139 | 8269 | 394 |
+
+### W7 文档加载与子窗口
+
+相对 W6，145 和 154 各有 40 个动作从普通占位转为 Rust 行为。已存在的 `window`、`frames`、`self`、`top`、`parent` 五条引用路由和窗口数字索引不重复计数。
+
+| 范围 | 动作数 | 实际行为 |
+| --- | ---: | --- |
+| HTMLScriptElement | 12 | src、text、type、async、defer、noModule 的读写及经典脚本准备、执行和防重入 |
+| HTMLIFrameElement | 6 | src、srcdoc 的读写，contentWindow、contentDocument 的身份与同源限制 |
+| Document、Window | 5 | currentScript、defaultView、length、closed、frameElement |
+| Node、HTMLBaseElement | 3 | baseURI 和 href，外部脚本、相对地址与继承基础 URL |
+| Window、Document、HTMLElement | 14 | onload、onerror 和 Document.onreadystatechange 的 getter/setter，复用 EventTarget。脚本执行异常仍走引擎报告，未完整实现 Window 错误事件。 |
+
+前四行是 `rust_service`，最后一行是 `rust_effect`。[同页对照](../tools/compare_chrome.py)覆盖分段可见性、阻塞与延迟脚本、子文档替换、跨端口读取和移除重插；[原生测试](../src/tests/bindings.cpp)验证包装器、GC 和安全异常；[宿主测试](../tests/python/test_runtime.py)验证取消、关闭与超时恢复。具体限制见[文档加载与子窗口](ARCHITECTURE.md#文档加载与子窗口)。
 
 ### W6 页面网络与取消
 

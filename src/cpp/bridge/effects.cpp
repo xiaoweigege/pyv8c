@@ -223,7 +223,7 @@ void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, cons
     // entry or during termination, even if an earlier listener threw.
     if (step.checkpoint && top_level && !errors.HasTerminated() && !vm->IsExecutionTerminating()) {
       if (errors.HasCaught()) errors.Reset();
-      ctx->GetMicrotaskQueue()->PerformCheckpoint(vm);
+      if (auto* queue = ctx->GetMicrotaskQueue()) queue->PerformCheckpoint(vm);
     }
     if (errors.HasTerminated()) {
       errors.ReThrow();
@@ -604,7 +604,8 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       return info.GetReturnValue().Set(id);
     }
     case Effect::Enqueue:
-      return ctx->GetMicrotaskQueue()->EnqueueMicrotask(vm, info[0].As<v8::Function>());
+      if (auto* queue = ctx->GetMicrotaskQueue()) queue->EnqueueMicrotask(vm, info[0].As<v8::Function>());
+      return;
     default:
       throw std::logic_error("unexpected effect response");
   }

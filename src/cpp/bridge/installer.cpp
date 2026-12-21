@@ -57,6 +57,7 @@ struct Installation {
     auto instance = fn->InstanceTemplate();
     // Wrapper identity and V8-visible reachability edges respectively.
     instance->SetInternalFieldCount(2);
+    if (i == view.window) State::Protect(instance);
     if (row.indexed || (state.trace_probes && state.trace_probes[i]))
       state.AttachProperties(instance, i);
     for (const auto& m : state.Members(row)) {
@@ -200,7 +201,7 @@ struct Installation {
     }
   }
 
-  Local<Context> Create(MicrotaskQueue* queue, Id realm) {
+  Local<Context> Create(MicrotaskQueue* queue, Id realm, Local<Object> proxy) {
     auto& templates = state.templates;
     if (templates.size() != view.count) {
       templates.clear();
@@ -211,11 +212,12 @@ struct Installation {
           templates.back().Reset(vm, MakeTemplate(i));
       }
     }
-    ctx = Context::New(vm, nullptr, templates[view.window].Get(vm)->InstanceTemplate(), {}, {}, queue);
+    ctx = Context::New(vm, nullptr, templates[view.window].Get(vm)->InstanceTemplate(), proxy, {}, queue);
     if (ctx.IsEmpty()) return {};
     Context::Scope scope(ctx);
     // State and templates survive navigation. These identifiers belong to the Context.
     // Set the highest slot first to grow the embedder array only once.
+    ctx->SetEmbedderData(state.LoadKey(), Undefined(vm));
     ctx->SetEmbedderData(state.ResolverKey(), Undefined(vm));
     ctx->SetEmbedderData(state.ObserverKey(), Undefined(vm));
     ctx->SetEmbedderData(state.TimerKey(), Undefined(vm));
@@ -245,6 +247,7 @@ struct Installation {
     }
     // Publish only after bootstrap. Deep handlers must ignore installation itself.
     ctx->SetEmbedderData(State::kState, External::New(vm, &state, kExternalPointerTypeTagDefault));
+    state.contexts.try_emplace(realm, vm, ctx);
     ++state.generation;
     return ctx;
   }
@@ -256,10 +259,10 @@ bool State::EnsureBrand(v8::Local<v8::Context> ctx, Id type) {
   return !installer.Materialize(type).IsEmpty();
 }
 
-v8::Local<v8::Context> State::Install(v8::MicrotaskQueue* queue, Id realm) {
+v8::Local<v8::Context> State::Install(v8::MicrotaskQueue* queue, Id realm, v8::Local<v8::Object> proxy) {
   v8::TryCatch catcher(vm);
   Installation installer{*this, vm, view};
-  auto result = installer.Create(queue, realm);
+  auto result = installer.Create(queue, realm, proxy);
   if (result.IsEmpty() && catcher.HasCaught()) {
     v8::String::Utf8Value message(vm, catcher.Exception());
     throw std::runtime_error(*message ? *message : "V8 template installation failed");

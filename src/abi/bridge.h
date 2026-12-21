@@ -108,7 +108,7 @@ struct ObjectLink {
   enum : Id { Member, Retain, Snapshot, SameObject, Create, Notify, Enqueue } kind;
 };
 struct ServiceReply {
-  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray, Throw, Bind } kind;
+  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray, Throw, Bind, Window, Document } kind;
   Id brand;
   std::uint64_t handle;
   double number;
@@ -116,15 +116,40 @@ struct ServiceReply {
   std::size_t size;
   const ObjectLink* links;
   std::size_t link_count;
+  bool pending;
 };
-static_assert(sizeof(ObjectLink) == 32 && sizeof(ServiceReply) == 56 && sizeof(ServiceInput) == 24 && offsetof(ServiceInput, data) == 16);
+static_assert(sizeof(ObjectLink) == 32 && sizeof(ServiceReply) == 64 && sizeof(ServiceInput) == 24 && offsetof(ServiceInput, data) == 16);
+// One owner-local instruction. Pointers are borrowed until reentry, never
+// retained across a JS invocation. Targets are native IDs, not handles.
+struct LoadStep {
+  enum : Id { Done, Create, Drop, Script, Lifecycle, Dispatch, Links, Retain, Release } kind;
+  Id realm;
+  std::uint64_t target;
+  const char* data;
+  std::size_t len;
+  const char* url;
+  union {
+    std::size_t url_len;   // Script
+    std::uint64_t ticket;  // Retain, Release
+  };
+  ServiceReply result;
+};
+static_assert(sizeof(LoadStep) == 112 && offsetof(LoadStep, result) == 48);
 struct Session;
 extern "C" {
+std::uint64_t bindings_begin_load(Session*, Id origin, bool nested) noexcept;
+bool bindings_load_step(Session*, std::uint64_t run, LoadStep*) noexcept;
+void bindings_end_load(Session*, std::uint64_t run) noexcept;
+void bindings_finish_script(Session*, Id realm) noexcept;
+Id bindings_global_realm(const Session*, Id origin, Id slot) noexcept;
+Id bindings_origin_token(const Session*, Id realm) noexcept;
+Id bindings_child(const Session*, Id realm, Id index) noexcept;
+Id bindings_retire_child(const Session*, Id root) noexcept;
+bool bindings_remote(Session*, Id target, const std::uint16_t* name, size_t len, ServiceReply*) noexcept;
 bool bindings_index(Session*, std::uint64_t, Id, ServiceReply*) noexcept;
 bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, ServiceReply*) noexcept;
 bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
 bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_t, ServiceReply*) noexcept;
-bool bindings_ready(Session*, std::uint64_t, size_t) noexcept;
 bool bindings_environment(Session*, const char*, size_t) noexcept;
 bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;
 Session* bindings_open(const std::uint8_t*, std::size_t, View*, char*, std::size_t) noexcept;

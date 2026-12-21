@@ -66,6 +66,10 @@ impl Resources {
     pub(crate) fn release(&mut self, handle: u64) {
         self.clients.remove(&handle);
     }
+    pub(crate) fn retire(&mut self, commands: &mut Vec<(u64, Vec<u8>)>) {
+        self.reset();
+        commands.extend(self.outbox.drain(..).map(|cmd| (cmd.ticket, cmd.meta)));
+    }
     pub(crate) fn reset(&mut self) {
         for id in self.pending.keys().copied().collect::<Vec<_>>() {
             self.cancel(id);
@@ -149,10 +153,7 @@ fn submit(
 ) -> Option<u64> {
     let id = s.allocate_id();
     let t = s.timelines.get_mut(&realm)?;
-    let origin = t
-        .window
-        .and_then(|(_, doc)| s.services.document_url(doc))
-        .unwrap_or("null");
+    let origin = s.services.loading.origin(realm).unwrap_or("null");
     if request.url.starts_with("blob:") {
         // Acquire while the URL still exists, then queue even local delivery.
         let result = acquire(
@@ -240,21 +241,27 @@ unsafe extern "C" fn bindings_resources(
     data: *mut c_void,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(t) = s.timelines.get_mut(&realm) else {
-            return false;
-        };
-        // Sink only copies borrowed data to the owner batch. It cannot run JS or I/O.
-        for cmd in t.resources.outbox.drain(..) {
-            let bytes = cmd.body.as_ref().map(Blob::bytes).unwrap_or_default();
-            unsafe {
-                emit(
-                    data,
-                    cmd.ticket,
-                    cmd.meta.as_ptr(),
-                    cmd.meta.len(),
-                    bytes.as_ptr(),
-                    bytes.len(),
-                );
+        let load = &mut s.services.loading;
+        for (ticket, meta) in load.outgoing.drain(..) {
+            unsafe { emit(data, ticket, meta.as_ptr(), meta.len(), std::ptr::null(), 0) };
+        }
+        for (&id, t) in &mut s.timelines {
+            if load.root(id) != realm {
+                continue;
+            }
+            // Sink only copies borrowed data to the owner batch. It cannot run JS or I/O.
+            for cmd in t.resources.outbox.drain(..) {
+                let bytes = cmd.body.as_ref().map(Blob::bytes).unwrap_or_default();
+                unsafe {
+                    emit(
+                        data,
+                        cmd.ticket,
+                        cmd.meta.as_ptr(),
+                        cmd.meta.len(),
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    );
+                }
             }
         }
         true
@@ -272,21 +279,29 @@ unsafe extern "C" fn bindings_resource_complete(
     size: usize,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(t) = s.timelines.get_mut(&realm) else {
-            return true;
-        };
-        if !t.resources.pending.contains_key(&id) {
-            return true;
-        }
         if meta.is_null() || (size != 0 && body.is_null()) {
             return false;
         }
         let bytes = unsafe { slice::from_raw_parts(meta, len) };
+        let load = &mut s.services.loading;
+        let payload = if size == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(body, size) }
+        };
+        if load.complete(id, bytes, payload) {
+            return true;
+        }
+        let Some((_, t)) = s
+            .timelines
+            .iter_mut()
+            .find(|(rid, t)| load.root(**rid) == realm && t.resources.pending.contains_key(&id))
+        else {
+            return true;
+        };
         let outcome = match serde_json::from_slice::<Reply>(bytes) {
             Ok(mut reply) => {
-                if size != 0 {
-                    reply.body = unsafe { slice::from_raw_parts(body, size) }.to_vec();
-                }
+                reply.body = payload.to_vec();
                 Ok(reply)
             }
             Err(_) => match serde_json::from_slice::<Failed>(bytes) {

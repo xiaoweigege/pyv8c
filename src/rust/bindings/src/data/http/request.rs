@@ -103,9 +103,8 @@ fn create(session: &mut Session, realm: u32, args: &[Arg<'_>]) -> Result<Request
     };
     let mut request = match input {
         Arg::Handle(id) => snapshot(session, *id).ok_or_else(bad)?,
-        _ => {
-            Request::parse(&string(input)?, document(session, realm)).map_err(Return::TypeError)?
-        }
+        _ => Request::parse(&string(input)?, document(session, realm).as_deref())
+            .map_err(Return::TypeError)?,
     };
     choice(mode, MODE, &mut request.mode)?;
     choice(cache, CACHE, &mut request.cache)?;
@@ -131,8 +130,11 @@ fn create(session: &mut Session, realm: u32, args: &[Arg<'_>]) -> Result<Request
         request.referrer = if value.is_empty() {
             value
         } else {
-            let url = http::resolve(&value, base).map_err(Return::TypeError)?;
-            if base
+            let url = http::resolve(&value, base.as_deref()).map_err(Return::TypeError)?;
+            if session
+                .services
+                .loading
+                .origin(realm)
                 .and_then(|s| http::resolve(s, None).ok())
                 .is_some_and(|doc| doc.origin() == url.origin())
             {

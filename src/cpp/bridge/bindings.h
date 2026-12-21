@@ -31,7 +31,6 @@ class Bindings final {
                 Fn callback, void* data);
   void Environment(std::string_view json);
   void Mount(v8::Local<v8::Context> context, std::string_view snapshot);
-  void Ready(v8::Local<v8::Context> context, int state);
 
  private:
   std::unique_ptr<bridge::State> state_;

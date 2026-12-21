@@ -1,6 +1,7 @@
 //! Environment snapshots and mounted trees belong to the session, never the plan.
 mod graph;
 mod indexed;
+pub(crate) mod loading;
 pub(crate) mod observer;
 use super::{
     call::Session,
@@ -20,7 +21,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Param]> {
     match (owner, key, action) {
-        ("Window", "document" | "navigator" | "screen" | "performance", Action::Get) => Some(&[]),
+        (
+            "Window",
+            "document" | "navigator" | "screen" | "performance" | "length" | "closed"
+            | "frameElement",
+            Action::Get,
+        ) => Some(&[]),
+        ("Document", "defaultView", Action::Get)
+        | ("HTMLIFrameElement", "contentWindow" | "contentDocument", Action::Get) => Some(&[]),
         ("Performance", "now", Action::Method) | ("Performance", "timeOrigin", Action::Get) => {
             Some(&[])
         }
@@ -39,6 +47,7 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
 pub(crate) struct Services {
     env: Environment,
     tree: Tree,
+    pub(crate) loading: loading::Loading,
     graph: Graph,
     mutations: observer::State,
     clocks: std::collections::HashMap<u64, pyv8c_web::timing::TimeOrigin>,
@@ -51,8 +60,8 @@ impl Services {
             ..Self::default()
         }
     }
-    pub(crate) fn document_url(&self, handle: u64) -> Option<&str> {
-        self.tree.document_url(*self.graph.nodes.get(&handle)?)
+    pub(crate) fn base_uri(&self, handle: u64) -> Option<String> {
+        Some(self.tree.base_uri(*self.graph.nodes.get(&handle)?))
     }
     pub fn release(&mut self, handle: u64) {
         self.clocks.remove(&handle);
@@ -80,6 +89,8 @@ enum Kind {
     FrozenArray,
     Throw,
     Bind,
+    Window,
+    Document,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -92,6 +103,7 @@ pub(crate) struct Output {
     len: usize,
     links: *const Link,
     link_count: usize,
+    pending: bool,
 }
 // Every string points into the C++ call frame. Read only after all V8
 // conversions have completed, so reentrant script cannot borrow a mounted tree.
@@ -103,7 +115,7 @@ struct Input {
     ptr: *const u16,
 }
 const _: () = assert!(
-    size_of::<Output>() == 56 && size_of::<Input>() == 24 && std::mem::offset_of!(Input, ptr) == 16
+    size_of::<Output>() == 64 && size_of::<Input>() == 24 && std::mem::offset_of!(Input, ptr) == 16
 );
 mod tag {
     pub const MISSING: u32 = 0;
@@ -283,6 +295,9 @@ impl Session {
             if window == 0 {
                 return None;
             }
+            if matches!(key, "length" | "closed" | "frameElement") {
+                return self.output(self.window_property(window, key)?);
+            }
             let intrinsic = match key {
                 "document" => Some(""),
                 "navigator" => Some("Navigator"),
@@ -312,6 +327,13 @@ impl Session {
             }
         } else if !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
+        }
+        if matches!(
+            (interface, key),
+            ("Document", "defaultView")
+                | ("HTMLIFrameElement", "contentWindow" | "contentDocument")
+        ) {
+            return self.frame_property(receiver, key);
         }
         if interface == "MutationRecord" {
             return self.record_property(receiver, row.member);
@@ -372,13 +394,21 @@ unsafe extern "C" fn bindings_mount(
         if global == 0 || !s.timelines.contains_key(&realm) {
             return None;
         }
-        let doc: Snapshot =
-            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-        if !doc.is_valid() {
-            return None;
-        }
+        let snapshot = if len == 0 {
+            None
+        } else {
+            if bytes.is_null() {
+                return None;
+            }
+            let doc: Snapshot =
+                serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+            if !doc.is_valid() {
+                return None;
+            }
+            Some(doc)
+        };
         s.services.graph.links.clear();
-        let id = s.services.tree.mount(doc);
+        let id = s.services.mount(realm, snapshot)?;
         *out = s.expose(id)?;
         s.timelines.get_mut(&realm)?.window = Some((global, out.handle));
         s.finish_links(out)?;
@@ -391,13 +421,6 @@ unsafe extern "C" fn bindings_environment(s: &mut Session, bytes: *const u8, len
         s.services.env =
             serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
         Some(())
-    })
-}
-#[unsafe(no_mangle)]
-extern "C" fn bindings_ready(s: &mut Session, id: u64, ready: usize) -> bool {
-    guarded(|| {
-        let root = *s.services.graph.nodes.get(&id)?;
-        s.services.tree.ready(root, ready)
     })
 }
 #[unsafe(no_mangle)]
@@ -422,6 +445,8 @@ unsafe extern "C" fn bindings_service(
             unsafe { std::slice::from_raw_parts(args, len) }
         };
         *out = s.serve(slot, receiver, window, inputs)?;
-        s.finish_links(out)
+        s.finish_links(out)?;
+        out.pending = s.services.collect_resources();
+        Some(())
     })
 }

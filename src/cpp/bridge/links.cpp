@@ -113,6 +113,14 @@ bool State::LinkObjects(Local<Context> ctx, Local<Object> receiver, const Servic
 Local<Object> State::WrapService(Local<Context> ctx, Local<Object> receiver, const ServiceReply& reply) {
   Local<Context> realm;
   if (!receiver->GetCreationContext().ToLocal(&realm)) return {};
+  // A child Context can be the first to expose a node of its parent.
+  // Use the owning document from the same graph as the GC links below.
+  for (const auto& link : std::span(reply.links, reply.link_count)) {
+    if (link.kind != ObjectLink::Member || link.handle != reply.handle) continue;
+    if (auto doc = Lookup(link.document); !doc.IsEmpty() && !doc->GetCreationContext().ToLocal(&realm))
+      return {};
+    break;
+  }
   auto object = Wrap(realm, reply.brand, reply.handle);
   if (object.IsEmpty() || !LinkObjects(ctx, receiver, reply)) return {};
   return object;

@@ -565,6 +565,113 @@ PROBE_NETWORK = r"""void (async () => {
 })().catch(e=>{globalThis.w6Network={error:String(e),stack:e.stack}})"""
 
 
+# Keep the synchronous parser timeline separate from independently completing
+# resources. Only the load barrier must order the latter before window.load.
+LOADING = {
+    "/loading": b"""<!doctype html><base href="/assets/">
+<script id="first">
+  const first = document.currentScript;
+  window.w7 = {order:[first.id, first.async, document.readyState,
+                     document.body === null, document.querySelector('#later') === null]};
+  const nested = document.createElement('script');
+  nested.text = 'w7.order.push(document.currentScript === nested)';
+  first.parentNode.append(nested);
+  w7.order.push(document.currentScript === first);
+  nested.remove(); first.parentNode.append(nested, nested.cloneNode(true));
+  document.addEventListener('DOMContentLoaded', () => w7.order.push('dcl', document.readyState));
+  window.addEventListener('load', () => {
+    const child = document.getElementById('parsed');
+    w7.load = [document.readyState, document.currentScript === null,
+      window.asyncSeen === true, child.contentDocument.readyState,
+      child.contentWindow.parsed, child.contentWindow === frames[0]];
+  });
+</script>
+<script defer src="deferred.js"></script>
+<script async src="async.js"></script>
+<script id="blocking" src="blocking.js"></script>
+<body><i id="later"></i>
+<iframe id="parsed" srcdoc="<script>window.parsed=parent===top</script>"></iframe>
+<script>w7.order.push('end', document.readyState, !!document.getElementById('later'))</script>""",
+    "/assets/blocking.js": b"""w7.order.push(document.currentScript.id,
+        document.currentScript.src.endsWith('/assets/blocking.js'),
+        document.getElementById('later') === null, document.readyState);
+        Promise.resolve().then(() => w7.order.push('micro'))""",
+    "/assets/async.js": b"window.asyncSeen = document.currentScript.async",
+    "/assets/deferred.js": b"w7.order.push('defer',document.currentScript.defer,document.readyState)",
+    "/assets/dynamic.js": b"w7.external.push(document.currentScript.id)",
+    "/assets/child": b"""<!doctype html><title>child</title>
+        <script>window.nesting = [parent !== window, top !== parent, frameElement.id]</script>""",
+}
+
+PROBE_LOADING = """void (async () => {
+  const state = globalThis.w7;
+  const wait = target => new Promise(resolve =>
+    target.addEventListener('load', resolve, {once:true}));
+  state.external = [];
+  const external = id => {
+    const el = document.createElement('script');
+    state.external.push(el.async);
+    el.async = false; el.id = id; el.src = 'dynamic.js?' + id;
+    const ready = wait(el); document.body.append(el); return ready;
+  };
+  await Promise.all([external('one'),external('two')]);
+  const bad = document.createElement('script');
+  await new Promise(resolve => {
+    bad.onerror = e => {state.failure = [e.type, e.target === bad]; resolve()};
+    bad.src = 'missing.js'; document.body.append(bad);
+  });
+
+  const frame = document.createElement('iframe');
+  document.body.append(frame);
+  const proxy = frame.contentWindow, initial = frame.contentDocument;
+  state.blank = [length, frames[1] === proxy, initial.URL, initial.defaultView === proxy,
+    initial instanceof proxy.Document, initial instanceof Document, proxy.parent === window,
+    proxy.top === window, proxy.frameElement === frame];
+  const load = async change => {const ready = wait(frame); change(); await ready};
+  await load(() => {frame.srcdoc = '<title>inline</title><iframe id="inner" src="child"></iframe>'});
+  const inline = frame.contentDocument, grandchild = proxy.frames[0];
+  state.srcdoc = [frame.contentWindow === proxy, inline !== initial, inline.URL, inline.title,
+    inline.baseURI === document.baseURI, grandchild.parent === proxy, grandchild.top === window,
+    grandchild.document.title, grandchild.nesting];
+  frame.id = 'direct'; frame.src = 'child';
+  state.precedence = frame.contentDocument === inline;
+  await load(() => frame.removeAttribute('srcdoc'));
+  state.http = [frame.contentWindow === proxy, frame.contentDocument !== inline,
+    frame.contentDocument.URL === frame.src, proxy.nesting, proxy.length];
+  const peer = (await (await fetch('/dir/peer')).json()).origin;
+  await load(() => {frame.src = peer + '/foreign'});
+  let blocked;
+  try { frame.contentWindow.document } catch (e) { blocked = e.name }
+  state.cross = [frame.contentWindow === proxy, frame.contentDocument === null, blocked];
+  frame.remove();
+  state.removed = [length, frames[1] === undefined, frame.contentWindow === null,
+    frame.contentDocument === null, proxy.closed];
+  frame.srcdoc = '<title>again</title>';
+  await load(() => document.body.append(frame));
+  state.again = [frame.contentWindow !== proxy, frames[1] === frame.contentWindow,
+    frame.contentDocument.title, length];
+  frame.remove();
+  globalThis.w7Done = true;
+})().catch(error => {globalThis.w7Error = String(error)})"""
+
+
+def probe_loading(page, url):
+    page.goto(url.removesuffix("/start") + "/loading")
+    page.evaluate(PROBE_LOADING)
+    deadline = monotonic() + 5
+    while True:
+        state, done, error = json.loads(
+            page.evaluate("JSON.stringify([globalThis.w7, globalThis.w7Done, globalThis.w7Error])")
+        )
+        if error:
+            raise RuntimeError(f"Document load probe failed: {error}, {state}")
+        if done:
+            return state
+        if monotonic() >= deadline:
+            raise TimeoutError(f"Document load probe did not complete: {state}")
+        sleep(0.01)
+
+
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -608,6 +715,17 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        path = self.path.partition("?")[0]
+        if path in LOADING or path == "/foreign":
+            body = LOADING.get(path, b"<title>foreign</title>")
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "text/javascript" if path.endswith(".js") else "text/html"
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/dir/peer":
             self.json_reply({"origin": self.server.peer})
             return
@@ -732,6 +850,7 @@ def probe(page, url, reflection, deep_fixture=False):
         "w0": json.loads(page.evaluate(PROBE_W0)),
         "dom": json.loads(page.evaluate(PROBE_DOM)),
         "interfaces": json.loads(page.evaluate(reflection)),
+        "loading": probe_loading(page, url),
     }
 
 
@@ -864,7 +983,7 @@ def main():
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(
         f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events, timers, "
-        "mutations, data objects and networking matched"
+        "mutations, data objects, networking, scripts and frames matched"
     )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")

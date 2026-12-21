@@ -18,6 +18,58 @@ State* Owner(Local<Object> holder, Local<Context>& ctx) {
   return static_cast<State*>(data.As<External>()->Value(kExternalPointerTypeTagDefault));
 }
 
+// V8 performs a token comparison before this slow path. Access policy and
+// the set of properties available after a failed check come from Rust.
+bool Access(Local<Context> caller, Local<Object> holder, Local<Value>) {
+  Local<Context> target;
+  return holder->GetCreationContext().ToLocal(&target) &&
+         caller->GetSecurityToken() == target->GetSecurityToken();
+}
+
+Intercepted Remote(Local<Name> key, const PropertyCallbackInfo<Value>& info) try {
+  Local<Context> target;
+  auto* state = Owner(info.Holder(), target);
+  if (!state || !key->IsString()) return Intercepted::kNo;
+  auto* vm = state->vm;
+  auto current = vm->GetCurrentContext();
+  Local<Context> caller;
+  if (Owner(current->Global(), caller) != state) return Intercepted::kNo;
+  String::Value name(vm, key);
+  ServiceReply out{};
+  if (!*name || !bindings_remote(state->session, state->RealmId(target), *name, name.length(), &out))
+    return Intercepted::kNo;
+  auto result = info.GetReturnValue();
+  switch (out.kind) {
+    case ServiceReply::Window: {
+      auto ctx = state->FindContext(static_cast<Id>(out.handle));
+      if (ctx.IsEmpty()) return Intercepted::kNo;
+      result.Set(ctx->Global());
+      break;
+    }
+    case ServiceReply::Boolean: result.Set(out.number != 0); break;
+    case ServiceReply::Number: result.Set(out.number); break;
+    case ServiceReply::Null: result.SetNull(); break;
+    case ServiceReply::Undefined: result.SetUndefined(); break;
+    case ServiceReply::Throw: {
+      auto error = state->Wrap(current, out.brand, out.handle);
+      if (!error.IsEmpty()) vm->ThrowException(error);
+      break;
+    }
+    default: return Intercepted::kNo;
+  }
+  return Intercepted::kYes;
+} catch (...) {
+  return Intercepted::kNo;
+}
+
+Intercepted RemoteIndex(std::uint32_t key, const PropertyCallbackInfo<Value>& info) {
+  auto* vm = info.GetIsolate();
+  Local<String> text;
+  if (!Integer::NewFromUnsigned(vm, key)->ToString(vm->GetCurrentContext()).ToLocal(&text))
+    return Intercepted::kYes;
+  return Remote(text, info);
+}
+
 Local<Object> Descriptor(Isolate* vm, Local<Value> value, Id flags) {
   Local<Name> names[] = {String::NewFromUtf8Literal(vm, "value"), String::NewFromUtf8Literal(vm, "writable"),
                          String::NewFromUtf8Literal(vm, "enumerable"), String::NewFromUtf8Literal(vm, "configurable")};
@@ -43,9 +95,20 @@ struct Handlers {
     }
   }
 
-  static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id flags, Key key,
+  static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id brand, Id flags, Key key,
                      ServiceReply* reply) {
     if (!flags) return false;
+    if constexpr (!named) {
+      if (brand == state.view.window) {
+        Id target = bindings_child(state.session, state.RealmId(ctx), key);
+        if (!target) return false;
+        if (reply) {
+          reply->kind = ServiceReply::Window;
+          reply->handle = target;
+        }
+        return true;
+      }
+    }
     const auto id = state.Unwrap(holder);
     if (!id) return false;
     if constexpr (named) {
@@ -73,11 +136,18 @@ struct Handlers {
     const Id flags = (named ? row.named : row.indexed).actions[kind];
     constexpr bool read = kind == Probe::Get || kind == Probe::Descriptor;
     ServiceReply reply{};
-    bool handled = Lookup(*state, ctx, holder, flags, key, read ? &reply : nullptr);
+    bool handled = Lookup(*state, ctx, holder, brand, flags, key, read ? &reply : nullptr);
     if constexpr (read) {
-      handled = handled && reply.kind == ServiceReply::Object;
+      handled = handled && (reply.kind == ServiceReply::Object || reply.kind == ServiceReply::Window);
       if (handled) {
-        auto value = state->WrapService(ctx, holder, reply);
+        Local<Object> value;
+        if (reply.kind == ServiceReply::Window) {
+          auto realm = state->FindContext(static_cast<Id>(reply.handle));
+          if (realm.IsEmpty()) return Intercepted::kNo;
+          value = realm->Global();
+        } else {
+          value = state->WrapService(ctx, holder, reply);
+        }
         if (value.IsEmpty()) return Intercepted::kYes;
         if constexpr (kind == Probe::Descriptor) {
           info.GetReturnValue().Set(Descriptor(vm, value, flags));
@@ -135,9 +205,14 @@ struct Handlers {
     Local<Context> ctx;
     auto* state = Owner(info.Holder(), ctx);
     if (!state) return;
-    const auto id = state->Unwrap(info.Holder());
     ServiceReply reply{};
-    if (!id || !bindings_keys(state->session, id, named, &reply)) return;
+    if (!named && info.Data().template As<Uint32>()->Value() == state->view.window) {
+      reply.kind = ServiceReply::Number;
+      reply.number = bindings_child(state->session, state->RealmId(ctx), absent);
+    } else {
+      const auto id = state->Unwrap(info.Holder());
+      if (!id || !bindings_keys(state->session, id, named, &reply)) return;
+    }
     if constexpr (named) {
       // OwnKeys includes the raw supported names even when descriptor lookup
       // hides names present on the prototype. V8 handles expando deduplication.
@@ -159,6 +234,11 @@ struct Handlers {
   }
 };
 }  // namespace
+
+void State::Protect(v8::Local<v8::ObjectTemplate> instance) {
+  instance->SetAccessCheckCallbackAndHandler(
+      Access, v8::NamedPropertyHandlerConfiguration(Remote), v8::IndexedPropertyHandlerConfiguration(RemoteIndex));
+}
 
 void State::AttachProperties(v8::Local<v8::ObjectTemplate> instance, Id brand) {
   using N = Handlers<v8::Local<v8::Name>>;

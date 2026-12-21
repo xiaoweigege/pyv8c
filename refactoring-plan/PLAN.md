@@ -14,7 +14,7 @@
 | W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 已完成 |
 | A1–A8 | W6 前核查 [架构红线](../AGENTS.md)，收敛参数计划、任务、克隆、观察者与跨线程回调 | 已完成 |
 | W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 已完成（常用异步范围） |
-| W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 待实施 |
+| W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 已完成（经典脚本与常用 iframe） |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 待实施 |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 待实施 |
 | W10 | 其他浏览器能力。按页面缺口拆分 Storage、Canvas、SVG、媒体等，逐项定义范围和对照样例 | 待实施 |
@@ -160,7 +160,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 - [AbortSignal](../src/rust/bindings/src/events/signals.rs)负责派生、超时、主动取消和订阅解绑。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行事件回调后重新检查代次。导航、关闭或重新 `open()` 后，旧票据不得交付。C++ 按 Rust 计划转换参数、保留 JS 身份并执行 Promise 和事件指令；[内部 ABI](../docs/ABI.md)只传数据与票据，公开 Host SDK 保持 16。
 - [路由清单](../docs/WEB-API-BRIDGE-COVERAGE.md#W6-页面网络与取消)：145、154 分别有 103、104 个动作从占位转为 Rust 行为，含 11 个 Promise 动作。两版差异来自 154 的 `Request.isReloadNavigation`。动作数不代表完整规范覆盖。
 
-**范围。** HTTP 正文完整缓冲后交付，单次网络响应上限 32 MiB。暂不支持流式正文、FormData、逐块进度、同步 XHR、上传事件、XML 文档解析或跨 Realm Blob URL 共享。XHR 显式用户名、密码参数不支持；非空 integrity 请求拒绝执行。缓存、Referrer-Policy、混合内容及其他 RequestInit 策略尚未完整实现。W7 继续处理文档资源加载与 iframe。
+**范围。** HTTP 正文完整缓冲后交付，单次网络响应上限 32 MiB。暂不支持流式正文、FormData、逐块进度、同步 XHR、上传事件、XML 文档解析或跨 Realm Blob URL 共享。XHR 显式用户名、密码参数不支持；非空 integrity 请求拒绝执行。缓存、Referrer-Policy、混合内容及其他 RequestInit 策略尚未完整实现。文档资源加载与 iframe 见 W7。
 
 ### W6 验收
 
@@ -178,6 +178,34 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 | 3.15t | 9.40 → 9.82 | 697.42 → 650.18 | 19.85 → 20.45 | 171.27 → 178.46 | 1426.56 → 1234.35 | 160.32 → 163.19 |
 
 3.15、3.15t 平均吞吐分别下降 2.12%、6.77%。3.15t 两种顺序分别下降 11.67%、1.83%，每页 CPU 均升高。保留回退记录，幅度和原因仍需单独定位；该基准不衡量 JS Fetch 或 XHR 的吞吐。
+
+## W7 已完成 · 文档加载、经典脚本和 iframe
+
+- [主文档与子文档](../src/rust/core/src/document.rs)使用同一份 HTML 快照格式。[解析游标](../src/rust/web/src/tree/parser.rs)将节点挂载到脚本或 iframe 的插入点，脚本查询看不到后续节点。DOM 变更通过[树的连接、断开和属性通知](../src/rust/web/src/tree/resources.rs)进入同一准备流程，无需注册 MutationObserver。
+- [Rust 加载控制器](../src/rust/bindings/src/service/loading.rs)持有每份文档的进度和资源票据。[经典脚本](../src/rust/bindings/src/service/loading/scripts.rs)区分解析阻塞、defer、async、动态有序外链与同步内联。嵌套执行恢复外层 currentScript，移动或克隆已执行脚本不会重跑。interactive 后等待 defer，再派发 DOMContentLoaded。外链和子文档解除阻塞后进入 complete、load。
+- [iframe](../src/rust/bindings/src/service/loading/frames.rs)插入时同步创建初始空文档，支持 srcdoc 优先、相对地址、HTTP(S)、嵌套窗口、父子引用与数字索引。替换文档复用 WindowProxy，移除后结束子树，重插创建新窗口。跨源读取 contentDocument 返回 null，直接读取子窗口 document 抛 SecurityError。
+- [owner](../src/rust/host-client/src/owner.rs)等待网络时仍可执行宿主操作。导航从提交至顶层 load 回调结束共用原票据和截止时间。取消使旧请求、解析和成功通知失效；仍挂载的文档可以继续执行后来插入的脚本。[V8 适配器](../src/cpp/bridge/realms.cpp)执行 Rust 下发的 Context、引用、脚本、事件动作。移除旧的宿主脚本、ready、事件逐项调用入口；内部 Engine ABI 为 `0x4e520009`，绑定计划 11，公开 Host SDK 保持 16。
+- [覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md#W7-文档加载与子窗口)：两版 IDL 分别新增 26 个 Rust 服务动作、14 个事件动作。已有全局引用路由的行为修正不重复计数。
+
+**范围。** [当前实现](../docs/ARCHITECTURE.md#文档加载与子窗口)先缓冲和解析 HTML，再按插入点暴露 DOM。未实现流式解析、document.write、模块脚本、HTML 内联事件属性、完整 CSP/MIME 和 sandbox、站点隔离或跨窗口消息。iframe 共享页面的 owner、Isolate 和微任务队列。下一阶段为 W8 样式与布局。
+
+### W7 验收
+
+- 复用 `build/runtime-ninja` 增量编译。Rust 16 项、原生 3 项、SDK 2 项通过。单份 wheel 在 Python 3.15 和 3.15t 各通过 19 项 pytest（3.07 s / 3.26 s），两种模式使用同一份 `_pyv8c.pyd`。Clippy、Ruff、格式、布局和 PyO3 审计通过。
+- [本机同页对照](../tools/compare_chrome.py)：Chrome 145.0.7632.162、154.0.8030.0 × 两种解释器 × Trace 关闭 / bindings / deep 共 12 组通过。除 896 / 917 个接口反射外，覆盖解析进度、嵌套脚本、微任务、外链成功和失败、父子加载顺序、子文档替换、跨端口访问及移除重插。
+- [宿主回归](../tests/python/test_runtime.py)以同步信号确认请求进入 loader，再导航、移除或关闭；另验证解析脚本超时后旧流程停下、新动态脚本仍可执行。[原生回归](../src/tests/bindings.cpp)验证子窗口身份、沙箱安全异常和移除后的 GC。
+- 两种解释器各预热后执行 5 轮子脚本无限循环期间超时、导航、关闭，以及子页自移除和再次建页。未观察到旧脚本续跑或错误的加载成功。各轮关闭后分别为 20 线程 / 127 句柄、20 线程 / 128 句柄；预热至末轮私有内存分别为 37.02 → 38.00 MiB、112.41 → 84.12 MiB。
+
+### W7 整页复测
+
+[导航基准](../tools/bench_navigation.py)使用 1 个 Browser、4 个 Profile、64 个 Page，每页预热 2 次，正式 5 轮、每轮每页导航 4 次。按新旧旧新交替比较 W6（`6b067d3`）→ W7，8 个进程各校验二进制摘要、4,224 个请求及页面计算结果。表内每组取两进程均值；P95 在各进程内计算，运行中内存取各轮末中位数后再平均。
+
+| Python | 建页 ms/页 | 页/s | CPU ms/页 | P95 ms | 运行中 MiB | 关闭后 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 3.15 | 9.87 → 9.92 | 675.16 → 676.75 | 20.12 → 20.72 | 165.65 → 166.21 | 1137.30 → 1119.13 | 49.41 → 50.97 |
+| 3.15t | 10.57 → 9.70 | 684.99 → 658.65 | 20.09 → 21.23 | 176.04 → 171.08 | 1379.72 → 1255.42 | 159.46 → 163.23 |
+
+本次 3.15 吞吐变化 +0.24%，3.15t 下降 3.84%；每页 CPU 分别增加 2.97%、5.71%。这套页面包含阻塞和 defer 外链，不包含 iframe。样本量不足以将差异归因于某个组件。
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

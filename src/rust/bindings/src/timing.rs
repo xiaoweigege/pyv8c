@@ -51,29 +51,53 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
     crate::events::retire(session, realm);
-    session.timelines.remove(&realm);
+    let load = &mut session.services.loading;
+    if let Some(mut t) = session.timelines.remove(&realm)
+        && load.root(realm) != realm
+    {
+        t.resources.retire(&mut load.outgoing);
+    }
+    load.retire(realm);
 }
 
 // The owner cannot be blocked on the channel while JS is submitting a read.
 // A nonempty FIFO therefore makes the next wait zero without another wakeup.
 #[unsafe(no_mangle)]
-extern "C" fn bindings_task_wait(session: &Session, realm: u32) -> u64 {
-    let Some(t) = session.timelines.get(&realm) else {
-        return u64::MAX;
-    };
-    if t.resources.outgoing() {
+extern "C" fn bindings_task_wait(session: &mut Session, root: u32) -> u64 {
+    let load = &mut session.services.loading;
+    if load.take_success(root) {
+        return u64::MAX - 2;
+    }
+    let load = &session.services.loading;
+    if !load.outgoing.is_empty() {
         return u64::MAX - 1;
     }
-    if !t.reads.is_empty() || t.resources.runnable() {
-        return 0;
-    }
-    t.timers
-        .deadline()
-        .into_iter()
-        .chain(crate::events::deadline(session, realm))
-        .min()
-        .map_or(u64::MAX, |at| {
-            at.saturating_duration_since(Instant::now()).as_nanos() as u64
+    session
+        .timelines
+        .iter()
+        .filter(|(r, _)| load.root(**r) == root)
+        .map(|(&realm, t)| {
+            if t.resources.outgoing() {
+                return u64::MAX - 1;
+            }
+            if !t.reads.is_empty() || t.resources.runnable() || load.runnable(realm) {
+                return 0;
+            }
+            t.timers
+                .deadline()
+                .into_iter()
+                .chain(crate::events::deadline(session, realm))
+                .min()
+                .map_or(u64::MAX, |at| {
+                    at.saturating_duration_since(Instant::now()).as_nanos() as u64
+                })
+        })
+        .fold(u64::MAX, |wait, next| {
+            if wait == u64::MAX - 1 || next == u64::MAX - 1 {
+                u64::MAX - 1
+            } else {
+                wait.min(next)
+            }
         })
 }
 
@@ -81,9 +105,11 @@ extern "C" fn bindings_task_wait(session: &Session, realm: u32) -> u64 {
 #[derive(Default)]
 struct Task {
     timer: u32,
+    realm: u32,
     resolver: u64,
+    load: bool,
 }
-const _: () = assert!(size_of::<Task>() == 16);
+const _: () = assert!(size_of::<Task>() == 24);
 
 // Rotate over runnable sources. A hot source cannot monopolize an owner.
 #[unsafe(no_mangle)]
@@ -94,12 +120,34 @@ extern "C" fn bindings_begin_task(
     task: *mut Task,
 ) -> bool {
     crate::reply(task, || {
-        let start = session.timelines.get(&realm)?.next_source;
         let now = Instant::now();
-        for offset in 0..4 {
-            let source = (start + offset) % 4;
+        let load = &session.services.loading;
+        let last = load.last;
+        let Some(realm) = session
+            .timelines
+            .iter()
+            .filter(|(r, t)| {
+                load.root(**r) == realm
+                    && (load.runnable(**r)
+                        || !t.reads.is_empty()
+                        || t.resources.runnable()
+                        || t.timers.deadline().is_some_and(|at| at <= now)
+                        || crate::events::deadline(session, **r).is_some_and(|at| at <= now))
+            })
+            .map(|(&r, _)| r)
+            .min_by_key(|r| (*r <= last, *r))
+        else {
+            return Some(Task::default());
+        };
+        session.services.loading.last = realm;
+        let start = session.timelines.get(&realm)?.next_source;
+        for offset in 0..5 {
+            let source = (start + offset) % 5;
             let t = session.timelines.get_mut(&realm)?;
-            let mut selected = Task::default();
+            let mut selected = Task {
+                realm,
+                ..Task::default()
+            };
             match source {
                 0 => {
                     let Some(timer) = t.timers.begin(now) else {
@@ -120,6 +168,12 @@ extern "C" fn bindings_begin_task(
                     }
                     (selected.resolver, *output) = crate::data::network::deliver(session, realm)?;
                 }
+                4 => {
+                    if !session.services.loading.runnable(realm) {
+                        continue;
+                    }
+                    selected.load = true;
+                }
                 _ => {
                     let Some(id) = crate::events::take_due(session, realm) else {
                         continue;
@@ -127,7 +181,7 @@ extern "C" fn bindings_begin_task(
                     *output = DataReply::deadline(id);
                 }
             }
-            session.timelines.get_mut(&realm)?.next_source = (source + 1) % 4;
+            session.timelines.get_mut(&realm)?.next_source = (source + 1) % 5;
             return Some(selected);
         }
         Some(Task::default())

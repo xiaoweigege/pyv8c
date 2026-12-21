@@ -149,12 +149,14 @@ Result Bindings::RunTask(Realm& realm) {
   if (!bridge::bindings_begin_task(state_->session, realm.id(), &payload, &task))
     throw std::logic_error("Invalid task destination");
   const auto id = task.timer;
-  if (!id && !task.resolver && payload.kind == bridge::DataReply::Undefined) return {Result::Ok, {}};
-  Firing firing{id ? state_->session : nullptr, realm.id()};
+  if (!task.load && !id && !task.resolver && payload.kind == bridge::DataReply::Undefined) return {Result::Ok, {}};
+  Firing firing{id ? state_->session : nullptr, task.realm};
   auto* vm = state_->vm;
   v8::Isolate::Scope entered(vm);
   v8::HandleScope handles(vm);
-  const auto ctx = realm.context();
+  if (task.load) return state_->RunLoad(task.realm, false);
+  const auto ctx = task.realm == realm.id() ? realm.context() : state_->FindContext(task.realm);
+  if (ctx.IsEmpty()) throw std::logic_error("Missing task context");
   v8::Context::Scope scope(ctx);
   v8::TryCatch caught(vm);
   v8::Local<v8::Map> table;
@@ -188,10 +190,10 @@ Result Bindings::RunTask(Realm& realm) {
   }
   // Keep the Rust firing scope through the checkpoint. A Promise can clear
   // the current interval or register another nested timer.
-  ctx->GetMicrotaskQueue()->PerformCheckpoint(vm);
+  if (auto* queue = ctx->GetMicrotaskQueue()) queue->PerformCheckpoint(vm);
   if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
   if (firing.Complete() && table->Set(ctx, key, callback).IsEmpty()) {
-    bridge::bindings_discard_timer(state_->session, realm.id(), id);
+    bridge::bindings_discard_timer(state_->session, task.realm, id);
     if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
     throw std::runtime_error("Failed to retain timer callback");
   }

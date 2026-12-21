@@ -1,6 +1,6 @@
-//! A bounded navigation. The engine receives a detached snapshot, never a
-//! parser handle, a network response or an executable task from the I/O pool.
-use crate::{Cancel, Session};
+//! Parse a detached snapshot only. The active document decides when to expose
+//! each node and which resources to request; no JS or engine state travels here.
+use crate::{Cancel, FetchResponse, Response, Session};
 use anyhow::{Context, Result, ensure};
 pub use pyv8c_web::document::{Node, Snapshot};
 use scraper::Html;
@@ -8,19 +8,16 @@ use std::{ops::Deref, time::Instant};
 use url::Url;
 
 #[derive(Debug)]
-pub struct Script {
-    pub url: String,
-    pub source: String,
-    pub external: bool,
-    pub defer: bool,
-    pub node: u32,
-}
-
-#[derive(Debug)]
 pub struct Document {
     tree: Snapshot,
     pub status: u16,
-    pub scripts: Vec<Script>,
+}
+
+/// Resource requested by a live, owner-side parser or DOM insertion.
+pub enum DocumentResource {
+    Script(String),
+    Frame(String),
+    Srcdoc(String),
 }
 
 impl Deref for Document {
@@ -31,14 +28,8 @@ impl Deref for Document {
 }
 
 impl Document {
-    pub fn blank() -> Self {
-        let mut tree = parse("").expect("empty HTML document");
-        tree.url = "about:blank".to_owned();
-        Self {
-            tree,
-            status: 200,
-            scripts: Vec::new(),
-        }
+    pub fn initial_snapshot() -> Vec<u8> {
+        serde_json::to_vec(&Snapshot::blank()).expect("initial document snapshot")
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -46,13 +37,9 @@ impl Document {
     }
 
     pub fn load(session: &Session, url: &str, deadline: Instant, cancel: &Cancel) -> Result<Self> {
-        if url == "about:blank" {
-            session.active(cancel, deadline)?;
-            return Ok(Self::blank());
-        }
         let url = Url::parse(url)?;
         session.run(cancel, deadline, |client| {
-            Self::load_http(session, client, url)
+            Self::load_url(session, client, url, None)
         })
     }
 
@@ -68,99 +55,84 @@ impl Document {
         session.spawn(
             cancel,
             deadline,
-            move |client| async move {
-                if url.as_str() == "about:blank" {
-                    Ok(Self::blank())
-                } else {
-                    Self::load_http(&profile, client, url).await
-                }
-            },
+            move |client| async move { Self::load_url(&profile, client, url, None).await },
             reply,
         )
     }
 
-    async fn load_http(session: &Session, client: wreq::Client, url: Url) -> Result<Self> {
-        let mut remaining = 32 * 1024 * 1024;
-        let response = session.get(&client, url, None, &mut remaining).await?;
-        let url = response.url;
-        let body = response.body;
-        // Avoid scheduling a separate blocking task for a tiny document.
-        // Keep larger parses off the single Profile I/O worker.
+    async fn load_url(
+        session: &Session,
+        client: wreq::Client,
+        url: Url,
+        parent: Option<&Url>,
+    ) -> Result<Self> {
+        if url.as_str() == "about:blank" {
+            let mut tree = Snapshot::blank();
+            tree.initial = false;
+            return Ok(Self { tree, status: 200 });
+        }
+        let response = session.get(&client, url, parent).await?.response;
+        let body = String::from_utf8(response.body)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Self::from_html(session, response.url, body, response.status).await
+    }
+
+    async fn from_html(session: &Session, url: String, body: String, status: u16) -> Result<Self> {
+        // Keep large parses off the single Profile I/O worker.
         let mut tree = if body.len() <= 1024 {
             parse(&body)?
         } else {
             tokio::task::spawn_blocking(move || parse(&body)).await??
         };
-        tree.url = url.to_string();
-        let mut base = None;
-        let mut scripts = Vec::new();
-        for (index, node) in tree.nodes.iter().enumerate() {
-            if node.kind != 1 {
-                continue;
-            }
-            if node.name == "base"
-                && base.is_none()
-                && let Some(href) = node.attr("href")
-            {
-                base = Some(url.join(href).unwrap_or_else(|_| url.clone()));
-            }
-            if !is_classic_script(node) {
-                continue;
-            }
-            let id = index as u32;
-            let script = if let Some(src) = node.attr("src") {
-                if src.trim().is_empty() {
-                    continue;
-                }
-                let request = base.as_ref().unwrap_or(&url).join(src)?;
-                let asset = session
-                    .get(&client, request, Some(&url), &mut remaining)
-                    .await?;
-                if !(200..300).contains(&asset.status) {
-                    continue;
-                }
-                Script {
-                    url: asset.url.into(),
-                    source: asset.body,
-                    external: true,
-                    defer: node.attr("defer").is_some() && node.attr("async").is_none(),
-                    node: id,
-                }
-            } else {
-                Script {
-                    url: url.to_string(),
-                    source: tree.text_content(id),
-                    external: false,
-                    defer: false,
-                    node: id,
-                }
-            };
-            scripts.push(script);
-        }
-        tree.cookie = session.cookie(&tree.url);
-        Ok(Self {
-            tree,
-            status: response.status,
-            scripts,
-        })
+        tree.cookie = session.cookie(&url);
+        tree.url = url;
+        Ok(Self { tree, status })
     }
 }
 
-fn is_classic_script(node: &Node) -> bool {
-    if node.name != "script" || node.attr("nomodule").is_some() {
-        return false;
+impl Session {
+    /// Classic scripts share the transport and cookies but do not expose
+    /// response bytes to JS Fetch. Child documents use the top-level parser.
+    pub fn submit_resource(
+        &self,
+        resource: DocumentResource,
+        referrer: &str,
+        deadline: Instant,
+        cancel: Cancel,
+        reply: impl FnOnce(Result<FetchResponse>) + Send + 'static,
+    ) -> Result<()> {
+        // A missing initiator means top-level navigation to the transport.
+        // Never silently promote an invalid subresource referrer to that case.
+        let parent = Url::parse(referrer)?;
+        let profile = self.clone();
+        self.spawn(
+            cancel,
+            deadline,
+            move |client| async move {
+                let document = match resource {
+                    DocumentResource::Script(url) => {
+                        return profile.get(&client, Url::parse(&url)?, Some(&parent)).await;
+                    }
+                    DocumentResource::Frame(url) => {
+                        Document::load_url(&profile, client, Url::parse(&url)?, Some(&parent))
+                            .await?
+                    }
+                    DocumentResource::Srcdoc(html) => {
+                        Document::from_html(&profile, "about:srcdoc".into(), html, 200).await?
+                    }
+                };
+                let body = document.snapshot();
+                let response = Response {
+                    url: document.tree.url,
+                    status: document.status,
+                    body,
+                    ..Default::default()
+                };
+                Ok(FetchResponse::received(response, None, false, false))
+            },
+            reply,
+        )
     }
-    matches!(
-        node.attr("type")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "" | "text/javascript"
-            | "application/javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-    )
 }
 
 fn parse(source: &str) -> Result<Snapshot> {
@@ -224,6 +196,7 @@ fn parse(source: &str) -> Result<Snapshot> {
         nodes.push(node);
     }
     Ok(Snapshot {
+        initial: false,
         nodes,
         html: html.context("missing html element")?,
         head: head.context("missing head element")?,

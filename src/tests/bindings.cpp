@@ -48,6 +48,28 @@ void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
     weak.SetWeak();
     return weak;
   };
+  // A retained Window outlives removal, but the live Context registry must
+  // not root a detached child after the last JS reference disappears.
+  Check(b, R"JS((() => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = globalThis.savedChild = frame.contentWindow;
+    if (child !== frames[0] || child.document !== frame.contentDocument ||
+        child.parent !== window || child.frameElement !== frame) return false;
+    frame.remove();
+    return frame.contentWindow === null && child.closed && frames.length === 0;
+  })())JS");
+  auto saved = watch("savedChild");
+  Check(b, "delete globalThis.savedChild");
+  vm->LowMemoryNotification();
+  if (!saved.IsEmpty()) throw std::runtime_error("Detached Realm retained a Window");
+  Check(b, R"JS((() => {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', '');
+    document.body.appendChild(frame);
+    try { return frame.contentWindow.document; }
+    catch (e) { return e instanceof DOMException && e.name === 'SecurityError'; }
+    finally { frame.remove(); }
+  })())JS");
   // A foreign URL retains its live list. A cloned file belongs to the
   // receiving Realm, without rooting the source wrapper or the foreign URL.
   Check(b, R"JS((() => {
@@ -163,7 +185,7 @@ void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b,
       {"kind":1,"name":"html","parent":0,"children":[2,3],"attrs":[],"text":""},
       {"kind":1,"name":"head","parent":1,"children":[],"attrs":[],"text":""},
       {"kind":1,"name":"body","parent":1,"children":[],"attrs":[],"text":""}
-    ],"html":1,"head":2,"body":3,"url":"about:blank","cookie":""
+    ],"html":1,"head":2,"body":3,"url":"about:blank","cookie":"","initial":true
   })";
   {
     v8::Isolate::Scope entered(vm);

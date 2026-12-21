@@ -2,6 +2,8 @@
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
 mod resources;
 
+#[cfg(feature = "navigation")]
+use crate::navigation::Load;
 use crate::{
     Override,
     engine::{Interrupt, Session, TaskError, TaskWait},
@@ -35,6 +37,8 @@ enum Message {
     Job(Job),
     #[cfg(feature = "navigation")]
     Resource(resources::Delivery),
+    #[cfg(feature = "navigation")]
+    CancelLoad(u64),
 }
 struct Job {
     id: u64,
@@ -89,6 +93,8 @@ pub(crate) struct State {
     #[cfg(feature = "navigation")]
     navigation: Option<(u64, Cancel)>,
     #[cfg(feature = "navigation")]
+    loading: Option<Load>,
+    #[cfg(feature = "navigation")]
     requests: HashMap<u64, RequestTicket>,
     #[cfg(feature = "navigation")]
     generation: u64,
@@ -97,10 +103,17 @@ pub(crate) struct State {
 }
 impl State {
     #[cfg(feature = "navigation")]
-    fn committed(shared: &Shared) -> u64 {
+    fn committed(shared: &Shared, load: Option<Load>) -> u64 {
         // Only a successful engine commit retires the previous document.
         // A request either wins the race to deliver, or is removed here.
         let mut state = shared.lock().unwrap();
+        state.loading = load;
+        if let Some(load) = &state.loading
+            && !state.current(load.id)
+        {
+            // Cancellation can win while the engine installs the new Context.
+            state.wake_cancel(load.id);
+        }
         state.generation += 1;
         let generation = state.generation;
         state.retire_resources();
@@ -148,11 +161,40 @@ impl State {
         }
     }
     #[cfg(feature = "navigation")]
+    fn wake_cancel(&self, id: u64) {
+        if let Some(sender) = &self.pending {
+            let _ = sender.send(Message::CancelLoad(id));
+        }
+    }
+    #[cfg(feature = "navigation")]
     fn cancel_navigation(&mut self) -> Option<Waiting> {
         let (ticket, cancel) = self.navigation.take()?;
         cancel.cancel();
         self.interrupt(ticket);
+        if self.loading.as_ref().is_some_and(|load| load.id == ticket) {
+            self.wake_cancel(ticket);
+        }
         self.jobs.remove(&ticket)
+    }
+    #[cfg(feature = "navigation")]
+    fn loaded(shared: &Shared) {
+        let mut state = shared.lock().unwrap();
+        let Some(load) = state.loading.take() else {
+            return;
+        };
+        if !state.current(load.id) {
+            return;
+        }
+        state.navigation = None;
+        let waiting = state.jobs.remove(&load.id);
+        drop(state);
+        if let Some(waiting) = waiting {
+            waiting.slot.complete(if Instant::now() >= load.deadline {
+                Err(Error::Timeout)
+            } else {
+                Ok(load.url)
+            });
+        }
     }
     #[cfg(feature = "navigation")]
     fn current(&self, id: u64) -> bool {
@@ -223,6 +265,11 @@ fn next_job(
     loop {
         let delay = match session.task_wait() {
             TaskWait::Idle => return receive.recv().ok(),
+            #[cfg(feature = "navigation")]
+            TaskWait::Loaded => {
+                State::loaded(shared);
+                continue;
+            }
             TaskWait::Resources => {
                 if !resources::drain(session, shared, network) {
                     State::stop(shared);
@@ -257,20 +304,35 @@ fn next_job(
 }
 
 fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
-    // An independent callback has no submitting waiter to enforce a budget.
-    // Only arm the shared watchdog while actually running this JS task.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let watch = {
-        let mut state = shared.lock().unwrap();
+    let mut state = shared.lock().unwrap();
+    #[cfg(feature = "navigation")]
+    let loading = state.loading.as_ref().map(|load| (load.id, load.deadline));
+    #[cfg(not(feature = "navigation"))]
+    let loading: Option<(u64, Instant)> = None;
+    let (id, deadline, watch) = if let Some((id, deadline)) = loading {
+        // Never start JS after cancellation, even when the wakeup is queued
+        // behind a delivery. Reuse goto's original watchdog through load.
+        if !state.jobs.contains_key(&id) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            drop(state);
+            State::abort(shared, id, Error::Timeout);
+            return true;
+        }
+        (id, deadline, None)
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(30);
         let Ok(id) = state.ticket() else { return false };
         let Ok(watch) = State::watch(shared, clock, id, deadline, |shared, id| {
             shared.lock().unwrap().interrupt(id);
         }) else {
             return false;
         };
-        state.active = Some((id, session.interrupt()));
-        watch
+        (id, deadline, Some(watch))
     };
+    state.active = Some((id, session.interrupt()));
+    drop(state);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_task()));
     let closed = {
         let mut state = shared.lock().unwrap();
@@ -282,6 +344,15 @@ fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
     let message = match result {
         Ok(Ok(())) => return !closed,
         Ok(Err(TaskError::Terminated)) if closed => return false,
+        Ok(Err(TaskError::Terminated)) if loading.is_some() => {
+            let cause = if Instant::now() >= deadline {
+                Error::Timeout
+            } else {
+                Error::Failed("JavaScript execution was terminated".into())
+            };
+            State::abort(shared, id, cause);
+            return true;
+        }
         Ok(Err(TaskError::Terminated)) if Instant::now() >= deadline => "callback timed out",
         Ok(Err(TaskError::Terminated)) => "JavaScript execution was terminated",
         Ok(Err(TaskError::Failed(ref error))) => error,
@@ -355,10 +426,7 @@ impl Owner {
                     return;
                 }
                 #[cfg(feature = "navigation")]
-                if let Err(error) = session
-                    .commit(blank_snapshot(), Duration::ZERO)
-                    .and_then(|_| session.ready(2))
-                {
+                if let Err(error) = session.commit(blank_snapshot(), Duration::ZERO) {
                     let _ = ready.send(Err(error));
                     return;
                 }
@@ -370,6 +438,16 @@ impl Owner {
                 {
                     let job = match message {
                         Message::Job(job) => job,
+                        #[cfg(feature = "navigation")]
+                        Message::CancelLoad(id) => {
+                            let mut state = shared.lock().unwrap();
+                            if state.loading.as_ref().is_some_and(|load| load.id == id) {
+                                state.loading = None;
+                                drop(state);
+                                session.cancel_load();
+                            }
+                            continue;
+                        }
                         #[cfg(feature = "navigation")]
                         Message::Resource(delivery) => {
                             if !delivery.finish(&session, &shared) {
@@ -415,16 +493,18 @@ impl Owner {
                                 session.diagnostics(reset).map_err(Error::Failed)
                             }
                             #[cfg(feature = "navigation")]
-                            Work::Commit(document, cancel, started) => crate::navigation::commit(
-                                &session,
-                                *document,
-                                &cancel,
-                                started,
-                                job.deadline.unwrap(),
-                                || {
-                                    State::committed(&shared);
-                                },
-                            ),
+                            Work::Commit(document, cancel, started) => {
+                                let load = Load::commit(
+                                    &session,
+                                    job.id,
+                                    *document,
+                                    &cancel,
+                                    started,
+                                    job.deadline.unwrap(),
+                                )?;
+                                State::committed(&shared, Some(load));
+                                Ok(String::new())
+                            }
                             #[cfg(feature = "navigation")]
                             Work::Replace => {
                                 session
@@ -434,8 +514,7 @@ impl Owner {
                                 if let Some(old) = old {
                                     old.slot.complete(Err(Error::Closed));
                                 }
-                                let generation = State::committed(&shared);
-                                session.ready(2).map_err(Error::Failed)?;
+                                let generation = State::committed(&shared, None);
                                 Ok(generation.to_string())
                             }
                         }));
@@ -445,6 +524,11 @@ impl Owner {
                         session.reset();
                         #[cfg(feature = "navigation")]
                         if state.current(job.id) {
+                            // Commit installed the snapshot but the document is
+                            // still loading. Only TaskWait::Loaded may succeed.
+                            if state.loading.as_ref().is_some_and(|load| load.id == job.id) {
+                                return None;
+                            }
                             state.navigation = None;
                         }
                         state.jobs.remove(&job.id)
@@ -726,5 +810,5 @@ impl Drop for Owner {
 #[cfg(feature = "navigation")]
 fn blank_snapshot() -> &'static [u8] {
     static BLANK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    BLANK.get_or_init(|| Document::blank().snapshot())
+    BLANK.get_or_init(Document::initial_snapshot)
 }

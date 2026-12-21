@@ -15,6 +15,9 @@ pub struct Node {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Only the initial empty document is installed without a navigation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial: bool,
     pub nodes: Vec<Node>,
     pub html: u32,
     pub head: u32,
@@ -33,6 +36,37 @@ impl Node {
 }
 
 impl Snapshot {
+    pub fn blank() -> Self {
+        let element = |name: &str, parent| Node {
+            kind: 1,
+            name: name.into(),
+            parent: Some(parent),
+            ..Node::default()
+        };
+        Self {
+            initial: true,
+            nodes: vec![
+                Node {
+                    kind: 9,
+                    name: "#document".into(),
+                    children: vec![1],
+                    ..Node::default()
+                },
+                Node {
+                    children: vec![2, 3],
+                    ..element("html", 0)
+                },
+                element("head", 1),
+                element("body", 1),
+            ],
+            html: 1,
+            head: 2,
+            body: 3,
+            url: "about:blank".into(),
+            cookie: String::new(),
+        }
+    }
+
     /// Reject invalid references before the engine can observe a partial tree.
     /// The wire format is preorder, so checking one forward traversal proves
     /// reachability, unique parentage and absence of loops without a second map.

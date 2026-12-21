@@ -30,7 +30,8 @@ __declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,st
 __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,
                                                   const char* filename, std::size_t filename_len,
                                                   Sink sink, void* data) noexcept;
-// Owner only. UINT64_MAX means no deadline; UINT64_MAX-1 requests a drain.
+// Owner only. UINT64_MAX means no deadline; UINT64_MAX-1 requests a drain;
+// UINT64_MAX-2 acknowledges a completed top-level load once.
 // Synchronous spans; empty metadata cancels a ticket. No V8 entry during drain/completion.
 __declspec(dllexport) bool nr_engine_resources(EngineSession*, ResourceSink, void*) noexcept;
 __declspec(dllexport) bool nr_engine_resource_complete(EngineSession*, std::uint64_t, const std::uint8_t*,
@@ -44,15 +45,9 @@ __declspec(dllexport) std::int32_t nr_engine_diagnostics(EngineSession*, bool, S
 __declspec(dllexport) std::int32_t nr_engine_trace(EngineSession*, const char* command, std::size_t size,
                                                    Sink, void*) noexcept;
 #ifdef PYV8C_NAVIGATION
-__declspec(dllexport) std::int32_t nr_engine_script(EngineSession*, const char* source, std::size_t size,
-                                                    const char* filename, std::size_t filename_len,
-                                                    Sink sink, void* data) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_commit(EngineSession*, const char*, std::size_t,
                                                     std::uint64_t elapsed_ns, Sink sink,
                                                     void* data) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_ready(EngineSession*, std::int32_t state, Sink sink,
-                                                   void* data) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_event(EngineSession*, bool window, const char* name,
-                                                   bool bubbles, Sink sink, void* data) noexcept;
+__declspec(dllexport) void nr_engine_cancel_load(EngineSession*) noexcept;
 #endif
 }

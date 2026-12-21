@@ -65,14 +65,16 @@ static_assert(sizeof(ObserverRelease) == 24 && offsetof(Effect, value) == 8);
 static_assert(sizeof(EffectArgs) == 64 && sizeof(Effect) == 40);
 struct DataReply;
 struct Task {
-  Id timer;
+  Id timer, realm;
   std::uint64_t resolver;
+  bool load;
 };
-static_assert(sizeof(Task) == 16 && offsetof(Task, resolver) == 8);
+static_assert(sizeof(Task) == 24 && offsetof(Task, resolver) == 8);
 extern "C" {
 Id bindings_open_timeline(Session*, std::uint64_t elapsed_ns) noexcept;
 void bindings_close_timeline(Session*, Id realm) noexcept;
-std::uint64_t bindings_task_wait(const Session*, Id realm) noexcept;
+std::uint64_t bindings_task_wait(Session*, Id realm) noexcept;
+bool bindings_cancel_load(Session*, Id root, Id realm) noexcept;
 bool bindings_begin_task(Session*, Id realm, DataReply*, Task*) noexcept;
 void bindings_discard_timer(Session*, Id realm, Id timer) noexcept;
 bool bindings_finish_timer(Session*, Id realm, bool completed) noexcept;

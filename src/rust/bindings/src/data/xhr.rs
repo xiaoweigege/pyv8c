@@ -189,8 +189,8 @@ fn operate(
                 .timelines
                 .get(&realm)?
                 .window
-                .and_then(|(_, doc)| s.services.document_url(doc));
-            let Ok(mut url) = resolve(&String::from_utf16_lossy(url), base) else {
+                .and_then(|(_, doc)| s.services.base_uri(doc));
+            let Ok(mut url) = resolve(&String::from_utf16_lossy(url), base.as_deref()) else {
                 return Some(Return::Exception("SyntaxError", "Invalid URL"));
             };
             if matches!(async_mode, Arg::Boolean(false))

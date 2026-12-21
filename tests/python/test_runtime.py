@@ -2,8 +2,9 @@
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
-from pyv8c import Browser, Response
+from pyv8c import Browser, NativeError, Response
 from src.tests import wheel
 
 test_isolation = wheel.check_sync
@@ -89,6 +90,108 @@ def test_fetch_cancellation_and_retirement():
             assert not stale.is_set()
             page.close()
         assert cookies == [None, None, None]
+
+
+def test_document_resource_cancellation():
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    stale = threading.Event()
+    base = "https://fixture.invalid/"
+
+    def load(request):
+        path = request.url.removeprefix(base)
+        if path in ("pending.js", "pending.html"):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("owner did not cancel the pending document resource")
+            returned.set()
+            body = b"document.hasFocus()"
+            if path.endswith(".html"):
+                body = b"<script>" + body + b"</script>"
+            return Response(200, body)
+        return Response(
+            200,
+            {
+                "script": b"<script src='pending.js'></script><i id='later'></i>",
+                "frame": b"<iframe id='child' src='pending.html'></iframe>",
+                "spin": b"<body><script>document.title;while(true){}</script><script>document.hasFocus()</script>",
+                "recover.js": b"document.title",
+                "next": b"<script>window.fresh = true</script>",
+            }[path],
+        )
+
+    with Browser() as browser, ThreadPoolExecutor(max_workers=1) as pool:
+        profile = browser.new_profile(loader=load)
+
+        @profile.web_api_overrides.method("Document", "hasFocus")
+        def unexpected():
+            stale.set()
+            return False
+
+        progress = threading.Event()
+
+        @profile.web_api_overrides.getter("Document", "title")
+        def mark():
+            progress.set()
+            return ""
+
+        for resource, action in (("script", "navigate"), ("frame", "remove"), ("frame", "close")):
+            for signal in entered, release, returned:
+                signal.clear()
+            page = profile.new_page()
+            pending = pool.submit(page.goto, base + resource, 6)
+            try:
+                assert entered.wait(3)
+                assert not pending.done()
+                if resource == "script":
+                    assert (
+                        page.evaluate(
+                            "document.readyState === 'loading' && !document.getElementById('later')",
+                            timeout=2,
+                        )
+                        == "true"
+                    )
+                if action == "remove":
+                    page.evaluate("document.getElementById('child').remove()", timeout=2)
+                    assert pending.result(timeout=2) == base + resource
+                    assert page.evaluate("window.length") == "0"
+                else:
+                    if action == "navigate":
+                        page.goto(base + "next", timeout=2)
+                    else:
+                        page.close()
+                    try:
+                        pending.result(timeout=2)
+                    except NativeError:
+                        pass
+                    else:
+                        raise AssertionError("retired navigation reported success")
+            finally:
+                release.set()
+            assert returned.wait(3)
+            if action == "close":
+                page = profile.new_page()
+            if action != "navigate":
+                page.goto(base + "next")
+            assert page.evaluate("fresh && document.readyState === 'complete'") == "true"
+            assert not stale.is_set()
+            page.close()
+
+        # Interrupting a parser script cancels its continuation, not the
+        # ability to execute new dynamic scripts on the committed document.
+        page = profile.new_page()
+        try:
+            page.goto(base + "spin", timeout=1)
+        except TimeoutError:
+            assert progress.is_set()
+        else:
+            raise AssertionError("interrupted script reported a successful navigation")
+        progress.clear()
+        page.evaluate("""
+            const dynamic = document.createElement('script');
+            dynamic.src = 'recover.js'; document.body.append(dynamic);
+        """)
+        assert progress.wait(2)
+        assert not stale.is_set()
 
 
 def test_async():

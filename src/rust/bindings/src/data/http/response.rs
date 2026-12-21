@@ -21,8 +21,8 @@ fn create(
         let [input, code] = args else {
             return Err(bad());
         };
-        let url =
-            http::resolve(&string(input)?, document(session, realm)).map_err(Return::TypeError)?;
+        let url = http::resolve(&string(input)?, document(session, realm).as_deref())
+            .map_err(Return::TypeError)?;
         let status = status(code)?;
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Err(Return::RangeError("Invalid redirect status"));

@@ -89,7 +89,7 @@ with Browser() as browser:
     build/visit315/Scripts/python.exe tools/compare_chrome.py --idl idls/154.0.8030.0.zip --chrome build/verification/chrome154/chrome-win64/chrome.exe --output build/runtime-ninja/compare
     build/visit315/Scripts/python.exe tools/compare_chrome.py --idl idls/154.0.8030.0.zip --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/runtime-ninja/compare
 
-3.15t 对照将 Python 路径改为 build/runtime-ninja/verify-315t/Scripts/python.exe。145 需将 IDL 与 Chrome 路径分别换成 145 版本。该工具核对反射及本地 HTTP fixture 的导航、生命周期、节点变更与收养、选择器及集合、事件、微任务、URL、Blob/File、编解码、结构化克隆、迭代、几何、Fetch、异步 XHR、取消和跨源响应过滤结果；它不是所有 Web API 的全面兼容测试。
+3.15t 对照将 Python 路径改为 build/runtime-ninja/verify-315t/Scripts/python.exe。145 需将 IDL 与 Chrome 路径分别换成 145 版本。该工具核对反射及本地 HTTP fixture 的分段建树、经典脚本顺序、iframe 导航和跨源限制、生命周期、节点变更与收养、选择器及集合、事件、微任务、URL、Blob/File、编解码、结构化克隆、迭代、几何、Fetch、异步 XHR、取消和跨源响应过滤结果；它不是所有 Web API 的全面兼容测试。
 
 ## 重要区分
 

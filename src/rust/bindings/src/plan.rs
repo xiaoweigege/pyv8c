@@ -224,6 +224,9 @@ impl Builder<'_> {
             Some("Error") if parent == ABSENT && definition.name == "DOMException" => 1,
             _ => bail!("unsupported intrinsic parent"),
         };
+        if definition.name == "Window" {
+            item.indexed = PropertyPolicy::collection(false, false);
+        }
         if matches!(definition.name.as_str(), "NodeList" | "HTMLCollection") {
             let named = definition.name == "HTMLCollection";
             let has = |kind: &str| {

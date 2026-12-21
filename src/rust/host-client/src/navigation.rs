@@ -1,58 +1,38 @@
-//! All document steps share one deadline and one cancellation token.
+//! A navigation keeps the same operation ticket and absolute deadline across
+//! HTTP, engine commit, parser tasks, load barriers and the final callbacks.
 use crate::{engine::Session, owner::Error};
 use pyv8c_core::{Cancel, Document};
 use std::time::Instant;
 
-pub fn commit(
-    session: &Session,
-    doc: Document,
-    cancel: &Cancel,
-    started: Instant,
-    deadline: Instant,
-    committed: impl FnOnce(),
-) -> Result<String, Error> {
-    let current = || {
-        if cancel.is_cancelled() {
-            Err(Error::Closed)
-        } else if Instant::now() >= deadline {
-            Err(Error::Timeout)
-        } else {
-            Ok(())
-        }
-    };
-    let step = |run: &dyn Fn() -> Result<String, String>| {
-        current()?;
-        let result = run();
-        current()?;
-        result.map_err(Error::Failed).map(drop)
-    };
-    current()?;
-    let snapshot = doc.snapshot();
-    current()?;
-    session
-        .commit(&snapshot, started.elapsed())
-        .map_err(Error::Failed)?;
-    committed();
-    step(&|| session.ready(0))?;
-    for script in doc.scripts.iter().filter(|s| !s.defer) {
-        step(&|| execute(session, script))?;
-    }
-    step(&|| session.ready(1))?;
-    step(&|| session.event(false, c"readystatechange", false))?;
-    for script in doc.scripts.iter().filter(|s| s.defer) {
-        step(&|| execute(session, script))?;
-    }
-    step(&|| session.event(false, c"DOMContentLoaded", true))?;
-    step(&|| session.ready(2))?;
-    step(&|| session.event(false, c"readystatechange", false))?;
-    step(&|| session.event(true, c"load", false))?;
-    Ok(doc.url.clone())
+pub(crate) struct Load {
+    pub id: u64,
+    pub deadline: Instant,
+    pub url: String,
 }
 
-fn execute(session: &Session, script: &pyv8c_core::Script) -> Result<String, String> {
-    let error = session.execute(&script.source, &script.url)?;
-    if !error.is_empty() {
-        eprintln!("{}: {}", script.url, error);
+impl Load {
+    pub fn commit(
+        session: &Session,
+        id: u64,
+        doc: Document,
+        cancel: &Cancel,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        let snapshot = doc.snapshot();
+        if cancel.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        session
+            .commit(&snapshot, started.elapsed())
+            .map_err(Error::Failed)?;
+        Ok(Self {
+            id,
+            deadline,
+            url: doc.url.clone(),
+        })
     }
-    Ok(String::new())
 }

@@ -1,7 +1,6 @@
 //! Node identity is local to a bindings session, not a document or a JS wrapper.
 //! Adoption changes document membership without renumbering an existing subtree.
 use super::{HTML, MutationKind, Tree};
-use crate::document::Snapshot;
 use std::ops::{Index, IndexMut};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +38,8 @@ pub struct LiveNode {
     pub position: usize,
     pub children: Vec<NodeId>,
     pub form: Option<Box<FormState>>,
+    pub(super) force_async: bool,
+    pub(super) started: bool,
 }
 
 impl LiveNode {
@@ -59,6 +60,8 @@ impl LiveNode {
             attrs: vec![],
             prefix: None,
             form: None,
+            force_async: true,
+            started: false,
         }
     }
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -75,7 +78,10 @@ impl LiveNode {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Document {
+    pub current_script: Option<NodeId>,
+    pub fallback_base: Option<String>,
     pub ready: usize,
     pub url: String,
     pub cookie: String,
@@ -91,7 +97,7 @@ pub(super) struct Arena {
     free: Vec<u32>,
 }
 impl Arena {
-    fn allocate(&mut self, node: LiveNode) -> NodeId {
+    pub(super) fn allocate(&mut self, node: LiveNode) -> NodeId {
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
@@ -145,41 +151,6 @@ impl Tree {
             .get(id.slot as usize)
             .is_some_and(|s| s.generation == id.generation && s.node.is_some())
     }
-    pub fn mount(&mut self, snapshot: Snapshot) -> NodeId {
-        let document = self.new_document(Document {
-            ready: 0,
-            url: snapshot.url,
-            cookie: snapshot.cookie,
-        });
-        // The wire indices are valid preorder only during mounting. Move the
-        // strings and attributes, then convert each edge once.
-        let mut ids = Vec::with_capacity(snapshot.nodes.len());
-        ids.push(document);
-        for n in snapshot.nodes.into_iter().skip(1) {
-            let parent = ids[n.parent.expect("validated parent") as usize];
-            let id = self.arena.allocate(LiveNode {
-                document,
-                kind: n.kind,
-                name: n.name,
-                text: n.text,
-                attrs: n.attrs,
-                namespace: if n.kind == 1 && n.namespace.is_empty() {
-                    HTML.into()
-                } else {
-                    n.namespace
-                },
-                prefix: None,
-                parent: Some(parent),
-                position: self[parent].children.len(),
-                children: Vec::with_capacity(n.children.len()),
-                form: None,
-            });
-            self[parent].children.push(id);
-            ids.push(id);
-        }
-        self.form_inserted(&[document]);
-        document
-    }
     pub fn document_url(&self, id: NodeId) -> Option<&str> {
         Some(&self.documents.get(&id)?.url)
     }
@@ -210,6 +181,7 @@ impl Tree {
                 url: self.documents[&id].url.clone(),
                 cookie: String::new(),
                 ready: 2,
+                ..Default::default()
             });
         }
         self.allocate(LiveNode {
@@ -221,6 +193,9 @@ impl Tree {
             attrs: n.attrs.clone(),
             text: n.text.clone(),
             form: n.form.clone(),
+            // A clone is not parser-inserted, but inherits already-started.
+            force_async: n.attr("async").is_none(),
+            started: n.started,
             parent: None,
             position: 0,
             children: Vec::new(),
@@ -281,6 +256,7 @@ impl Tree {
         self.moved.extend_from_slice(removed);
         self.moved.extend_from_slice(added);
         self.form_inserted(added);
+        self.resource_children_changed(parent, removed, added);
         if self.collecting {
             self.record(
                 parent,

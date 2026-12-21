@@ -4,7 +4,9 @@ mod collection;
 mod create;
 mod forms;
 mod mutation;
+mod parser;
 mod records;
+mod resources;
 mod selector;
 
 use crate::{
@@ -15,7 +17,9 @@ use crate::{
 pub use arena::NodeId;
 use arena::{Arena, Document, LiveNode};
 pub use collection::{Collection, Filter};
+pub use parser::Parser;
 pub use records::{Mutation, MutationKind};
+pub use resources::ResourceChange;
 use std::collections::HashMap;
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 
@@ -31,14 +35,14 @@ pub fn signature(interface: &str, key: &str, action: Action) -> Option<&'static 
         (
             "Document",
             "title" | "readyState" | "URL" | "documentURI" | "cookie" | "body" | "head"
-            | "documentElement" | "doctype" | "implementation",
+            | "documentElement" | "doctype" | "implementation" | "currentScript",
             Get,
         )
         | (
             "Node",
             "textContent" | "nodeValue" | "parentNode" | "parentElement" | "nodeName" | "nodeType"
             | "ownerDocument" | "firstChild" | "lastChild" | "previousSibling" | "nextSibling"
-            | "isConnected" | "childNodes",
+            | "isConnected" | "childNodes" | "baseURI",
             Get,
         )
         | ("DocumentType", "name", Get)
@@ -104,7 +108,10 @@ pub fn signature(interface: &str, key: &str, action: Action) -> Option<&'static 
             dictionary: "GetRootNodeOptions",
             field: "composed",
         }],
-        _ => return forms::signature(interface, key, action),
+        _ => {
+            return resources::signature(interface, key, action)
+                .or_else(|| forms::signature(interface, key, action));
+        }
     })
 }
 
@@ -135,6 +142,7 @@ pub struct Tree {
     moved: Vec<NodeId>,
     collecting: bool,
     mutations: Vec<Mutation>,
+    resources: Vec<ResourceChange>,
     structure: u64,
     attributes: u64,
     rules: DomRules,
@@ -202,6 +210,7 @@ impl Tree {
         }
         self.attributes = self.attributes.wrapping_add(1);
         self.form_attr_changed(id, name);
+        self.resource_attr_changed(id, name);
     }
     fn attribute(&mut self, id: NodeId, key: &str, args: &[Argument]) -> Option<ResultValue> {
         let mut name = args.first()?.text()?.to_owned();
@@ -305,7 +314,14 @@ impl Tree {
                 )
             }
             "getRootNode" => Node(self.root(id)),
-            "isConnected" => Bool(self[self.root(id)].kind == 9),
+            "isConnected" => Bool(self.connected(id)),
+            "baseURI" => Text(self.base_uri(id)),
+            "currentScript" => node(
+                self.documents
+                    .get(&id)?
+                    .current_script
+                    .filter(|&script| self.contains_id(script)),
+            ),
             "hasChildNodes" => Bool(!n.children.is_empty()),
             "hasAttributes" => Bool(!n.attrs.is_empty()),
             "setAttribute" | "toggleAttribute" | "removeAttribute" | "getAttribute"
@@ -401,6 +417,9 @@ impl Tree {
                 Undefined
             }
             "id" | "className" => Text(n.attr(attr).unwrap_or_default().into()),
+            _ if matches!(n.name.as_str(), "script" | "iframe" | "base") => {
+                return self.resource_property(id, key, write, args);
+            }
             _ => return self.form(id, key, write, args),
         })
     }

@@ -61,9 +61,7 @@ pub(super) fn execute(
             ("createObjectURL", [Arg::Handle(id)]) => {
                 let blob = pyv8c_web::binary::Blob::get(session.objects.get(id)?)?;
                 let timeline = session.timelines.get_mut(&realm)?;
-                let document = timeline
-                    .window
-                    .and_then(|(_, id)| session.services.document_url(id));
+                let document = session.services.loading.origin(realm);
                 let url = timeline.object_urls.create(document, blob);
                 return Some(Return::Text(url.encode_utf16().collect()));
             }

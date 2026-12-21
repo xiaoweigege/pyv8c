@@ -94,7 +94,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e520008U; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520009U; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -204,22 +204,6 @@ std::int32_t nr_engine_task_run(EngineSession *session, Sink sink, void *data) n
   });
 }
 #ifdef PYV8C_NAVIGATION
-std::int32_t nr_engine_script(EngineSession *session, const char *source,
-                              std::size_t size, const char *filename,
-                              std::size_t filename_len, Sink sink,
-                              void *data) noexcept {
-  if (!session || !source || !filename || !sink)
-    return 1;
-  return Invoke(sink, data, [&] {
-    const auto result = session->Current().Execute({source, size}, {filename, filename_len});
-    if (result.status == pyv8c::Result::Exception) {
-      sink(data, result.text.data(), result.text.size());
-      return 3; // Script exception, distinct from engine failure or
-                // termination.
-    }
-    return session->Status(result.status);
-  });
-}
 std::int32_t nr_engine_commit(EngineSession *session, const char *snapshot,
                               std::size_t size, std::uint64_t elapsed_ns, Sink sink,
                               void *data) noexcept {
@@ -239,40 +223,10 @@ std::int32_t nr_engine_commit(EngineSession *session, const char *snapshot,
     return 0;
   });
 }
-std::int32_t nr_engine_ready(EngineSession *session, std::int32_t state,
-                             Sink sink, void *data) noexcept {
-  if (!session || !sink)
-    return 1;
-  return Invoke(sink, data, [&] {
-    v8::Isolate::Scope entered(session->vm);
-    v8::HandleScope handles(session->vm);
-    const auto context = session->Current().context();
-    v8::Context::Scope scope(context);
-    session->bindings.Ready(context, state);
-    return 0;
-  });
-}
-std::int32_t nr_engine_event(EngineSession *session, bool window,
-                             const char *name, bool bubbles, Sink sink,
-                             void *data) noexcept {
-  if (!session || !sink || !name)
-    return 1;
-  return Invoke(sink, data, [&] {
-    v8::Isolate::Scope entered(session->vm);
-    v8::HandleScope handles(session->vm);
-    const auto context = session->Current().context();
-    const bool top_level = !session->vm->InContext();
-    v8::Context::Scope scope(context);
-    v8::TryCatch caught(session->vm);
-    const bool ok =
-        pyv8c::bridge::DispatchLifecycle(context, window, name, bubbles, top_level);
-    if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
-      return session->Status(pyv8c::Result::Terminated);
-    if (top_level)
-      context->GetMicrotaskQueue()->PerformCheckpoint(session->vm);
-    if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
-      return session->Status(pyv8c::Result::Terminated);
-    return ok && !caught.HasCaught() ? 0 : 1;
-  });
+void nr_engine_cancel_load(EngineSession* session) noexcept {
+  if (!session || !session->realm) return;
+  v8::Isolate::Scope entered(session->vm);
+  v8::HandleScope handles(session->vm);
+  pyv8c::bridge::CancelLoad(session->realm->context());
 }
 #endif

@@ -19,7 +19,15 @@ struct State {
   std::vector<v8::Global<v8::FunctionTemplate>> templates;
   Session* session;
   static constexpr int kState = 1, kBrands = 2, kSingletonCount = 4;
-  v8::Local<v8::Context> Install(v8::MicrotaskQueue*, Id realm);
+  // Only live V8 Contexts are pinned here. Rust owns their relationships,
+  // lifetimes, access tokens and the instructions delivered to each Realm.
+  std::unordered_map<Id, v8::Global<v8::Context>> contexts;
+  v8::Local<v8::Context> FindContext(Id) const;
+  v8::Local<v8::Context> Install(v8::MicrotaskQueue*, Id realm, v8::Local<v8::Object> proxy = {});
+  void Mount(v8::Local<v8::Context>, std::string_view);
+  void CreateContext(v8::Local<v8::Context>, Id replace);
+  Result RunLoad(Id origin, bool nested);
+  static void Protect(v8::Local<v8::ObjectTemplate>);
   v8::Local<v8::String> Text(Id offset) const {
     return v8::String::NewFromUtf8(vm, view.strings + offset, v8::NewStringType::kInternalized)
         .ToLocalChecked();
@@ -48,9 +56,11 @@ struct State {
   }
   int TimerKey() const { return RealmKey() + 2; }
   int ResolverKey() const { return RealmKey() + 4; }
+  int LoadKey() const { return RealmKey() + 5; }
   int ObserverKey() const { return RealmKey() + 3; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
+  void ReturnService(Id, const Info&, const ServiceReply&);
   struct Override {
     std::string fixed;
     Bindings::Fn callback;
