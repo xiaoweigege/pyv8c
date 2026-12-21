@@ -30,16 +30,16 @@ with Browser(trace=True) as browser:
     page = browser.new_page()
     page.evaluate("""
         for (let i = 0; i < 3; i++) {
-            try { document.createElement('span') } catch {}
+            document.createRange();
         }
     """, filename="startup.js")
 
     report = page.trace_report(limit=None)
     for group in report.groups:
         event = group.sample
-        if event.outcome == "throw" or event.route == "unimplemented_promise":
+        if event.outcome == "throw" or event.route in ("unimplemented", "unimplemented_promise"):
             print(group.count, event.script, event.interface, event.member, event.route)
-    # 3 startup.js Document createElement unimplemented
+    # 3 startup.js Document createRange unimplemented
     print(json.dumps(asdict(report), ensure_ascii=False))
     batch = page.read_trace()
     assert len(batch.events) == report.total
@@ -51,7 +51,7 @@ with Browser(trace=True) as browser:
 |---|---|
 | `total`、`dropped` | 本批已保留的事件数、因容量限制未保留的事件数。下列统计仅计入前者。 |
 | `unimplemented` | 实际走 `unimplemented` 或 `unimplemented_promise` 的调用次数。构造器缺少 `new` 时的 `illegal_constructor` 单独归类。 |
-| `exceptions` | 绑定同步抛错的次数。包括 JS 捕获的错误及 `throw null`，不含 Promise 后续拒绝。同步抛错的占位实现同时计入 `unimplemented`。 |
+| `exceptions` | 绑定同步抛错的次数。包括 JS 捕获的错误及 `throw null`，不含 Promise 后续拒绝。正常[占位调用](IDL.md#未实现成员)记录为 `return`，不会增加异常数。 |
 | `probes` | 深度模式的属性探针记录数，一次 JS 操作可能触发多个探针。 |
 | `group_count`、`groups` | 完整分组数及本次返回的分组。每个 `TraceGroup` 含 `count` 和首条原始事件 `sample`。 |
 

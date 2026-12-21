@@ -41,7 +41,7 @@ flowchart LR
 | Host client / SDK | 对象句柄、操作等待、公开 Host 生命周期和配置 | src/rust/host-client/、src/rust/sdk/ |
 | Rust core | 请求策略、文档快照、导航、资源、取消和生命周期推进 | src/rust/core/ |
 | Rust IDL / bindings | IDL 校验与加载、能力链接、安装计划和覆盖分类 | src/rust/idl/、src/rust/bindings/ |
-| Rust Web | 类型化值、Web API 行为及声明式能力；不依赖 V8/Python | src/rust/web/ |
+| Rust Web | 活动 DOM、选择器、集合、类型化值与 Web API 行为；不依赖 V8/Python | src/rust/web/ |
 | C++ Engine / bridge | V8 初始化、Realm、模板安装、JS 类型转换、原生包装器和回调交接 | src/cpp/embedder/、src/cpp/runtime/、src/cpp/bridge/ |
 | ABI | 跨 DLL 的明确布局和借用/释放契约 | src/abi/ |
 | 离线工具 | IDL 定义包、环境采集、覆盖分析与 Chrome 对照 | tools/idl/、tools/environment/ |
@@ -53,9 +53,15 @@ flowchart LR
 1. idls/<版本>.zip 保存 manifest.json、definitions.json 和 exposure.json。它定义可见接口、继承、成员顺序/描述符、Web IDL 签名与 Realm 暴露范围。
 2. Rust IDL loader 校验包；bindings linker 将目标 Realm 的定义与可信 Rust capability 表链接成只读计划。调用槽属于该计划，不是公开 Host ABI。
 3. C++ 通用安装器按计划创建 V8 的函数/属性/原型；普通成员的 route、签名和实现来自 Rust。
-4. 未实现成员保留正确反射形状，但调用时必须表现为明确占位、非法构造或拒绝 Promise。不得伪造成功结果。
+4. 未实现成员保留 IDL 反射形状。[占位策略](IDL.md#未实现成员)只作用于未实现路由：Rust 校验接收者、维护身份、计数和提醒，V8 返回空值、空实例或兑现为空值的 Promise。真实实现及用户覆盖的错误按原路径传播。
 
 Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Profile 仅对受支持字段作隔离覆盖。IDL exposure 与设备、语言、屏幕等普通环境设置保持分离。
+
+## 动态 DOM 的所有权
+
+1. [core](../src/rust/core/src/document.rs) 解析初始 HTML 并提交快照。[Tree](../src/rust/web/src/tree/arena.rs) 挂载后持有节点和文档状态。树序来自父子边，节点身份是会话内的槽位和代次。移动或收养不改变身份。
+2. [树变更](../src/rust/web/src/tree/mutation.rs)、[选择器](../src/rust/web/src/tree/selector.rs)和[集合](../src/rust/web/src/tree/collection.rs)共享这份状态。查询时直接借用树，不重新解析 HTML。静态列表保存身份，实时列表按需读取或刷新。
+3. [bindings](../src/rust/bindings/src/service/graph.rs) 将已暴露节点和集合的可达关系交给 [V8](../src/cpp/bridge/links.cpp)。连接树由文档保活；脱离子树可由任一仍可达的子孙或集合保活。弱句柄回收后释放对应关系，未暴露且无引用的根在一次变更结束时回收。跨 Realm 复用已有包装器，不在不同 Isolate 之间共享对象。
 
 ## 不能越过的边界
 

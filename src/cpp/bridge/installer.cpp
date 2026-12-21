@@ -16,7 +16,7 @@ struct Installation {
   const View& view;
   Local<Context> ctx;
 
-  int ConstructorKey(Id i) const { return State::kBrands + view.count + 4 + i; }
+  int ConstructorKey(Id i) const { return State::kBrands + view.count + State::kSingletonCount + i; }
 
   Local<String> Text(Id offset) { return state.Text(offset); }
   Local<Name> Key(Id offset) {
@@ -56,8 +56,10 @@ struct Installation {
     fn->SetLength(row.length);
     if (row.parent != absent) fn->Inherit(state.templates[row.parent].Get(vm));
     auto instance = fn->InstanceTemplate();
-    instance->SetInternalFieldCount(1);
-    if (state.trace_probes && state.trace_probes[i]) state.AttachProbes(instance, i);
+    // Wrapper identity and V8-visible reachability edges respectively.
+    instance->SetInternalFieldCount(2);
+    if (row.indexed || (state.trace_probes && state.trace_probes[i]))
+      state.AttachProperties(instance, i);
     for (const auto& m : state.Members(row)) {
       if (m.site != Site::Instance) continue;
       auto key = Key(m.name);
@@ -171,7 +173,12 @@ struct Installation {
     if (row.shape != Shape::Callback) {
       Local<Value> prototype;
       if (!fn->Get(ctx, String::NewFromUtf8Literal(vm, "prototype")).ToLocal(&prototype) ||
-          !prototype->IsObject() || !InstallSite(i, Site::Prototype, prototype.As<Object>())) return {};
+          !prototype->IsObject()) return {};
+      if (row.error_prototype) {
+        auto intrinsic = Exception::Error(String::Empty(vm)).As<Object>()->GetPrototype();
+        if (!prototype.As<Object>()->SetPrototype(ctx, intrinsic).FromMaybe(false)) return {};
+      }
+      if (!InstallSite(i, Site::Prototype, prototype.As<Object>())) return {};
     }
     if (!InstallSite(i, Site::Interface, fn)) return {};
     ctx->SetEmbedderDataV2(State::kBrands + i, templ->InstanceTemplate());

@@ -1,68 +1,156 @@
-#include "bridge/state.h"
+#include "bridge/service_inputs.h"
 #include <stdexcept>
-#include <optional>
 
 namespace pyv8c::bridge {
-struct Input {
-  const uint16_t* data;
-  size_t size;
-};
-struct Output {
-  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray } kind;
-  Id brand;
-  uint64_t handle;
-  double number;
-  const uint16_t* data;
-  size_t size;
-};
-static_assert(sizeof(Output) == 40 && sizeof(Input) == 16);
-extern "C" {
-bool bindings_mount(Session*, const char*, size_t, Output*) noexcept;
-bool bindings_ready(Session*, uint64_t, size_t) noexcept;
-bool bindings_environment(Session*, const char*, size_t) noexcept;
-bool bindings_service(Session*, Id, uint64_t, bool, const Input*, size_t, Output*) noexcept;
+namespace {
+void TypeError(v8::Isolate* vm, const char* message) {
+  vm->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(vm, message).ToLocalChecked()));
 }
+}  // namespace
+
+bool ServiceInputs::Read(State& state, const Info& info) {
+  auto* vm = state.vm;
+  const auto ctx = vm->GetCurrentContext();
+  // No Rust borrow may span a ToString or dictionary getter. Do not retry
+  // a conversion if it throws. V8 propagates the original thrown value.
+  for (Id i = 0; i < count_; ++i) {
+    const auto& param = params_[std::min<size_t>(i, params_.size() - 1)];
+    auto& arg = inputs_[i];
+    auto value = info[i];
+    if ((param.flags & Parameter::Optional) && value->IsUndefined()) continue;
+    if ((param.flags & Parameter::Nullable) && value->IsNullOrUndefined()) {
+      arg.tag = ServiceInput::Null;
+      continue;
+    }
+    auto set_string = [&] {
+      v8::Local<v8::String> text;
+      if (!value->ToString(ctx).ToLocal(&text)) return false;
+      auto& str = strings_[i].emplace(vm, text);
+      if (!*str && text->Length()) return false;
+      arg.tag = ServiceInput::Text;
+      arg.data = *str;
+      arg.size = static_cast<Id>(str.length());
+      return true;
+    };
+    switch (param.kind) {
+      case Parameter::Node:
+      case Parameter::NodeOrText: {
+        const auto handle = value->IsObject() ? state.Unwrap(value.As<v8::Object>()) : 0;
+        if (handle && bindings_is_node(state.session, handle)) {
+          arg.tag = ServiceInput::Node;
+          arg.payload = handle;
+          break;
+        }
+        if (param.kind == Parameter::Node) {
+          TypeError(vm, "Expected a Node");
+          return false;
+        }
+        if (!set_string()) return false;
+        break;
+      }
+      case Parameter::Index: {
+        auto index = value->Uint32Value(ctx);
+        if (index.IsNothing()) return false;
+        arg.tag = ServiceInput::Index;
+        arg.payload = index.FromJust();
+        break;
+      }
+      case Parameter::InvertedBooleanOptions:
+      case Parameter::StringOptions: {
+        const bool dictionary = value->IsObject() || value->IsNull();
+        if (value->IsObject()) {
+          const auto options = value.As<v8::Object>();
+          if (param.reserved_field != absent) {
+            v8::Local<v8::Value> reserved;
+            if (!options->Get(ctx, state.Text(param.reserved_field)).ToLocal(&reserved))
+              return false;
+            if (!reserved->IsNullOrUndefined()) {
+              TypeError(vm, "Unsupported dictionary field");
+              return false;
+            }
+          }
+          if (!options->Get(ctx, state.Text(param.name)).ToLocal(&value)) return false;
+        }
+        if (param.kind == Parameter::InvertedBooleanOptions) {
+          arg.tag = ServiceInput::Boolean;
+          arg.payload = value->BooleanValue(vm) != dictionary;
+          break;
+        }
+        if (value->IsNullOrUndefined()) break;
+        if (!dictionary) {
+          if (value->ToString(ctx).IsEmpty()) return false;
+          break;
+        }
+        if (!set_string()) return false;
+        break;
+      }
+      case Parameter::NullToEmpty:
+        if (value->IsNull()) value = v8::String::Empty(vm);
+        [[fallthrough]];
+      case Parameter::Text:
+        if (!set_string()) return false;
+        break;
+      case Parameter::BooleanField:
+        if (!value->IsNullOrUndefined()) {
+          if (!value->IsObject()) {
+            TypeError(vm, "Expected a dictionary");
+            return false;
+          }
+          if (!value.As<v8::Object>()->Get(ctx, state.Text(param.name)).ToLocal(&value)) return false;
+        }
+        [[fallthrough]];
+      case Parameter::Boolean:
+        arg.tag = ServiceInput::Boolean;
+        arg.payload = value->BooleanValue(vm);
+        break;
+    }
+  }
+  return true;
+}
+
 void State::Service(Id index, const Info& info) {
   const auto ctx = vm->GetCurrentContext();
   const auto& slot = view.slots[index];
   const auto base = kBrands + view.count;
   const bool global = info.This() == ctx->Global();
   auto id = Unwrap(info.This());
-  if (slot.count > 2 || slot.count > static_cast<Id>(info.Length()) ||
-      !bindings_override_receiver(session, index, id, global)) {
-    vm->ThrowException(
-        v8::Exception::TypeError(v8::String::NewFromUtf8Literal(vm, "Invalid receiver or arguments")));
-    return;
+  if (!info.IsConstructCall() && !bindings_receiver(session, index, id, global))
+    return TypeError(vm, "Illegal invocation");
+  const auto supplied = static_cast<Id>(info.Length());
+  if (supplied < slot.required) return TypeError(vm, "Missing required argument");
+
+  ServiceInputs input({view.parameters + slot.first, slot.count}, supplied);
+  if (!input.Read(*this, info)) return;
+  auto args = input.values();
+  if (info.IsConstructCall() && slot.cache) {
+    auto doc = ctx->GetEmbedderData(base);
+    if (!doc->IsObject()) return TypeError(vm, "Missing document");
+    id = Unwrap(doc.As<v8::Object>());
+  } else if (global && slot.cache) {
+    id = ctx->GetEmbedderData(base + slot.cache)->IsObject();
   }
-  std::optional<v8::String::Value> strings[2];
-  Input input[2]{};
-  for (unsigned i = 0; i < slot.count; ++i) {
-    v8::Local<v8::String> text;
-    if (!info[i]->ToString(ctx).ToLocal(&text)) return;
-    auto& str = strings[i].emplace(vm, text);
-    input[i] = {*str, static_cast<size_t>(str.length())};
-  }
-  if (global && slot.first > 0) id = ctx->GetEmbedderData(base + slot.first)->IsObject();
-  Output out{};
-  if (!bindings_service(session, index, id, global, input, slot.count, &out))
+  ServiceReply out{};
+  if (!bindings_service(session, index, id, global, args.data(), args.size(), &out))
     throw std::runtime_error("Service failed");
+  if (out.kind == ServiceReply::Bind) Bind(info.This(), out.handle, out.brand);
+  if (out.kind != ServiceReply::Object && !LinkObjects(ctx, info.This(), out)) return;
   auto result = info.GetReturnValue();
   switch (out.kind) {
-    case Output::Undefined:
+    case ServiceReply::Undefined:
       return;
-    case Output::Null:
+    case ServiceReply::Null:
       return result.SetNull();
-    case Output::Boolean:
+    case ServiceReply::Boolean:
       return result.Set(out.number != 0);
-    case Output::Number:
+    case ServiceReply::Number:
       return result.Set(out.number);
-    case Output::String:
-    case Output::FrozenArray: {
+    case ServiceReply::String:
+    case ServiceReply::FrozenArray: {
       v8::Local<v8::String> text;
       if (!v8::String::NewFromTwoByte(vm, out.data, v8::NewStringType::kNormal, static_cast<int>(out.size))
                .ToLocal(&text))
         return;
-      if (out.kind == Output::String) return result.Set(text);
+      if (out.kind == ServiceReply::String) return result.Set(text);
       // Immutable sequences are attached to the receiver, so a method borrowed
       // from another Realm cannot re-wrap them in the caller's Context.
       auto key = v8::Private::ForApi(vm, Text(slot.member));
@@ -77,7 +165,7 @@ void State::Service(Id index, const Info& info) {
         result.Set(value);
       return;
     }
-    case Output::Singleton: {
+    case ServiceReply::Singleton: {
       const int key = base + static_cast<int>(out.number);
       if (out.handle) {
         auto obj = Wrap(ctx, out.brand, out.handle);
@@ -92,15 +180,16 @@ void State::Service(Id index, const Info& info) {
       }
       return result.Set(value);
     }
-    case Output::Object: {
-      // Anchor a mounted object's callbacks to its own context, not the calling realm.
-      v8::Local<v8::Context> realm;
-      if (!info.This()->GetCreationContext().ToLocal(&realm))
-        throw std::runtime_error("Object creation context has been released");
-      auto obj = Wrap(realm, out.brand, out.handle);
-      if (obj.IsEmpty()) return;
-      auto roots = realm->GetEmbedderData(base + 3).As<v8::Set>();
-      if (!roots->Add(realm, obj).IsEmpty()) result.Set(obj);
+    case ServiceReply::Bind:
+      return;
+    case ServiceReply::Throw: {
+      auto exception = Wrap(ctx, out.brand, out.handle);
+      if (!exception.IsEmpty()) vm->ThrowException(exception);
+      return;
+    }
+    case ServiceReply::Object: {
+      auto obj = WrapService(ctx, info.This(), out);
+      if (!obj.IsEmpty()) result.Set(obj);
       return;
     }
   }
@@ -113,14 +202,13 @@ void Bindings::Environment(std::string_view json) {
     throw std::invalid_argument("Invalid environment");
 }
 void Bindings::Mount(v8::Local<v8::Context> ctx, std::string_view snapshot) {
-  bridge::Output out{};
+  bridge::ServiceReply out{};
   if (!bridge::bindings_mount(state_->session, snapshot.data(), snapshot.size(), &out))
     throw std::invalid_argument("Invalid document snapshot");
   auto doc = state_->Wrap(ctx, out.brand, out.handle);
-  if (doc.IsEmpty()) throw std::runtime_error("Document creation failed");
+  if (doc.IsEmpty() || !state_->LinkObjects(ctx, doc, out)) throw std::runtime_error("Document creation failed");
   auto base = bridge::State::kBrands + state_->view.count;
   ctx->SetEmbedderData(base, doc);
-  ctx->SetEmbedderData(base + 3, v8::Set::New(state_->vm));
 }
 void Bindings::Ready(v8::Local<v8::Context> ctx, int ready) {
   auto doc = ctx->GetEmbedderData(bridge::State::kBrands + state_->view.count);

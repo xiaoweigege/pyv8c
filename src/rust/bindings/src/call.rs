@@ -20,6 +20,7 @@ struct View {
     members: *const Member,
     slots: *const Slot,
     args: *const Arg,
+    parameters: *const plan::Parameter,
     strings: *const u8,
 }
 #[repr(C)]
@@ -39,10 +40,11 @@ struct Reply {
     count: usize,
 }
 const _: () = assert!(
-    size_of::<View>() == 56
-        && size_of::<Interface>() == 40
+    size_of::<View>() == 64
+        && std::mem::offset_of!(View, parameters) == 48
+        && size_of::<Interface>() == 48
         && size_of::<Member>() == 36
-        && size_of::<Slot>() == 20
+        && size_of::<Slot>() == 28
         && size_of::<Arg>() == 16
         && size_of::<Reply>() == 40
 );
@@ -91,6 +93,26 @@ pub(crate) struct Session {
     next: u64,
 }
 impl Plan {
+    fn inherits(&self, mut id: u32, base: u32) -> bool {
+        while let Some(interface) = self.interfaces.get(id as usize) {
+            if id == base {
+                return true;
+            }
+            id = interface.parent;
+        }
+        false
+    }
+    fn diagnostic_key(&self, index: u32) -> String {
+        let slot = &self.slots[index as usize];
+        let owner = self.name(self.interfaces[slot.owner as usize].name);
+        let action = match self.actions[index as usize] {
+            Action::Get => "getter",
+            Action::Set => "setter",
+            Action::Construct => return format!("{owner}.constructor"),
+            Action::Static | Action::Method => "method",
+        };
+        format!("{owner}.{}.{action}", self.name(slot.member))
+    }
     pub(crate) fn name(&self, offset: u32) -> &str {
         CStr::from_bytes_until_nul(&self.strings[offset as usize..])
             .unwrap()
@@ -178,7 +200,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 2,
+            version: 5,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,
@@ -186,14 +208,15 @@ unsafe extern "C" fn bindings_open(
             members: p.members.as_ptr(),
             slots: p.slots.as_ptr(),
             args: p.args.as_ptr(),
+            parameters: p.parameters.as_ptr(),
             strings: p.strings.as_ptr(),
         };
         unsafe { out.write(view) };
         Ok(Box::into_raw(Box::new(Session {
+            services: crate::service::Services::new(p.dom_rules),
             plan: p,
             objects: HashMap::new(),
             effects: Default::default(),
-            services: Default::default(),
             trace: Default::default(),
             fields: Vec::new(),
             misses: HashMap::new(),
@@ -216,30 +239,78 @@ unsafe extern "C" fn bindings_open(
     ptr::null_mut()
 }
 #[unsafe(no_mangle)]
-extern "C" fn bindings_miss(session: &mut Session, index: u32) {
-    if (index as usize) < session.plan.slots.len() {
-        let n = session.misses.entry(index).or_default();
-        *n = n.saturating_add(1);
+pub(crate) extern "C" fn bindings_receiver(
+    s: &Session,
+    slot: u32,
+    object: u64,
+    global: bool,
+) -> bool {
+    let Some(row) = s.plan.slots.get(slot as usize) else {
+        return false;
+    };
+    if row.owner == s.plan.window {
+        return global;
     }
+    if s.plan.static_slots.contains(&slot) {
+        return true;
+    }
+    let Some(o) = s.objects.get(&object) else {
+        return false;
+    };
+    s.plan
+        .classes
+        .get(o.interface())
+        .is_some_and(|&id| s.plan.inherits(id, row.owner))
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn bindings_stub(
+    session: &mut Session,
+    index: u32,
+    receiver: u64,
+    global: bool,
+    handle: &mut u64,
+) -> bool {
+    let plan = &session.plan;
+    let Some(slot) = plan.slots.get(index as usize) else {
+        return false;
+    };
+    if !matches!(slot.kind, plan::PLACEHOLDER | plan::PROMISE_PLACEHOLDER) {
+        return false;
+    }
+    *handle = if plan.actions[index as usize] == Action::Construct {
+        let interface = plan.name(plan.interfaces[slot.owner as usize].name);
+        let target = plan
+            .classes
+            .get("EventTarget")
+            .is_some_and(|&base| plan.inherits(slot.owner, base));
+        session.insert(Object::placeholder(interface, target))
+    } else if bindings_receiver(session, index, receiver, global) {
+        0
+    } else {
+        return false;
+    };
+    let n = session.misses.entry(index).or_default();
+    *n = n.saturating_add(1);
+    if *n == 1 {
+        use std::io::Write;
+        // Diagnostics are owner-local, independent of Trace. Never convert
+        // arguments, invoke a script or fail the JS call on a closed stderr.
+        let key = session.plan.diagnostic_key(index);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[pyv8c] WARNING: {} is not implemented",
+            key.escape_debug()
+        );
+    }
+    true
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn bindings_report(session: &mut Session, reset: bool, len: &mut usize) -> *const u8 {
     let mut counts = std::collections::BTreeMap::<String, u64>::new();
     for (&id, &n) in &session.misses {
-        let slot = &session.plan.slots[id as usize];
-        let owner = session.name(session.plan.interfaces[slot.owner as usize].name);
-        let action = match session.plan.actions[id as usize] {
-            Action::Get => "getter",
-            Action::Set => "setter",
-            Action::Construct => "constructor",
-            Action::Static | Action::Method => "method",
-        };
-        let key = if action == "constructor" {
-            format!("{owner}.constructor")
-        } else {
-            format!("{owner}.{}.{action}", session.name(slot.member))
-        };
-        let count = counts.entry(key).or_default();
+        let count = counts.entry(session.plan.diagnostic_key(id)).or_default();
         *count = count.saturating_add(n);
     }
     let Ok(data) = serde_json::to_vec(&counts) else {

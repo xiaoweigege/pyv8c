@@ -19,12 +19,12 @@ enum class Kind : Id {
   ObjectIntrinsic,
   Undefined
 };
-enum class Route : Id { Stub, Illegal, Rejected, Global, Native, Dictionary, Effect, Service };
+enum class Route : Id { Stub, Illegal, PromiseStub, Global, Native, Dictionary, Effect, Service };
 enum class Shape : Id { Constructor, Callback, Namespace, Prototype };
 struct Interface {
   Id name, parent, first, count, slot, flags, length, prototype_flags;
   Shape shape;
-  Id deferred;
+  Id deferred, error_prototype, indexed;
 };
 struct Member {
   Id name;
@@ -35,7 +35,14 @@ struct Member {
 struct Slot {
   Id owner, member;
   Route route;
-  Id first, count;
+  Id first, count, required, cache;
+};
+// Immutable service conversions, in Web IDL argument order.
+struct Parameter {
+  enum Kind : Id { Text, Boolean, Node, BooleanField, NodeOrText, Index, NullToEmpty, StringOptions, InvertedBooleanOptions } kind;
+  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4 };
+  Id flags;
+  Id name, reserved_field;
 };
 struct Arg {
   Id name, index;
@@ -47,6 +54,7 @@ struct View {
   const Member* members;
   const Slot* slots;
   const Arg* args;
+  const Parameter* parameters;
   const char* strings;
 };
 struct Field {
@@ -62,16 +70,50 @@ struct Reply {
   const Field* fields;
   std::size_t count;
 };
-static_assert(sizeof(View) == 56 && sizeof(Interface) == 40 && sizeof(Member) == 36 && sizeof(Slot) == 20);
+static_assert(sizeof(View) == 64 && sizeof(Interface) == 48 && sizeof(Member) == 36 && sizeof(Slot) == 28);
+static_assert(sizeof(Parameter) == 16 && offsetof(View, parameters) == 48);
 static_assert(sizeof(Reply) == 40 && sizeof(Arg) == 16 && sizeof(Field) == 24);
+struct ServiceInput {
+  enum Tag : Id { Missing, Null, Text, Boolean, Node, Index } tag;
+  Id size;
+  std::uint64_t payload;
+  const std::uint16_t* data;
+};
+// Rust decides which JS handles must stay reachable together. Only V8 holds
+// these edges, so unreachable components (including callback cycles) can die.
+struct ObjectLink {
+  std::uint64_t handle, anchor, document;
+  Id brand;
+  enum : Id { Member, Retain, Snapshot, SameObject } kind;
+};
+struct ServiceReply {
+  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray, Throw, Bind } kind;
+  Id brand;
+  std::uint64_t handle;
+  double number;
+  const std::uint16_t* data;
+  std::size_t size;
+  const ObjectLink* links;
+  std::size_t link_count;
+};
+static_assert(sizeof(ObjectLink) == 32 && sizeof(ServiceReply) == 56 && sizeof(ServiceInput) == 24 && offsetof(ServiceInput, data) == 16);
 struct Session;
 extern "C" {
+bool bindings_index(Session*, std::uint64_t, Id, ServiceReply*) noexcept;
+bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, ServiceReply*) noexcept;
+bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
+bool bindings_mount(Session*, const char*, size_t, ServiceReply*) noexcept;
+bool bindings_ready(Session*, std::uint64_t, size_t) noexcept;
+bool bindings_environment(Session*, const char*, size_t) noexcept;
+bool bindings_service(Session*, Id, std::uint64_t, bool, const ServiceInput*, size_t, ServiceReply*) noexcept;
 Session* bindings_open(const std::uint8_t*, std::size_t, View*, char*, std::size_t) noexcept;
-void bindings_miss(Session*, Id) noexcept;
+// Validate and record a placeholder. Only a constructor returns a new handle.
+bool bindings_stub(Session*, Id, std::uint64_t, bool, std::uint64_t* handle) noexcept;
 const char* bindings_report(Session*, bool, std::size_t*) noexcept;
 void bindings_close(Session*) noexcept;
 Id bindings_override(const Session*, const char*, const char*, const char*, const char*) noexcept;
-bool bindings_override_receiver(const Session*, Id, std::uint64_t, bool) noexcept;
+bool bindings_receiver(const Session*, Id, std::uint64_t, bool) noexcept;
+bool bindings_is_node(const Session*, std::uint64_t handle) noexcept;
 bool bindings_accepts(const Session*, Id slot, std::uint64_t object) noexcept;
 bool bindings_call(Session*, Id slot, std::uint64_t object, const double*, std::size_t, Reply*) noexcept;
 void bindings_release(Session*, std::uint64_t object) noexcept;

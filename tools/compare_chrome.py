@@ -58,6 +58,128 @@ PROBE_PAGE = """(() => {
 })()"""
 
 
+PROBE_W0 = """(() => {
+  const el = document.getElementById('fixture'), child = el.lastChild;
+  const nodes = [el.contains(child), child.contains(el), el.contains(null),
+                 el.isSameNode(child.parentNode), el.isSameNode(child), el.isSameNode(null)];
+  const marker = {}, reads = [], order = [];
+  function caught(run) {
+    try { run(); } catch (error) { return error; }
+    return null;
+  }
+  const root = child.getRootNode({get composed() {
+    reads.push(el.contains(child));
+    return true;
+  }});
+  const thrown = caught(() => child.getRootNode({get composed() {
+    reads.push(child.getRootNode() === document);
+    throw marker;
+  }}));
+  const toggles = [el.toggleAttribute('data-flag'), el.toggleAttribute('data-flag', true),
+                   el.toggleAttribute('data-flag', false), el.toggleAttribute('data-flag', undefined),
+                   el.hasAttribute('data-flag')];
+  const failed = caught(() => el.setAttribute(
+    {toString() { order.push('name'); return 'data-count'; }},
+    {toString() { order.push('value'); throw marker; }}
+  ));
+  function exception(e) {
+    return e && [e.name, e.code, e instanceof Error, e instanceof DOMException];
+  }
+  const defaults = new DOMException();
+  const invalid = caught(() => el.setAttribute('bad name', 'value'));
+  const target = new EventTarget();
+  let dispatch;
+  target.addEventListener('repeat', event => {
+    dispatch = exception(caught(() => target.dispatchEvent(event)));
+  }, {once: true});
+  target.dispatchEvent(new Event('repeat'));
+  el.textContent = null;
+  return JSON.stringify({
+    nodes, roots:[root === document, reads, thrown === marker], toggles,
+    conversion:[order, failed === marker, el.getAttribute('data-count')],
+    cleared:[el.textContent, el.firstChild === null, child.getRootNode() === child],
+    defaults:[exception(defaults), defaults.message],
+    invalid:[exception(invalid), invalid?.message], dispatch
+  });
+})()"""
+
+
+PROBE_DOM = """(() => {
+  const root = document.body.appendChild(document.createElement('SECTION'));
+  const f = document.createDocumentFragment(), a = document.createElement('P');
+  const b = document.createElement('p'), box = document.createElement('input');
+  const ids = list => Array.from(list, node => node.id);
+  function error(run) {
+    try { run(); } catch (e) { return [e.name, e.code, e instanceof DOMException]; }
+    return null;
+  }
+  a.id = 'alpha'; b.id = 'beta'; box.id = 'item';
+  box.setAttribute('type', 'checkbox'); box.setAttribute('name', 'check');
+  a.className = b.className = 'item'; a.extra = 42;
+  a.appendChild(document.createTextNode('A'));
+  f.append(a, 'gap', b, document.createComment('note'), box);
+  const fragment = [f.querySelector('p') === a, root.appendChild(f) === f, f.childNodes.length];
+  const list = root.querySelectorAll('p, .item'), live = root.children, nodes = root.childNodes;
+  const byTag = root.getElementsByTagName('P'), byClass = root.getElementsByClassName('item');
+  const initial = [a instanceof HTMLParagraphElement, document.getElementById('alpha') === a,
+    list instanceof NodeList, live instanceof HTMLCollection, live === root.children,
+    nodes === root.childNodes, list !== root.querySelectorAll('p, .item'), root.textContent,
+    Array.from(nodes, n => n.nodeType), ids(list), ids(byClass), ids(byTag)];
+  const desc = key => {
+    const d = Object.getOwnPropertyDescriptor(live, key);
+    return d && [d.value === live[key], d.writable, d.enumerable, d.configurable];
+  };
+  const names = document.getElementsByName('check');
+  const collection = [names instanceof NodeList, names[0] === box, live.alpha === a, live.check === box, live.namedItem('item') === box,
+    typeof live.item, Object.hasOwn(live, 'item'), desc('item'), desc('0'), desc('check'),
+    Object.keys(live), Reflect.ownKeys(live), 0 in list, 'alpha' in live, list[20] === undefined,
+    list.item(20) === null, Reflect.set(live, 'alpha', 1), Reflect.deleteProperty(list, '0'), list[0] === a,
+    list[Symbol.iterator] === Array.prototype.values, live[Symbol.iterator] === Array.prototype.values];
+  const queries = [root.querySelector(':scope') === null, a.matches(':scope'), b.closest('section') === root,
+    b.closest(':scope') === b, ids(root.querySelectorAll(':scope > p:is(.item):not(#beta)')),
+    ids(root.querySelectorAll('p:has(+ p)')), ids(root.querySelectorAll(':nth-child(2 of .item)')),
+    ids(root.querySelectorAll('p::before')), box.matches(':checked'),
+    a.matches('[id=ALPHA i]'), a.matches(':is(#alpha, [id=alpha s])'), a.matches(':is([id=alpha s])')];
+  box.checked = true;
+  queries.push(root.querySelector(':checked') === box);
+  box.name = 'different';
+  collection.push(names.length);
+  box.name = 'check';
+  collection.push(names[0] === box);
+  root.insertBefore(b, a);
+  a.className = 'changed'; b.id = 'renamed';
+  const moved = [ids(list), ids(byTag), ids(byClass), ids(live), live.renamed === b,
+    'beta' in live, root.querySelector('p') === b, b.matches(':nth-child(1)')];
+  const errors = [error(() => a.appendChild(root)), error(() => root.removeChild(f)),
+    error(() => root.querySelector('p[')), error(() => document.createElement('bad name')),
+    error(() => root.querySelector('[id=alpha s]')), error(() => a.matches(':not([id=alpha s])')),
+    error(() => document.appendChild(a)), root.contains(a)];
+  const copy = a.cloneNode(true), other = document.implementation.createHTMLDocument('other');
+  const imported = other.importNode(a, true), text = a.firstChild;
+  const cloned = document.cloneNode(true);
+  const ownership = [cloned.cookie, cloned.URL === document.URL, cloned.readyState, other.readyState, other.importNode(a, {selfOnly: true}).textContent,
+    copy !== a, copy.firstChild !== text, copy.textContent, 'extra' in copy,
+    imported.ownerDocument === other, imported.firstChild.ownerDocument === other,
+    root.replaceChild(copy, a) === a, a.parentNode === null, other.adoptNode(a) === a,
+    text.ownerDocument === other, a.extra, list[0] === a, root.contains(a)];
+  other.body.appendChild(a);
+  root.replaceChildren(a, 'end');
+  ownership.push(other.body.firstChild === null, text.ownerDocument === document, live[0] === a,
+                 nodes.length, ids(list), ids(live), root.textContent);
+  const select = document.createElement('select'), opt = document.createElement('option');
+  select.append(opt); select.disabled = true;
+  queries.push(opt.matches(':checked'), opt.matches(':disabled'));
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  svg.append(document.createElementNS(ns, 'rect'));
+  svg.setAttribute('name', 'check');
+  root.append(svg);
+  collection.push(names.length);
+  queries.push(svg.querySelector('rect').namespaceURI, svg.getElementsByTagNameNS(ns, '*').length);
+  root.remove();
+  return JSON.stringify({fragment, initial, collection, queries, moved, errors, ownership});
+})()"""
+
+
 # Run before reflection materializes every interface on Window.
 PROBE_DEEP = """(() => {
   const desc = Object.getOwnPropertyDescriptor, proto = Object.getPrototypeOf;
@@ -153,6 +275,8 @@ def probe(page, url, reflection, deep_fixture=False):
         "page": result,
         "after": after,
         "text": text,
+        "w0": json.loads(page.evaluate(PROBE_W0)),
+        "dom": json.loads(page.evaluate(PROBE_DOM)),
         "interfaces": json.loads(page.evaluate(reflection)),
     }
 
@@ -280,7 +404,7 @@ def main():
         name for name in names if actual["interfaces"].get(name) != expected["interfaces"][name]
     ]
     if actual != expected:
-        for key in ("page", "after", "text", "deep"):
+        for key in ("page", "after", "text", "w0", "dom", "deep"):
             if actual.get(key) != expected.get(key):
                 print(key, "Chrome", expected.get(key), "Host", actual.get(key))
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")

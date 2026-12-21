@@ -54,6 +54,25 @@ def check_sync():
             pass
         else:
             raise AssertionError("cancelled script unexpectedly succeeded")
+        for page in (a, c):
+            assert (
+                page.evaluate(
+                    """(() => {
+                    const el = document.body, fail = {toString() { throw 42; }};
+                    const typeError = f => { try { f(); } catch (e) { return e instanceof TypeError; } };
+                    if (!typeError(() => el.setAttribute(fail)) ||
+                        !typeError(() => el.getAttribute.call({}, fail)) ||
+                        !typeError(() => el.contains(Object.create(Node.prototype))) ||
+                        !typeError(() => el.contains()) || !typeError(() => el.getRootNode(1))) return false;
+                    el.setAttribute('data-text', 'ok', fail);
+                    const e = new DOMException('missing', 'NotFoundError');
+                    return el.getAttribute('data-text') === 'ok' && !el.contains(undefined) &&
+                        e instanceof Error && e instanceof DOMException && e.code === 8 &&
+                        e.message === 'missing' && e.name === 'NotFoundError';
+                })()"""
+                )
+                == "true"
+            )
         assert a.evaluate("window") == "[object Window]"
         assert a.evaluate("window === globalThis") == "true"
         assert a.evaluate("navigator.language") == "de-DE"
@@ -147,7 +166,8 @@ def check_callbacks():
     with Browser() as browser:
         profile = browser.new_profile()
         overrides = profile.web_api_overrides
-        overrides.configure({"Navigator.vendor": "local"})
+        overrides.configure({"Navigator.vendor": "local", "AudioContext.baseLatency": 0.25})
+        overrides.method("Document", "requestStorageAccess", lambda: "custom")
 
         @overrides.getter("Document", "title")
         def title():
@@ -165,11 +185,15 @@ def check_callbacks():
         assert page.replace_document() == 2
         assert page.evaluate("document.title") == "示例"
         for current in (page, sibling):
-            assert "not implemented" in current.evaluate(
-                'try { document.querySelector("p") } catch(e) {e.message}'
+            assert (
+                current.evaluate("document.createRange() === undefined && document.title") == "示例"
             )
-        assert overrides.diagnostics(reset=True) == {"Document.querySelector.method": 2}
+        assert overrides.diagnostics(reset=True) == {"Document.createRange.method": 2}
         assert overrides.diagnostics() == {}
+        assert page.evaluate("new AudioContext().baseLatency") == "0.25"
+        page.evaluate("document.requestStorageAccess().then(v => globalThis.custom = v)")
+        assert page.evaluate("custom") == "custom"
+        assert overrides.diagnostics() == {"AudioContext.constructor": 1}
 
         # A registered callback may close over its page. Only Python owns that
         # cycle, so an otherwise unreferenced Profile must be collectible.
@@ -348,9 +372,27 @@ def check_navigation():
         try:
             with Browser(environment={"locale": {"language": "fr"}}) as browser:
                 page = browser.new_page()
-                page.evaluate("window.old = 1")
+                assert (
+                    page.evaluate("""(() => {
+                  const node = document.createElement('p'), live = document.body.children;
+                  node.id = 'old-node';
+                  node.append('a', new Text('b'));
+                  document.body.append(node);
+                  window.old = document.querySelectorAll('body > #old-node');
+                  node.remove();
+                  if (live.length || old[0] !== node || node.textContent !== 'ab') return false;
+                  document.body.append(node);
+                  return live[0] === node && node.closest('body') === document.body;
+                })()""")
+                    == "true"
+                )
                 assert page.goto(base + "/start") == base + "/page"
-                assert page.evaluate("typeof old") == "undefined"
+                assert (
+                    page.evaluate(
+                        "typeof old === 'undefined' && !document.querySelector('#old-node')"
+                    )
+                    == "true"
+                )
                 assert page.evaluate("document.title") == "Result"
                 assert page.evaluate("document.cookie") == "seen=1"
                 order = page.evaluate("trace.join()")

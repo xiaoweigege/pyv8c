@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct Node {
     pub kind: u16,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
     pub parent: Option<u32>,
     pub children: Vec<u32>,
     pub attrs: Vec<(String, String)>,

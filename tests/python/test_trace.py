@@ -44,15 +44,18 @@ def test_binding_trace_is_passive_and_recovers():
             page.evaluate("DOMRect.fromRect({get x(){while(true){}}})", timeout=0.1)
         assert page.evaluate("rect.x") == "3"
         assert [e.member for e in page.read_trace().events] == ["x"]
+        assert page.evaluate("document.createRange() === undefined") == "true"
+        stub = page.read_trace().events[-1]
+        assert stub.route == "unimplemented" and stub.outcome == "return"
+        assert stub.error is None and stub.value == {"type": "undefined"}
+        # A real DOM error must not be converted to a placeholder result.
         assert (
-            page.evaluate("""
-            try { document.createElement('span') } catch(e) { e.name }
-        """)
+            page.evaluate("try { document.importNode(document) } catch(e) { e.name }")
             == "NotSupportedError"
         )
-        stub = page.read_trace().events[-1]
-        assert stub.route == "unimplemented" and stub.outcome == "throw"
-        assert stub.error["type"] == "error" and stub.value == {"type": "undefined"}
+        failed, name = page.read_trace().events[-2:]
+        assert failed.member == "importNode" and failed.outcome == "throw"
+        assert failed.error["interface"] == "DOMException" and name.value == "NotSupportedError"
         page.evaluate("document.cookie")
         assert page.read_trace().events[-1].value == {"type": "redacted"}
         # Inline and overflow strings must all survive until the Rust copy.
@@ -64,15 +67,15 @@ def test_binding_trace_is_passive_and_recovers():
         assert append.arguments == ("k" * 160, "v" * 240, "last")
 
 
-def test_trace_report_groups_actual_routes_without_consuming():
+def test_trace_report_groups_actual_routes_without_consuming(capfd):
     seen = []
     with Browser(trace=TraceConfig(callback=seen.append, buffer_size=7)) as browser:
         page = browser.new_page()
         page.evaluate(
             """
             try { AudioContext() } catch {}
-            for (let i = 0; i < 2; i++) try { new AudioContext() } catch {}
-            document.requestStorageAccess().catch(() => {});
+            for (let i = 0; i < 2; i++) new AudioContext();
+            document.requestStorageAccess().then(value => globalThis.fulfilled = value === undefined);
             try { new DOMRect().x = {valueOf(){ throw null }} } catch {}
             navigator.language
         """,
@@ -80,7 +83,10 @@ def test_trace_report_groups_actual_routes_without_consuming():
         )
         report = page.trace_report(limit=None)
         assert (report.total, report.dropped, report.group_count) == (7, 2, 6)
-        assert (report.unimplemented, report.exceptions, report.probes) == (3, 4, 0)
+        assert (report.unimplemented, report.exceptions, report.probes) == (3, 2, 0)
+        warnings = capfd.readouterr().err
+        assert warnings.count("AudioContext.constructor") == 1
+        assert warnings.count("Document.requestStorageAccess.method") == 1
         top = page.trace_report(limit=1)
         assert top.groups == report.groups[:1] and top.total == 7 and top.group_count == 6
         assert top.groups[0].count == 2 and top.groups[0].sample.sequence == 2
@@ -93,11 +99,14 @@ def test_trace_report_groups_actual_routes_without_consuming():
         assert tuple(seen) == batch.events
         assert [g.sample for g in report.groups] == [seen[i] for i in (1, 0, 3, 4, 5, 6)]
         assert seen[0].route == "illegal_constructor" and not seen[0].is_construct
+        assert seen[1].outcome == "return" and seen[1].value == seen[1].receiver
+        assert seen[4].route == "unimplemented_promise" and seen[4].value == {"type": "promise"}
+        assert page.evaluate("fulfilled") == "true"
         assert seen[-1].error is None and seen[-1].outcome == "throw"
         assert page.trace_report().total == 0
 
         filtered = browser.new_page(trace=TraceConfig(routes="unimplemented"))
-        filtered.evaluate("try { AudioContext() } catch {} try { new AudioContext() } catch {}")
+        filtered.evaluate("try { AudioContext() } catch {} new AudioContext()")
         assert [e.is_construct for e in filtered.read_trace().events] == [True]
 
 

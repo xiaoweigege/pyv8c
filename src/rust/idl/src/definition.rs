@@ -25,6 +25,7 @@ pub struct InterfaceObject {
     pub shape: String,
     pub length: Option<u32>,
     pub prototype_flags: Option<u8>,
+    pub intrinsic_parent: Option<String>,
     pub global_flags: Option<u8>,
 }
 #[derive(Debug, Deserialize)]

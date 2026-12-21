@@ -14,7 +14,7 @@ namespace bridge {
 void State::InvokeOverride(Id slot, const Override& entry, const Info& info) {
   auto ctx = vm->GetCurrentContext();
   auto receiver = info.This();
-  if (!bindings_override_receiver(session, slot, Unwrap(receiver), receiver == ctx->Global())) {
+  if (!bindings_receiver(session, slot, Unwrap(receiver), receiver == ctx->Global())) {
     vm->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8Literal(vm, "Illegal invocation")));
     return;
   }
@@ -47,12 +47,8 @@ void State::InvokeOverride(Id slot, const Override& entry, const Info& info) {
     value = v8::Exception::Error(result);
   else if (!v8::JSON::Parse(ctx, result).ToLocal(&value))
     return;
-  if (view.slots[slot].route == Route::Rejected) {
-    v8::Local<v8::Promise::Resolver> resolver;
-    if (!v8::Promise::Resolver::New(ctx).ToLocal(&resolver)) return;
-    const auto settled = status ? resolver->Reject(ctx, value) : resolver->Resolve(ctx, value);
-    if (settled.FromMaybe(false)) info.GetReturnValue().Set(resolver->GetPromise());
-  } else if (status)
+  if (view.slots[slot].route == Route::PromiseStub) return ReturnPromise(info, value, status != 0);
+  if (status)
     vm->ThrowException(value);
   else
     info.GetReturnValue().Set(value);

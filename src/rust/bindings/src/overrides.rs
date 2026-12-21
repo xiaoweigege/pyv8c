@@ -122,37 +122,6 @@ fn lookup(
     find().unwrap_or(u32::MAX)
 }
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn bindings_override_receiver(
-    s: &Session,
-    slot: u32,
-    object: u64,
-    global: bool,
-) -> bool {
-    let Some(row) = s.plan.slots.get(slot as usize) else {
-        return false;
-    };
-    if row.owner == s.plan.window {
-        return global;
-    }
-    if s.plan.static_slots.contains(&slot) {
-        return true;
-    }
-    let Some(o) = s.objects.get(&object) else {
-        return false;
-    };
-    let Some(mut id) = s.plan.classes.get(o.interface()).copied() else {
-        return false;
-    };
-    while let Some(i) = s.plan.interfaces.get(id as usize) {
-        if id == row.owner {
-            return true;
-        }
-        id = i.parent;
-    }
-    false
-}
-
 // The host's plan cache and standalone IDL verifier use this same linked plan.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_version(

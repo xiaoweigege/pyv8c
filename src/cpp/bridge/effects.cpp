@@ -276,12 +276,9 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       if (output.kind == Effect::Reference) return info.GetReturnValue().Set(ref);
       return info.GetReturnValue().Set(v8::Array::New(vm, &ref, output.value ? 1 : 0));
     }
-    case Effect::InvalidState: {
-      auto error = v8::Exception::Error(StringKey(vm, "The event is already being dispatched"));
-      if (error.As<Object>()
-              ->CreateDataProperty(ctx, StringKey(vm, "name"), StringKey(vm, "InvalidStateError"))
-              .FromMaybe(false))
-        vm->ThrowException(error);
+    case Effect::Throw: {
+      auto exception = state.Wrap(ctx, static_cast<Id>(output.length), output.value);
+      if (!exception.IsEmpty()) vm->ThrowException(exception);
       return;
     }
     case Effect::Enqueue:

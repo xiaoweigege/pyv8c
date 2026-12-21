@@ -1,11 +1,13 @@
 //! Native Web API capabilities. No engine handles, IDL archives or page state.
-use std::any::Any;
+use std::{any::Any, borrow::Cow};
 
 pub mod document;
 pub mod environment;
 pub mod events;
+pub mod exception;
 mod point;
 mod rect;
+pub mod service;
 #[cfg(test)]
 mod tests;
 pub mod tree;
@@ -34,22 +36,40 @@ pub struct Capability {
 /// The native type and its permitted base view are independent of JS prototypes.
 #[derive(Debug)]
 pub struct Object {
-    interface: &'static str,
+    interface: Cow<'static, str>,
     base: Option<&'static str>,
     data: Box<dyn Any + Send>,
 }
 
 impl Object {
-    fn new<T: Any + Send>(interface: &'static str, base: Option<&'static str>, data: T) -> Self {
+    fn new<T: Any + Send>(
+        interface: impl Into<Cow<'static, str>>,
+        base: Option<&'static str>,
+        data: T,
+    ) -> Self {
         Self {
-            interface,
+            interface: interface.into(),
             base,
             data: Box::new(data),
         }
     }
 
-    pub fn interface(&self) -> &'static str {
-        self.interface
+    pub fn dom_implementation() -> Self {
+        Self::new("DOMImplementation", None, ())
+    }
+
+    /// A legal IDL constructor without a domain implementation. Its brand
+    /// comes from the loaded archive, not a second static capability list.
+    pub fn placeholder(interface: &str, event_target: bool) -> Self {
+        if event_target {
+            events::target_for(interface.to_owned())
+        } else {
+            Self::new(interface.to_owned(), None, ())
+        }
+    }
+
+    pub fn interface(&self) -> &str {
+        &self.interface
     }
 
     pub fn supports(&self, interface: &str) -> bool {

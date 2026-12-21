@@ -1,0 +1,177 @@
+#include "bridge/state.h"
+#include <type_traits>
+
+namespace pyv8c::bridge {
+namespace {
+using namespace v8;
+using Probe = TraceProperty;
+
+State* Owner(Local<Object> holder, Local<Context>& ctx) {
+  if (!holder->GetCreationContext().ToLocal(&ctx) ||
+      ctx->GetNumberOfEmbedderDataFields() <= State::kState)
+    return nullptr;
+  auto data = ctx->GetEmbedderData(State::kState);
+  if (!data->IsExternal()) return nullptr;  // installation not yet complete
+  return static_cast<State*>(data.As<External>()->Value(kExternalPointerTypeTagDefault));
+}
+
+Local<Object> Descriptor(Isolate* vm, Local<Value> value, bool enumerable) {
+  Local<Name> names[] = {String::NewFromUtf8Literal(vm, "value"), String::NewFromUtf8Literal(vm, "writable"),
+                         String::NewFromUtf8Literal(vm, "enumerable"), String::NewFromUtf8Literal(vm, "configurable")};
+  Local<Value> values[] = {value, False(vm), Boolean::New(vm, enumerable), True(vm)};
+  return Object::New(vm, Null(vm), names, values, std::size(names));
+}
+
+// V8 only accepts one handler per key type. Resolve the virtual property once,
+// then let the optional observer preview the same result. Ordinary properties
+// always fall through to the engine, including when a trace is active.
+template <class Key>
+struct Handlers {
+  static constexpr bool named = std::is_same_v<Key, Local<Name>>;
+
+  static Local<String> AsString(Local<Context> ctx, Key key) {
+    if constexpr (named) {
+      return key.template As<String>();  // kOnlyInterceptStrings
+    } else {
+      Local<String> result;
+      if (!Integer::NewFromUnsigned(Isolate::GetCurrent(), key)->ToString(ctx).ToLocal(&result)) return {};
+      return result;
+    }
+  }
+
+  template <Probe::Kind kind>
+  static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id mode, Key key,
+                     ServiceReply* reply) {
+    if (mode < (named ? 2u : 1u)) return false;
+    const auto id = state.Unwrap(holder);
+    if (!id) return false;
+    if constexpr (named) {
+      if (holder->HasRealNamedProperty(ctx, key).FromMaybe(true)) return false;
+      // Legacy query/delete/define can see supported names hidden by a prototype.
+      if ((mode != 3 || kind == Probe::Get || kind == Probe::Descriptor || kind == Probe::Set) &&
+          holder->GetRealNamedPropertyAttributesInPrototypeChain(ctx, key).IsJust())
+        return false;
+      String::Value name(state.vm, key);
+      return *name && bindings_named(state.session, id, *name, name.length(), reply);
+    } else {
+      // Indexed assignment and definition are intercepted even out of range.
+      if constexpr (kind == Probe::Set || kind == Probe::Define) return true;
+      return bindings_index(state.session, id, key, reply);
+    }
+  }
+
+  template <Probe::Kind kind, typename T>
+  static Intercepted Dispatch(Key key, const PropertyCallbackInfo<T>& info, Local<Value> preview = {}) try {
+    auto* vm = info.GetIsolate();
+    if (vm->IsExecutionTerminating()) return Intercepted::kNo;
+    Local<Context> ctx;
+    const auto holder = info.Holder();
+    auto* state = Owner(holder, ctx);
+    if (!state) return Intercepted::kNo;
+    const auto brand = info.Data().template As<Uint32>()->Value();
+    const auto mode = state->view.interfaces[brand].indexed;
+    constexpr bool read = kind == Probe::Get || kind == Probe::Descriptor;
+    ServiceReply reply{};
+    bool handled = Lookup<kind>(*state, ctx, holder, mode, key, read ? &reply : nullptr);
+    if constexpr (read) {
+      handled = handled && reply.kind == ServiceReply::Object;
+      if (handled) {
+        auto value = state->WrapService(ctx, holder, reply);
+        if (value.IsEmpty()) return Intercepted::kYes;
+        if constexpr (kind == Probe::Descriptor) {
+          info.GetReturnValue().Set(Descriptor(vm, value, !named));
+          preview = True(vm);
+        } else {
+          info.GetReturnValue().Set(value);
+          preview = value;
+        }
+      }
+    } else if constexpr (kind == Probe::Has) {
+      if (handled) {
+        info.GetReturnValue().Set(static_cast<Id>(named ? ReadOnly | DontEnum : ReadOnly));
+        preview = True(vm);
+      }
+    }
+    if (state->trace_limit && !state->probing && state->trace_probes &&
+        (state->trace_probes[brand] & (1u << kind)))
+      state->ProbeProperty(ctx, holder, brand, kind, AsString(ctx, key), preview, handled);
+    if (!handled) return Intercepted::kNo;
+    if constexpr (kind == Probe::Set || kind == Probe::Define || kind == Probe::Delete) {
+      // The platform objects reject strict writes. In non-throwing calls V8
+      // reports intercepted writes as successful without changing the slot.
+      if (info.ShouldThrowOnError()) {
+        vm->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(vm, "Read-only collection property")));
+      } else {
+        info.GetReturnValue().Set(kind != Probe::Delete);
+      }
+    }
+    return Intercepted::kYes;
+  } catch (...) {
+    auto* vm = info.GetIsolate();
+    if (!vm->IsExecutionTerminating())
+      vm->ThrowException(Exception::Error(String::NewFromUtf8Literal(vm, "Native property lookup failed")));
+    return Intercepted::kYes;
+  }
+
+  static Intercepted Get(Key k, const PropertyCallbackInfo<Value>& info) {
+    return Dispatch<Probe::Get>(k, info);
+  }
+  static Intercepted Set(Key k, Local<Value> value, const PropertyCallbackInfo<Boolean>& info) {
+    return Dispatch<Probe::Set>(k, info, value);
+  }
+  static Intercepted Has(Key k, const PropertyCallbackInfo<Integer>& info) {
+    return Dispatch<Probe::Has>(k, info);
+  }
+  static Intercepted Describe(Key k, const PropertyCallbackInfo<Value>& info) {
+    return Dispatch<Probe::Descriptor>(k, info);
+  }
+  static Intercepted Delete(Key k, const PropertyCallbackInfo<Boolean>& info) {
+    return Dispatch<Probe::Delete>(k, info);
+  }
+  static Intercepted Define(Key k, const PropertyDescriptor& desc, const PropertyCallbackInfo<Boolean>& info) {
+    return Dispatch<Probe::Define>(k, info, desc.has_value() ? desc.value() : Local<Value>{});
+  }
+
+  static void Keys(const PropertyCallbackInfo<Array>& info) {
+    Local<Context> ctx;
+    auto* state = Owner(info.Holder(), ctx);
+    if (!state) return;
+    const auto id = state->Unwrap(info.Holder());
+    ServiceReply reply{};
+    if (!id || !bindings_keys(state->session, id, named, &reply)) return;
+    if constexpr (named) {
+      // OwnKeys includes the raw supported names even when descriptor lookup
+      // hides names present on the prototype. V8 handles expando deduplication.
+      Local<String> text;
+      Local<Value> names;
+      if (reply.kind == ServiceReply::FrozenArray &&
+          String::NewFromTwoByte(state->vm, reply.data, NewStringType::kNormal, static_cast<int>(reply.size))
+              .ToLocal(&text) &&
+          JSON::Parse(ctx, text).ToLocal(&names) && names->IsArray())
+        info.GetReturnValue().Set(names.As<Array>());
+    } else if (reply.kind == ServiceReply::Number) {
+      Local<Array> indices;
+      uint32_t next = 0;
+      if (Array::New(ctx, static_cast<size_t>(reply.number), [&]() -> MaybeLocal<Value> {
+            return Integer::NewFromUnsigned(state->vm, next++);
+          }).ToLocal(&indices))
+        info.GetReturnValue().Set(indices);
+    }
+  }
+};
+}  // namespace
+
+void State::AttachProperties(v8::Local<v8::ObjectTemplate> instance, Id brand) {
+  using N = Handlers<v8::Local<v8::Name>>;
+  using I = Handlers<uint32_t>;
+  const auto mode = view.interfaces[brand].indexed;
+  const bool trace = trace_probes && trace_probes[brand];
+  auto data = v8::Integer::NewFromUnsigned(vm, brand);
+  if (mode >= 2 || trace)
+    instance->SetHandler(v8::NamedPropertyHandlerConfiguration(
+        N::Get, N::Set, N::Has, N::Delete, mode >= 2 ? N::Keys : nullptr, N::Define, N::Describe, data,
+        v8::PropertyHandlerFlags::kOnlyInterceptStrings));
+  instance->SetHandler(v8::IndexedPropertyHandlerConfiguration(
+      I::Get, I::Set, I::Has, I::Delete, mode ? I::Keys : nullptr, I::Define, I::Describe, data));
+}
+}  // namespace pyv8c::bridge

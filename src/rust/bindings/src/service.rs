@@ -1,134 +1,224 @@
 //! Environment snapshots and mounted trees belong to the session, never the plan.
-use super::{call::Session, environment};
+mod graph;
+mod indexed;
+use super::{
+    call::Session,
+    environment,
+    plan::{Conversion, Parameter},
+};
+use graph::{Graph, Link};
 use pyv8c_web::{
     Action,
     document::Snapshot,
     environment::Environment,
-    events,
-    tree::{self, ResultValue as Value, Tree},
+    exception::{self, DomException},
+    service::{Argument, Param, ResultValue as Value},
+    tree::{self, Tree},
 };
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
-};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub fn supports(owner: &str, key: &str, action: Action) -> bool {
-    (action == Action::Get
-        && (environment::supports(owner, key)
-            || owner == "Window" && matches!(key, "document" | "navigator" | "screen")))
-        || matches!(action, Action::Get | Action::Set | Action::Method)
-            && tree::supports(owner, key, action == Action::Set)
-}
-pub fn mode(key: &str, action: Action) -> u32 {
-    match key {
-        "navigator" => 1,
-        "screen" => 2,
-        _ => u32::from(action == Action::Set),
+pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Param]> {
+    match (owner, key, action) {
+        ("Window", "document" | "navigator" | "screen", Action::Get) => Some(&[]),
+        ("DOMException", _, _) => exception::signature(key, action),
+        (_, _, Action::Get) if environment::supports(owner, key) => Some(&[]),
+        _ => tree::signature(owner, key, action),
     }
-}
-pub fn inputs(key: &str, action: Action) -> u32 {
-    match key {
-        "getElementById" | "getAttribute" | "hasAttribute" => 1,
-        "setAttribute" => 2,
-        _ => u32::from(action == Action::Set),
-    }
-}
-struct Mounted {
-    tree: Tree,
-    pins: HashMap<u32, u64>,
 }
 #[derive(Default)]
 pub(crate) struct Services {
     env: Environment,
-    nodes: HashMap<u64, (Rc<RefCell<Mounted>>, u32)>,
+    tree: Tree,
+    graph: Graph,
     output: Vec<u16>,
 }
 impl Services {
-    pub fn release(&mut self, id: u64) {
-        if let Some((doc, node)) = self.nodes.remove(&id) {
-            doc.borrow_mut().pins.remove(&node);
+    pub fn new(rules: tree::DomRules) -> Self {
+        Self {
+            tree: Tree::new(rules),
+            ..Self::default()
         }
     }
+    pub fn release(&mut self, handle: u64) {
+        self.graph.release(&mut self.tree, handle);
+    }
+}
+#[repr(u32)]
+#[derive(Default)]
+enum Kind {
+    #[default]
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    String,
+    Object,
+    Singleton,
+    FrozenArray,
+    Throw,
+    Bind,
 }
 #[repr(C)]
 #[derive(Default)]
 struct Output {
-    kind: u32,
+    kind: Kind,
     brand: u32,
     handle: u64,
     number: f64,
     ptr: *const u16,
     len: usize,
+    links: *const Link,
+    link_count: usize,
 }
+// Every string points into the C++ call frame. Read only after all V8
+// conversions have completed, so reentrant script cannot borrow a mounted tree.
 #[repr(C)]
 struct Input {
+    tag: u32,
+    len: u32,
+    payload: u64,
     ptr: *const u16,
-    len: usize,
 }
-const _: () = assert!(size_of::<Output>() == 40 && size_of::<Input>() == 16);
-impl Input {
-    unsafe fn read(&self) -> String {
-        if self.len == 0 {
-            String::new()
-        } else {
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+const _: () = assert!(
+    size_of::<Output>() == 56 && size_of::<Input>() == 24 && std::mem::offset_of!(Input, ptr) == 16
+);
+mod tag {
+    pub const MISSING: u32 = 0;
+    pub const NULL: u32 = 1;
+    pub const TEXT: u32 = 2;
+    pub const BOOLEAN: u32 = 3;
+    pub const NODE: u32 = 4;
+    pub const INDEX: u32 = 5;
+}
+impl Services {
+    fn arguments(&self, params: &[Parameter], inputs: &[Input]) -> Option<Vec<Argument>> {
+        let trailing = params.last().filter(|p| p.variadic());
+        let fixed = params.len() - usize::from(trailing.is_some());
+        if inputs.len() < fixed || (trailing.is_none() && inputs.len() != fixed) {
+            return None;
         }
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, v)| self.decode(params.get(i).or(trailing)?, v))
+            .collect()
     }
+    fn decode(&self, param: &Parameter, input: &Input) -> Option<Argument> {
+        use Conversion::*;
+        Some(match input.tag {
+            tag::MISSING if param.optional() => Argument::Missing,
+            tag::NULL if param.nullable() => Argument::Null,
+            tag::TEXT if matches!(param.kind, Text | NodeOrText | NullToEmpty | StringOptions) => {
+                Argument::Text(if input.len == 0 {
+                    String::new()
+                } else {
+                    if input.ptr.is_null() {
+                        return None;
+                    }
+                    String::from_utf16_lossy(unsafe {
+                        std::slice::from_raw_parts(input.ptr, input.len as usize)
+                    })
+                })
+            }
+            tag::BOOLEAN
+                if matches!(param.kind, Boolean | BooleanField | InvertedBooleanOptions) =>
+            {
+                Argument::Bool(input.payload != 0)
+            }
+            tag::NODE if matches!(param.kind, Node | NodeOrText) => {
+                Argument::Node(*self.graph.nodes.get(&input.payload)?)
+            }
+            tag::INDEX if param.kind == Index => Argument::Index(input.payload.try_into().ok()?),
+            _ => return None,
+        })
+    }
+}
+
+// Brand checks precede any later conversions that could execute user JS.
+#[unsafe(no_mangle)]
+extern "C" fn bindings_is_node(s: &Session, handle: u64) -> bool {
+    s.services.graph.nodes.contains_key(&handle)
 }
 impl Session {
     fn class_id(&self, name: &str) -> Option<u32> {
         self.plan.classes.get(name).copied()
     }
-    fn expose(&mut self, doc: Rc<RefCell<Mounted>>, node: u32) -> Option<Output> {
-        let brand = doc.borrow().tree.brand(node);
-        let index = self.class_id(brand)?;
-        let existing = doc.borrow().pins.get(&node).copied();
-        let handle = existing.unwrap_or_else(|| {
-            let handle = self.insert(events::target_for(brand));
-            doc.borrow_mut().pins.insert(node, handle);
-            self.services.nodes.insert(handle, (doc, node));
-            handle
-        });
-        Some(Output {
-            kind: 5,
-            handle,
-            brand: index,
-            ..Default::default()
-        })
-    }
-    fn output(&mut self, value: Value, doc: Option<Rc<RefCell<Mounted>>>) -> Option<Output> {
+    fn output(&mut self, value: Value) -> Option<Output> {
         let mut out = Output::default();
         match value {
-            Value::Null => out.kind = 1,
+            Value::Null => out.kind = Kind::Null,
             Value::Bool(v) => {
-                out.kind = 2;
+                out.kind = Kind::Boolean;
                 out.number = f64::from(v);
             }
             Value::Number(v) => {
-                out.kind = 3;
+                out.kind = Kind::Number;
                 out.number = v;
             }
             Value::Text(s) => {
                 self.services.output.clear();
                 self.services.output.extend(s.encode_utf16());
-                out.kind = 4;
+                out.kind = Kind::String;
                 out.ptr = self.services.output.as_ptr();
                 out.len = self.services.output.len();
             }
-            Value::Node(id) => return self.expose(doc?, id),
+            Value::Node(id) => return self.expose(id),
+            Value::Collection(c) => return self.expose_collection(c),
+            Value::Implementation(doc) => return self.implementation(doc),
+            Value::Throw(error) => {
+                out.kind = Kind::Throw;
+                out.brand = self.class_id("DOMException")?;
+                out.handle = self.insert(error.into_object());
+            }
             Value::Undefined => (),
         }
         Some(out)
     }
-    fn serve(&mut self, slot: u32, receiver: u64, global: bool, args: &[String]) -> Option<Output> {
+    fn serve(
+        &mut self,
+        slot: u32,
+        receiver: u64,
+        global: bool,
+        inputs: &[Input],
+    ) -> Option<Output> {
+        self.services.graph.links.clear();
         let row = self.plan.slots.get(slot as usize)?;
-        if row.kind != super::plan::SERVICE || row.count as usize != args.len() {
+        if row.kind != super::plan::SERVICE {
             return None;
         }
-        let key = self.name(row.member);
-        let interface = self.name(self.plan.interfaces[row.owner as usize].name);
+        let action = self.plan.actions[slot as usize];
+        let params = self
+            .plan
+            .parameters
+            .get(row.first as usize..)?
+            .get(..row.count as usize)?;
+        let args = self.services.arguments(params, inputs)?;
+        let key = self.plan.name(row.member);
+        let interface = self
+            .plan
+            .name(self.plan.interfaces[row.owner as usize].name);
+        if interface == "DOMException" && action == Action::Construct {
+            let exception = DomException::construct(&args)?;
+            return Some(Output {
+                kind: Kind::Bind,
+                brand: row.owner,
+                handle: self.insert(exception.into_object()),
+                ..Default::default()
+            });
+        }
+        if action == Action::Construct {
+            let doc = *self.services.graph.nodes.get(&receiver)?;
+            let create = match interface {
+                "Text" => "createTextNode",
+                "Comment" => "createComment",
+                "DocumentFragment" => "createDocumentFragment",
+                _ => return None,
+            };
+            let value = self.services.tree.invoke(doc, create, false, &args)?;
+            let mut reply = self.output(value)?;
+            reply.kind = Kind::Bind;
+            return Some(reply);
+        }
         if row.owner == self.plan.window {
             if !global {
                 return None;
@@ -140,9 +230,9 @@ impl Session {
                 _ => None,
             };
             if let Some(brand) = intrinsic {
-                let index = row.first;
+                let index = row.cache;
                 let mut out = Output {
-                    kind: 6,
+                    kind: Kind::Singleton,
                     number: index as f64,
                     ..Default::default()
                 };
@@ -152,8 +242,12 @@ impl Session {
                 }
                 return Some(out);
             }
-        } else if !super::overrides::bindings_override_receiver(self, slot, receiver, false) {
+        } else if !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
+        }
+        if interface == "DOMException" {
+            let result = DomException::get(self.objects.get_mut(&receiver)?, key)?;
+            return self.output(result);
         }
         if let Some(value) = environment::value(&self.services.env, interface, key) {
             let result = match value {
@@ -163,7 +257,7 @@ impl Session {
                 serde_json::Value::Array(a) => {
                     self.services.output = serde_json::to_string(&a).ok()?.encode_utf16().collect();
                     return Some(Output {
-                        kind: 7,
+                        kind: Kind::FrozenArray,
                         ptr: self.services.output.as_ptr(),
                         len: self.services.output.len(),
                         ..Default::default()
@@ -171,14 +265,20 @@ impl Session {
                 }
                 _ => return None,
             };
-            return self.output(result, None);
+            return self.output(result);
         }
-        let (doc, id) = self.services.nodes.get(&receiver)?.clone();
-        let value = doc
-            .borrow_mut()
-            .tree
-            .invoke(id, key, row.first != 0, args)?;
-        self.output(value, Some(doc))
+        let service = &mut self.services;
+        let value = if let Some(collection) = service.graph.collections.get_mut(&receiver) {
+            collection.invoke(&service.tree, key, &args)?
+        } else if service.graph.implementations.contains_key(&receiver)
+            && key == "createHTMLDocument"
+        {
+            Value::Node(service.tree.create_html_document(args.first()?.text()))
+        } else {
+            let id = *service.graph.nodes.get(&receiver)?;
+            service.tree.invoke(id, key, action == Action::Set, &args)?
+        };
+        self.output(value)
     }
 }
 fn guarded(op: impl FnOnce() -> Option<()>) -> bool {
@@ -197,16 +297,10 @@ unsafe extern "C" fn bindings_mount(
         if !doc.is_valid() {
             return None;
         }
-        *out = s.expose(
-            Rc::new(RefCell::new(Mounted {
-                tree: Tree {
-                    snapshot: doc,
-                    ready: 0,
-                },
-                pins: HashMap::new(),
-            })),
-            0,
-        )?;
+        s.services.graph.links.clear();
+        let id = s.services.tree.mount(doc);
+        *out = s.expose(id)?;
+        s.finish_links(out)?;
         Some(())
     })
 }
@@ -221,15 +315,8 @@ unsafe extern "C" fn bindings_environment(s: &mut Session, bytes: *const u8, len
 #[unsafe(no_mangle)]
 extern "C" fn bindings_ready(s: &mut Session, id: u64, ready: usize) -> bool {
     guarded(|| {
-        let (doc, 0) = s.services.nodes.get(&id)? else {
-            return None;
-        };
-        let mut doc = doc.borrow_mut();
-        if ready > 2 || ready < doc.tree.ready {
-            return None;
-        }
-        doc.tree.ready = ready;
-        Some(())
+        let root = *s.services.graph.nodes.get(&id)?;
+        s.services.tree.ready(root, ready)
     })
 }
 #[unsafe(no_mangle)]
@@ -243,7 +330,7 @@ unsafe extern "C" fn bindings_service(
     out: &mut Output,
 ) -> bool {
     guarded(|| {
-        if len > 2 {
+        if len > i32::MAX as usize {
             return None;
         }
         let inputs = if len == 0 {
@@ -253,11 +340,7 @@ unsafe extern "C" fn bindings_service(
         } else {
             unsafe { std::slice::from_raw_parts(args, len) }
         };
-        let args = inputs
-            .iter()
-            .map(|v| unsafe { v.read() })
-            .collect::<Vec<_>>();
-        *out = s.serve(slot, receiver, global, &args)?;
-        Some(())
+        *out = s.serve(slot, receiver, global, inputs)?;
+        s.finish_links(out)
     })
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "bridge.h"
+#include <trace.h>
 #include "bridge/bindings.h"
 #include <v8.h>
 #include <span>
@@ -17,7 +18,7 @@ struct State {
   // Isolate-local templates only. Contexts own all JS constructors and prototypes.
   std::vector<v8::Global<v8::FunctionTemplate>> templates;
   Session* session;
-  static constexpr int kState = 1, kBrands = 2;
+  static constexpr int kState = 1, kBrands = 2, kSingletonCount = 3;
   v8::Local<v8::Context> Install(v8::MicrotaskQueue*);
   v8::Local<v8::String> Text(Id offset) const {
     return v8::String::NewFromUtf8(vm, view.strings + offset, v8::NewStringType::kInternalized)
@@ -32,14 +33,16 @@ struct State {
   }
   void Invoke(Id, const Info&);
   void Observe(Id, const Info&);
-  void AttachProbes(v8::Local<v8::ObjectTemplate>, Id);
+  void AttachProperties(v8::Local<v8::ObjectTemplate>, Id);
+  void ProbeProperty(v8::Local<v8::Context>, v8::Local<v8::Object>, Id, TraceProperty::Kind,
+                     v8::Local<v8::String>, v8::Local<v8::Value>, bool) noexcept;
   const std::uint8_t* trace_probes = nullptr;
   bool probing = false;
   Id trace_limit = 0;
   Id trace_filters = 0;
   Id trace_depth = 0;
   Id generation = 0;
-  int RealmKey() const { return kBrands + 2 * view.count + 4; }
+  int RealmKey() const { return kBrands + 2 * view.count + kSingletonCount; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
   struct Override {
@@ -49,14 +52,18 @@ struct State {
   };
   std::unordered_map<Id, Override> overrides;
   void InvokeOverride(Id, const Override&, const Info&);
+  void ReturnPromise(const Info&, v8::Local<v8::Value>, bool reject);
   std::uint64_t Unwrap(v8::Local<v8::Object>);
   void Bind(v8::Local<v8::Object>, std::uint64_t, Id brand = absent);
   v8::Local<v8::Object> Lookup(std::uint64_t);
   v8::Local<v8::Object> Wrap(v8::Local<v8::Context>, Id, std::uint64_t);
+  v8::Local<v8::Object> WrapService(v8::Local<v8::Context>, v8::Local<v8::Object>, const ServiceReply&);
+  bool LinkObjects(v8::Local<v8::Context>, v8::Local<v8::Object>, const ServiceReply&);
   struct Wrapper {
     State* owner;
     std::uint64_t id;
     Id brand;
+    std::uint64_t anchor = 0;
     v8::Global<v8::Object> handle;
   };
   std::unordered_map<std::uint64_t, std::unique_ptr<Wrapper>> wrappers;

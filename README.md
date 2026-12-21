@@ -12,6 +12,8 @@ with Browser() as browser:
 
 异步入口为 `pyv8c.async_api.Browser`，使用 `async with` 和 `await page.evaluate(...)`。Browser 可用 `idl_path` 选择 Chromium 145 或 154 的运行包，默认 154；环境设置按 Browser 和 Profile 分层覆盖。
 
+遇到 IDL 已暴露但尚未实现的 Web API 时，默认在标准错误流提醒一次，脚本继续执行。普通方法和 getter 返回 `undefined`，setter 忽略写入；Promise 接口兑现为 `undefined`，可构造接口保留空实例。每页按成员和操作去重，调用次数可通过 `profile.web_api_overrides.diagnostics()` 查看。占位值不代表功能可用，例如继续对 `undefined` 取属性仍会触发 JS 的 TypeError。详见[占位行为](docs/IDL.md#未实现成员)。
+
 可用 `Browser(trace=True)` 开启绑定跟踪，调用 `page.trace_report()` 汇总未实现成员、异常和调用来源，调用 `page.read_trace()` 取走原始事件。需要观测属性存在性、自有描述符或动态属性时，可在建页前选择 `TraceConfig(mode="deep")`。过滤、深度模式限制、文件输出和异步用法见[运行跟踪](docs/TRACE.md)。
 
 ## 构建和验收
@@ -28,8 +30,25 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 ## 当前范围
 
-`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 文档快照、部分 DOM 读写、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
+`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
+
+动态 DOM 支持普通节点创建、移动、替换、克隆和跨文档收养。`querySelectorAll()` 返回静态列表，`children`、`childNodes`、`getElementsBy*` 会跟随树和相关属性变化。示例：
+
+```python
+from pyv8c.sync_api import Browser
+
+with Browser() as browser:
+    page = browser.new_page()
+    print(page.evaluate('''
+        const section = document.body.appendChild(document.createElement('section'));
+        const live = section.children;
+        section.append(document.createElement('p'));
+        const saved = section.querySelectorAll(':scope > p');
+        saved[0].remove();
+        [saved.length, live.length].join(',')
+    '''))  # 1,0
+```
 
 正式代码位于 [src/pyv8c](src/pyv8c/)、[src/rust](src/rust/)、[src/cpp](src/cpp/) 与 [src/abi](src/abi/)。运行资产在 [idls](idls/) 和 [envs](envs/)。
 
-[开发文档索引](docs/README.md) · [架构图](docs/ARCHITECTURE.md) · [开发规范](docs/DEVELOPMENT.md) · [重构设计](refactoring-plan/ARCHITECTURE.md) · [实施与验收](refactoring-plan/IMPLEMENTATION.md)
+[开发文档索引](docs/README.md) · [架构图](docs/ARCHITECTURE.md) · [开发规范](docs/DEVELOPMENT.md) · [Web API 建设计划](refactoring-plan/PLAN.md)

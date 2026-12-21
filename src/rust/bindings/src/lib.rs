@@ -20,6 +20,8 @@ struct Interface {
     prototype_flags: u32,
     shape: u32,
     deferred: u32,
+    error_prototype: u32,
+    indexed: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -42,6 +44,8 @@ struct Slot {
     kind: u32,
     first: u32,
     count: u32,
+    required: u32,
+    cache: u32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -54,6 +58,7 @@ struct Arg {
 #[derive(Default)]
 struct Plan {
     version: String,
+    dom_rules: pyv8c_web::tree::DomRules,
     actions: Vec<pyv8c_web::Action>,
     classes: std::collections::HashMap<String, u32>,
     static_slots: std::collections::HashSet<u32>,
@@ -62,6 +67,7 @@ struct Plan {
     strings: Vec<u8>,
     slots: Vec<Slot>,
     args: Vec<Arg>,
+    parameters: Vec<plan::Parameter>,
     functions: Vec<Option<pyv8c_web::Capability>>,
     window: u32,
 }

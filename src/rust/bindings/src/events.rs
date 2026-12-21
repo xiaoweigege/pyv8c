@@ -110,7 +110,7 @@ enum Kind {
     Invoke,
     Reference,
     Sequence,
-    InvalidState,
+    Throw,
     Enqueue,
     Iterator,
     Deferred,
@@ -252,7 +252,16 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         let event = event?;
         events::state(event)?;
         let Some(dispatch) = Dispatch::begin(receiver, target?, event) else {
-            return Some(Output::new(Kind::InvalidState, 0));
+            let error = pyv8c_web::exception::DomException::new(
+                "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.".into(),
+                "InvalidStateError".into(),
+            );
+            return Some(Output {
+                kind: Kind::Throw,
+                length: *plan.classes.get("DOMException")? as usize,
+                value: session.insert(error.into_object()),
+                ..Default::default()
+            });
         };
         session.effects.dispatches.insert(args.argument, dispatch);
         return Some(Output::new(Kind::Associate, args.argument));

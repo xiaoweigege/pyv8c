@@ -8,7 +8,7 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 | Environment 固定值 | 来自有效 Browser/Profile Environment 的真实值。 |
 | Rust 行为 | Rust capability 表存在对应的 receiver、签名与 route，实际领域逻辑由 Rust 执行。 |
 | V8 专用 adapter | C++ 负责 JS 身份、包装器、回调、Promise resolver 或特殊 V8 机制；浏览器状态/决策仍由 Rust 管理。 |
-| 明确占位 | 正确暴露 Web IDL 形状，但行为未实现；要区分非法构造、拒绝 Promise 和普通未实现。 |
+| 明确占位 | 正确暴露 Web IDL 形状，但行为未实现；普通占位、Promise 占位和非法构造分开统计。[占位返回](IDL.md#未实现成员)不计为已实现。 |
 | 行为已验证 | 以上任一实现有针对结果、错误、身份、时序/生命周期的可复现测试。只有这类证据能支撑行为兼容结论。 |
 
 ## 当前实现准则
@@ -24,6 +24,24 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
     python -m tools.idl.audit --archive idls/154.0.8030.0.zip --output build/runtime/coverage/154.json
 
 审计将 IDL 成员按 Realm、接口、安装位置、成员和动作链接到当前 Rust capability，区分安装成员、调用槽、行为类别和未实现占位。报告是当前链接计划的快照，不证明每种行为已与 Chrome 一致。文件/route 变更后重新生成，不手工维护会过时的百分比。
+
+## 当前 Window 实现范围
+
+| IDL | 接口 | W0 → W2 的 `rust_service` 动作 | 普通未实现 | Promise 占位 |
+| --- | ---: | ---: | ---: | ---: |
+| 145.0.7632.162 | 896 | 39 → 188 | 8149 | 407 |
+| 154.0.8030.0 | 917 | 39 → 188 | 8480 | 407 |
+
+按完整动作键逐项比较，两版新增项相同：18 个接口上的 149 个动作由普通占位改为 `rust_service`，包括 3 个构造、56 个方法调用、59 个 getter、31 个 setter。其余路由不变。读写分开计数；V8 索引拦截与数组内建迭代不重复计为新动作。
+
+| 行为组 | 新增动作 | 范围与证据 |
+| --- | ---: | --- |
+| Document、DOMImplementation、DocumentFragment | 34 | 创建、文档归属、根与片段、导入和收养、查找与集合。克隆文档不继承 Cookie。 |
+| Element、Node、CharacterData、DocumentType、Text、Comment | 52 | 节点读写、插入、移动、移除、替换、克隆、邻接遍历、选择器与集合。 |
+| HTMLCollection、NodeList | 5 | length、item、namedItem；按树序返回原包装器，区分静态和实时成员。 |
+| input、textarea、select、option、button、fieldset、optgroup | 58 | 与状态选择器共享的表单属性和状态，含 checked、selected、disabled 等；不代表完整表单验证与交互。 |
+
+W0 的节点比较、根查询、属性切换与 DOMException 继续保留。新增行为仅覆盖普通 light DOM、基本命名空间和同一 Isolate 的跨文档操作。自定义元素升级、Shadow DOM、动态脚本加载及 MutationObserver 不计入本批。验证入口见[建设计划](../refactoring-plan/PLAN.md)、[Chrome 同页对照](../tools/compare_chrome.py)及[双 Realm 与 GC 测试](../src/tests/bindings.cpp)。
 
 ## 变更时如何更新
 

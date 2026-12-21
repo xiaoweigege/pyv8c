@@ -8,4 +8,4 @@
 - [Web API 运行跟踪](TRACE.md)
 - [原生 ABI 所有权和修改规则](ABI.md)
 - [Web API 实现状态和覆盖口径](WEB-API-BRIDGE-COVERAGE.md)
-- [重构设计](../refactoring-plan/ARCHITECTURE.md) · [当前实施状态](../refactoring-plan/IMPLEMENTATION.md)
+- [Web API 建设计划与验收进度](../refactoring-plan/PLAN.md)

@@ -26,7 +26,7 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 2 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 5 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
@@ -92,9 +92,16 @@ void State::Call(const Info& info) {
   if (state->trace_limit) return state->Observe(index, info);
   state->Invoke(index, info);
 }
+void State::ReturnPromise(const Info& info, v8::Local<v8::Value> value, bool reject) {
+  auto ctx = vm->GetCurrentContext();
+  v8::Local<v8::Promise::Resolver> resolver;
+  if (!v8::Promise::Resolver::New(ctx).ToLocal(&resolver)) return;
+  const auto settled = reject ? resolver->Reject(ctx, value) : resolver->Resolve(ctx, value);
+  if (settled.FromMaybe(false)) info.GetReturnValue().Set(resolver->GetPromise());
+}
+
 void State::Invoke(Id index, const Info& info) try {
   const auto& slot = view.slots[index];
-  const auto& owner = view.interfaces[slot.owner];
   const auto ctx = vm->GetCurrentContext();
   const auto receiver = info.This();
   const auto type_error = [&](const char* message) {
@@ -114,25 +121,14 @@ void State::Invoke(Id index, const Info& info) try {
       return Service(index, info);
     case Route::Illegal:
       return type_error("Illegal constructor");
-    case Route::Rejected:
+    case Route::PromiseStub:
     case Route::Stub: {
-      bindings_miss(session, index);
-      auto message = v8::String::Concat(vm, Text(owner.name), v8::String::NewFromUtf8Literal(vm, "."));
-      message = v8::String::Concat(vm, message, Text(slot.member));
-      auto error = v8::Exception::Error(
-          v8::String::Concat(vm, message, v8::String::NewFromUtf8Literal(vm, " is not implemented")));
-      if (!error.As<v8::Object>()
-               ->CreateDataProperty(ctx, v8::String::NewFromUtf8Literal(vm, "name"),
-                                    v8::String::NewFromUtf8Literal(vm, "NotSupportedError"))
-               .FromMaybe(false))
-        return;
-      if (slot.route == Route::Rejected) {
-        v8::Local<v8::Promise::Resolver> resolver;
-        if (v8::Promise::Resolver::New(ctx).ToLocal(&resolver) &&
-            resolver->Reject(ctx, error).FromMaybe(false))
-          info.GetReturnValue().Set(resolver->GetPromise());
-      } else
-        vm->ThrowException(error);
+      std::uint64_t handle = 0;
+      if (!bindings_stub(session, index, Unwrap(receiver), receiver == ctx->Global(), &handle))
+        return type_error("Illegal invocation");
+      if (handle) return Bind(receiver, handle, slot.owner);
+      if (slot.route == Route::PromiseStub) return ReturnPromise(info, v8::Undefined(vm), false);
+      // The default V8 return value is undefined, including for no-op setters.
       return;
     }
     case Route::Dictionary:

@@ -1,5 +1,4 @@
 #include "bridge/state.h"
-#include <trace.h>
 #include <v8-debug.h>
 #include <algorithm>
 #include <optional>
@@ -170,104 +169,48 @@ bool Inspect(Local<Context> ctx, Local<Object> holder, Local<String> key, Probe:
   return kind == Probe::Has;
 }
 
-Local<String> StringKey(Local<Context>, Local<Name> name) {
-  return name.As<String>();  // kOnlyInterceptStrings
-}
-Local<String> StringKey(Local<Context> ctx, uint32_t index) {
-  Local<String> key;
-  if (!Integer::NewFromUnsigned(Isolate::GetCurrent(), index)->ToString(ctx).ToLocal(&key)) return {};
-  return key;
-}
-
-template <typename Key>
-struct Handlers {
-  template <typename T>
-  static Intercepted Observe(Probe::Kind kind, Key raw, const PropertyCallbackInfo<T>& info,
-                             Local<Value> value = {}) noexcept {
-    auto* vm = info.GetIsolate();
-    if (vm->IsExecutionTerminating()) return Intercepted::kNo;
-    Local<Context> ctx;
-    const auto holder = info.Holder();
-    if (!holder->GetCreationContext().ToLocal(&ctx) || ctx->GetNumberOfEmbedderDataFields() <= State::kState)
-      return Intercepted::kNo;
-    auto data = ctx->GetEmbedderData(State::kState);
-    if (!data->IsExternal()) return Intercepted::kNo;
-    auto& state = *static_cast<State*>(data.As<External>()->Value(kExternalPointerTypeTagDefault));
-    auto brand = info.Data().As<Uint32>()->Value();
-    if (!state.trace_limit || state.probing || !state.trace_probes ||
-        !(state.trace_probes[brand] & (1u << kind)))
-      return Intercepted::kNo;
-
-    struct Guard {
-      State& state;
-      ~Guard() { state.probing = false; }
-    } guard{state};
-    state.probing = true;
-    TryCatch ignored(vm);
-    Isolate::DisallowJavascriptExecutionScope no_js(
-        vm, Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
-    try {
-      auto key = StringKey(ctx, raw);
-      if (key.IsEmpty() || !Inspect(ctx, holder, key, kind, value) || ignored.HasCaught())
-        return Intercepted::kNo;
-      TraceInput in{};
-      Source source;
-      if (!source.Select(state, ctx, in)) return Intercepted::kNo;
-      // Bound keys separately so value truncation cannot defeat redaction.
-      const auto length = std::min(key->Length(), 4096);
-      if (length != key->Length()) in.flags |= 4;
-      uint16_t small[64];
-      std::vector<uint16_t> large;
-      if (length > 64) large.resize(length);
-      auto* bytes = large.empty() ? small : large.data();
-      if (length) key->Write(vm, 0, length, bytes);
-      const TraceProperty property{kind, brand, bytes, static_cast<size_t>(length)};
-      in.property = &property;
-      Preview preview(state, in.flags);
-      in.receiver = preview.Receiver(holder);
-      in.receiver.brand = brand;
-      if (value.IsEmpty())
-        in.value.type = TraceValue::Unknown;
-      else
-        in.value = preview.Read(value);
-      if (!ignored.HasCaught() && !vm->IsExecutionTerminating()) bindings_trace_record(state.session, &in);
-    } catch (...) {
-      // Never change the JS result or claim the operation.
-    }
-    return Intercepted::kNo;
-  }
-
-  static Intercepted Get(Key k, const PropertyCallbackInfo<Value>& info) {
-    return Observe(Probe::Get, k, info);
-  }
-  static Intercepted Set(Key k, Local<Value> value, const PropertyCallbackInfo<Boolean>& info) {
-    return Observe(Probe::Set, k, info, value);
-  }
-  static Intercepted Has(Key k, const PropertyCallbackInfo<Integer>& info) {
-    return Observe(Probe::Has, k, info);
-  }
-  static Intercepted Descriptor(Key k, const PropertyCallbackInfo<Value>& info) {
-    return Observe(Probe::Descriptor, k, info);
-  }
-  static Intercepted Delete(Key k, const PropertyCallbackInfo<Boolean>& info) {
-    return Observe(Probe::Delete, k, info);
-  }
-  static Intercepted Define(Key k, const PropertyDescriptor& desc,
-                            const PropertyCallbackInfo<Boolean>& info) {
-    return Observe(Probe::Define, k, info, desc.has_value() ? desc.value() : Local<Value>{});
-  }
-};
 }  // namespace
 
-void State::AttachProbes(v8::Local<v8::ObjectTemplate> instance, Id brand) {
-  using N = Handlers<v8::Local<v8::Name>>;
-  using I = Handlers<uint32_t>;
-  auto data = v8::Integer::NewFromUnsigned(vm, brand);
-  instance->SetHandler(v8::NamedPropertyHandlerConfiguration(
-      N::Get, N::Set, N::Has, N::Delete, nullptr, N::Define, N::Descriptor, data,
-      v8::PropertyHandlerFlags::kOnlyInterceptStrings));
-  instance->SetHandler(v8::IndexedPropertyHandlerConfiguration(I::Get, I::Set, I::Has, I::Delete, nullptr,
-                                                               I::Define, I::Descriptor, data));
+// Use the interceptor's result for virtual properties. Re-inspecting the real
+// property table would report them as missing (or run the lookup twice).
+void State::ProbeProperty(v8::Local<v8::Context> ctx, v8::Local<v8::Object> holder, Id brand,
+                          TraceProperty::Kind kind, v8::Local<v8::String> key, v8::Local<v8::Value> value,
+                          bool intercepted) noexcept {
+  struct Guard {
+    State& state;
+    ~Guard() { state.probing = false; }
+  } guard{*this};
+  probing = true;
+  v8::TryCatch ignored(vm);
+  v8::Isolate::DisallowJavascriptExecutionScope no_js(
+      vm, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+  try {
+    if (key.IsEmpty() || (!intercepted && !Inspect(ctx, holder, key, kind, value)) || ignored.HasCaught())
+      return;
+    TraceInput in{};
+    Source source;
+    if (!source.Select(*this, ctx, in)) return;
+    // Bound keys separately so value truncation cannot defeat redaction.
+    const auto length = std::min(key->Length(), 4096);
+    if (length != key->Length()) in.flags |= 4;
+    uint16_t small[64];
+    std::vector<uint16_t> large;
+    if (length > 64) large.resize(length);
+    auto* bytes = large.empty() ? small : large.data();
+    if (length) key->Write(vm, 0, length, bytes);
+    const TraceProperty property{kind, brand, bytes, static_cast<size_t>(length)};
+    in.property = &property;
+    Preview preview(*this, in.flags);
+    in.receiver = preview.Receiver(holder);
+    in.receiver.brand = brand;
+    if (value.IsEmpty())
+      in.value.type = TraceValue::Unknown;
+    else
+      in.value = preview.Read(value);
+    if (!ignored.HasCaught() && !vm->IsExecutionTerminating()) bindings_trace_record(session, &in);
+  } catch (...) {
+    // Observing an access cannot change its result.
+  }
 }
 
 void State::Observe(Id index, const Info& info) {

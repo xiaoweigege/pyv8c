@@ -1,0 +1,104 @@
+#include "bridge/state.h"
+#include <stdexcept>
+
+namespace pyv8c::bridge {
+using namespace v8;
+namespace {
+Local<Set> References(Local<Object> holder) {
+  auto field = holder->GetInternalField(1);
+  if (!field->IsValue() || !field.As<Value>()->IsSet()) return {};
+  return field.As<Value>().As<Set>();
+}
+}  // namespace
+
+// Links are private heap edges, not persistent handles. V8 can reclaim a cycle
+// containing expandos, listeners and entire disconnected subtrees together.
+bool State::LinkObjects(Local<Context> ctx, Local<Object> receiver, const ServiceReply& reply) {
+  if (!reply.link_count) return true;
+  Local<Context> realm;
+  if (!receiver->GetCreationContext().ToLocal(&realm)) return false;
+  const std::span links(reply.links, reply.link_count);
+  // Keep roots alive while a batch splits or joins components. Installing a
+  // new wrapper or growing a Set can invoke weak callbacks between two edges.
+  LocalVector<Object> keep(vm);
+  if (links.size() > 1) {
+    keep.reserve(links.size());
+    for (const auto& link : links) {
+      if (auto obj = Lookup(link.handle); !obj.IsEmpty()) keep.push_back(obj);
+    }
+  }
+  for (size_t i = 0; i < links.size(); ++i) {
+    const auto& link = links[i];
+    Local<Object> object = Lookup(link.handle);
+    if (link.kind == ObjectLink::Member) {
+      if (object.IsEmpty()) {
+        auto creation = realm;
+        if (auto doc = Lookup(link.document); !doc.IsEmpty() && !doc->GetCreationContext().ToLocal(&creation))
+          return false;
+        object = Wrap(creation, link.brand, link.handle);
+        if (object.IsEmpty()) return false;
+        if (links.size() > 1) keep.push_back(object);
+      }
+      auto& entry = *wrappers.at(link.handle);
+      Local<Set> group = References(object);
+      if (entry.anchor != link.anchor) {
+        if (!group.IsEmpty() && group->Delete(ctx, object).IsNothing()) return false;
+        if (link.anchor == link.handle) {
+          group = Set::New(vm);
+        } else {
+          auto root = Lookup(link.anchor);
+          if (root.IsEmpty()) return false;
+          group = References(root);
+        }
+        if (group.IsEmpty() || group->Add(ctx, object).IsEmpty()) return false;
+        object->SetInternalField(1, group);
+        entry.anchor = link.anchor;
+      }
+      if (link.handle == link.anchor && link.handle != link.document) {
+        auto doc = Lookup(link.document);
+        auto key = Private::ForApi(vm, String::NewFromUtf8Literal(vm, "pyv8c.owner"));
+        if (doc.IsEmpty() || !group->SetPrivate(ctx, key, doc).FromMaybe(false)) return false;
+      }
+      continue;
+    }
+    if (object.IsEmpty()) continue;
+    if (link.kind == ObjectLink::Snapshot) {
+      auto next = Set::New(vm);
+      for (;;) {
+        auto root = Lookup(links[i].anchor);
+        if (root.IsEmpty() || next->Add(ctx, root).IsEmpty()) return false;
+        if (i + 1 == links.size() || links[i + 1].kind != ObjectLink::Snapshot ||
+            links[i + 1].handle != link.handle) break;
+        ++i;
+      }
+      object->SetInternalField(1, next);
+      continue;
+    }
+    auto target = Lookup(link.anchor);
+    if (target.IsEmpty()) return false;
+    auto refs = References(object);
+    if (refs.IsEmpty()) {
+      refs = Set::New(vm);
+      object->SetInternalField(1, refs);
+    }
+    if (refs->Add(ctx, target).IsEmpty()) return false;
+    if (link.kind == ObjectLink::SameObject) {
+      auto key = Private::ForApi(vm, String::NewFromUtf8Literal(vm, "pyv8c.sameObject"));
+      Local<Value> value;
+      if (!target->GetPrivate(ctx, key).ToLocal(&value)) return false;
+      auto retained = value->IsSet() ? value.As<Set>() : Set::New(vm);
+      if (retained->Add(ctx, object).IsEmpty() ||
+          (!value->IsSet() && !target->SetPrivate(ctx, key, retained).FromMaybe(false))) return false;
+    }
+  }
+  return true;
+}
+
+Local<Object> State::WrapService(Local<Context> ctx, Local<Object> receiver, const ServiceReply& reply) {
+  Local<Context> realm;
+  if (!receiver->GetCreationContext().ToLocal(&realm)) return {};
+  auto object = Wrap(realm, reply.brand, reply.handle);
+  if (object.IsEmpty() || !LinkObjects(ctx, receiver, reply)) return {};
+  return object;
+}
+}  // namespace pyv8c::bridge

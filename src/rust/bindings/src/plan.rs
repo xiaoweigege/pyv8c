@@ -1,8 +1,10 @@
 //! Only Rust owns call targets. Names identify capabilities while linking;
 //! a V8 callback uses just a slot in this particular immutable plan.
 pub(crate) mod coverage;
+mod parameters;
 use super::{Arg, Interface, Member, Plan, Slot};
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use parameters::{Conversion, Parameter};
 use pyv8c_idl::{
     IdlPackage,
     definition::{Declaration, Definition, Install, Optionality, Property, Signature, Site, Type},
@@ -12,9 +14,9 @@ use pyv8c_web::{Action, Capability};
 use std::collections::{HashMap, HashSet};
 
 const ABSENT: u32 = u32::MAX;
-const PLACEHOLDER: u32 = 0;
+pub(crate) const PLACEHOLDER: u32 = 0;
 const ILLEGAL_CONSTRUCTOR: u32 = 1;
-const REJECT_PROMISE: u32 = 2;
+pub(crate) const PROMISE_PLACEHOLDER: u32 = 2;
 const GLOBAL_THIS: u32 = 3;
 const NATIVE: u32 = 4;
 const DICTIONARY: u32 = 5;
@@ -25,7 +27,7 @@ pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static 
     Ok(match slot.kind {
         PLACEHOLDER => "unimplemented",
         ILLEGAL_CONSTRUCTOR => "illegal_constructor",
-        REJECT_PROMISE => "unimplemented_promise",
+        PROMISE_PLACEHOLDER => "unimplemented_promise",
         GLOBAL_THIS => "global_reference",
         NATIVE => "rust_value",
         DICTIONARY => "rust_dictionary",
@@ -53,6 +55,7 @@ pub(super) fn link(package: &IdlPackage) -> Result<Plan> {
         package,
         plan: Plan {
             version: package.chromium_version().to_owned(),
+            dom_rules: pyv8c_web::tree::DomRules::for_chromium(package.chromium_version()),
             ..Default::default()
         },
         names: HashMap::new(),
@@ -170,6 +173,29 @@ impl Builder<'_> {
             slot: ABSENT,
             ..Default::default()
         };
+        item.error_prototype = match definition.object.intrinsic_parent.as_deref() {
+            None => 0,
+            Some("Error") if parent == ABSENT && definition.name == "DOMException" => 1,
+            _ => bail!("unsupported intrinsic parent"),
+        };
+        item.indexed = match definition.name.as_str() {
+            "NodeList" => 1,
+            "HTMLCollection" if self.plan.dom_rules.hidden_collection_names => 3,
+            "HTMLCollection" => 2,
+            _ => 0,
+        };
+        if item.indexed != 0 {
+            let has = |kind: &str| {
+                definition
+                    .handlers
+                    .iter()
+                    .any(|h| h.kind == kind && h.site == Site::Instance)
+            };
+            ensure!(
+                has("indexed") && (item.indexed == 1 || has("named")),
+                "missing collection handlers"
+            );
+        }
         item.shape = match definition.object.shape.as_str() {
             "constructor" => 0,
             "no_prototype" => 1,
@@ -243,7 +269,7 @@ impl Builder<'_> {
             ..Default::default()
         };
         let fallback = if p.promise {
-            REJECT_PROMISE
+            PROMISE_PLACEHOLDER
         } else {
             PLACEHOLDER
         };
@@ -334,36 +360,37 @@ impl Builder<'_> {
             key
         };
         let member = self.offset(name)?;
-        let first = u32::try_from(self.plan.args.len())?;
-        let kind = match capability {
+        let first = self.plan.args.len();
+        let mut slot = Slot {
+            owner: self.plan.interfaces.len().try_into()?,
+            member,
+            ..Default::default()
+        };
+        slot.kind = match capability {
             Some(cap) => self.arguments(owner, declaration, cap)?,
             None if !matches!(action, Action::Static | Action::Set)
                 && crate::events::supports(&owner.name, name) =>
             {
                 CALLBACK
             }
-            None if crate::service::supports(&owner.name, name, action) => SERVICE,
-            None => fallback,
+            None => {
+                if let Some(params) = crate::service::signature(&owner.name, name, action) {
+                    self.service_parameters(&mut slot, owner, declaration, action, params)?;
+                    SERVICE
+                } else {
+                    fallback
+                }
+            }
         };
         let index = u32::try_from(self.plan.slots.len())?;
         if action == Action::Static || declaration.is_some_and(|item| item.is_static) {
             self.plan.static_slots.insert(index);
         }
-        self.plan.slots.push(Slot {
-            owner: self.plan.interfaces.len().try_into()?,
-            member,
-            kind,
-            first: if kind == SERVICE {
-                crate::service::mode(name, action)
-            } else {
-                first
-            },
-            count: if kind == SERVICE {
-                crate::service::inputs(name, action)
-            } else {
-                u32::try_from(self.plan.args.len())? - first
-            },
-        });
+        if capability.is_some() {
+            slot.first = first.try_into()?;
+            slot.count = (self.plan.args.len() - first).try_into()?;
+        }
+        self.plan.slots.push(slot);
         self.plan.actions.push(action);
         self.plan.functions.push(capability);
         Ok(index)
@@ -531,7 +558,9 @@ mod tests {
         for (version, count) in [("145.0.7632.162", 896), ("154.0.8030.0", 917)] {
             let archive =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../idls/{version}.zip"));
-            let plan = link(&IdlPackage::load(archive)?)?;
+            let package = IdlPackage::load(archive)?;
+            parameters::check_dom_signatures(&package)?;
+            let plan = link(&package)?;
             assert_eq!(plan.interfaces.len(), count);
             assert_eq!(plan.slots.len(), plan.functions.len());
             assert_eq!(

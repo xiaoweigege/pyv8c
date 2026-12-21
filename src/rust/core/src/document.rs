@@ -188,6 +188,9 @@ fn parse(source: &str) -> Result<Snapshot> {
             }
             scraper::Node::Element(e) => {
                 node.kind = 1;
+                if &*e.name.ns != "http://www.w3.org/1999/xhtml" {
+                    node.namespace = e.name.ns.to_string();
+                }
                 node.name = e.name().to_owned();
                 node.attrs = e
                     .attrs()

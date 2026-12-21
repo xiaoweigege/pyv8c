@@ -5,10 +5,10 @@
 ## 新增 Web API 的步骤
 
 1. **确认接口定义和版本。** 检查目标 idls/<版本>.zip 中的 exposure、继承、成员种类、签名和描述符。IDL 负责声明浏览器表面，不直接实现行为；不要在运行时临时重写 IDL 或用 profile override 代替正式实现。
-2. **确认状态所有者。** 无 V8 身份的值运算放 src/rust/web/；依赖 DOM、请求、导航或生命周期状态的行为放 src/rust/core/；公开对象和操作协调放 SDK/host-client。不要把状态复制到 C++。
+2. **确认状态所有者。** 值运算和活动 DOM 的纯 Rust 算法放 src/rust/web/。src/rust/core/ 负责解析初始文档、请求、导航和生命周期。bindings 会话负责挂载、节点身份和释放，SDK/host-client 协调公开操作。不要把状态复制到 C++。
 3. **优先走通用绑定计划。** 在 Rust bindings/Web capability 中声明成员、参数与结果，由 linker 关联 IDL。已有类型组合的普通方法不新增 C++ method switch、固定 ABI 字段或 Python 转发。
 4. **只在 V8 确实需要时加 adapter。** 对 JS 对象身份、回调、Promise resolver、特殊属性拦截、跨 Realm wrapper 等 V8 能力，C++ 只做转换与执行；Rust 仍决定业务状态、route、校验、调度和生命周期。
-5. **把未实现状态写清楚。** 正确安装形状不代表接口可用。未知行为必须保持明确占位；按 Web IDL 规则区分普通未实现、非法构造和 Promise 拒绝，不能返回伪造的成功值。
+5. **把未实现状态写清楚。** 正确安装形状不代表接口可用。缺少实现时使用[统一占位策略](IDL.md#未实现成员)，不增加成员级空方法。不要把非法构造、参数错误、显式覆盖异常或领域返回的 NotSupportedError 转成占位值。
 6. **补最小行为回归并更新覆盖说明。** 覆盖正常输入及相关 receiver、异常、身份、关闭/导航替换场景。更新 WEB-API-BRIDGE-COVERAGE.md，写明哪些还未实现。
 
 ## 所有权、并发与错误
@@ -22,8 +22,8 @@
 ## 目录放置
 
 - IDL 包读取、定义、exposure：src/rust/idl/；能力链接和安装计划：src/rust/bindings/。
-- 无状态类型化值与普通 API 语义：src/rust/web/。不要让该 crate 依赖 V8、Python、网络或完整执行组。
-- 浏览器对象、网络、文档、任务、导航和资源状态：src/rust/core/、src/rust/sdk/。
+- 活动 DOM、选择器、集合、类型化值与普通 API 语义：src/rust/web/。不要让该 crate 依赖 V8、Python、网络或完整执行组。
+- 浏览器对象、网络、初始文档解析、任务、导航和资源状态：src/rust/core/、src/rust/sdk/。
 - Python 公开封装：src/pyv8c/；Python 边界：src/rust/pyv8c/。
 - V8 安装、值转换、JS wrapper/回调：src/cpp/bridge/ 和 src/cpp/runtime/；平台初始化：src/cpp/embedder/。
 - 只有跨 DLL 的布局才放 src/abi/。不因内部函数调用新增 ABI。

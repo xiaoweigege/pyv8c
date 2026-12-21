@@ -39,7 +39,7 @@ struct Effect {
     Invoke,
     Reference,
     Sequence,
-    InvalidState,
+    Throw,
     Enqueue,
     Iterator,
     Deferred

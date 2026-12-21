@@ -35,7 +35,7 @@ pub fn target() -> Object {
     Object::new("EventTarget", None, Target::default())
 }
 
-pub fn target_for(interface: &'static str) -> Object {
+pub fn target_for(interface: impl Into<std::borrow::Cow<'static, str>>) -> Object {
     Object::new(interface, Some("EventTarget"), Target::default())
 }
 

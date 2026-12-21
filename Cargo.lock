@@ -1102,8 +1102,11 @@ name = "pyv8c-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cssparser",
  "form_urlencoded",
+ "precomputed-hash",
  "pyv8c-web-macros",
+ "selectors",
  "serde",
  "serde_json",
 ]

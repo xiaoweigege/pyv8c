@@ -1,4 +1,5 @@
 #include "bridge/bindings.h"
+#include "bridge/service_inputs.h"
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -10,6 +11,157 @@ void Check(pyv8c::Realm& realm, std::string_view source, std::string_view expect
   const auto result = realm.Evaluate(source);
   if (result.status != pyv8c::Result::Ok || result.text != expected)
     throw std::runtime_error(std::string(source) + " -> " + result.text);
+}
+
+// Exercise the variadic conversion without registering a test-only Web API.
+void ReadNodesOrStrings(const pyv8c::bridge::Info& info) {
+  using namespace pyv8c::bridge;
+  const auto ctx = info.GetIsolate()->GetCurrentContext();
+  auto* state = static_cast<State*>(ctx->GetEmbedderData(State::kState).As<v8::External>()->Value(
+      v8::kExternalPointerTypeTagDefault));
+  constexpr Parameter params[] = {{Parameter::NodeOrText, Parameter::Variadic, absent, absent}};
+  ServiceInputs args(params, info.Length());
+  if (!args.Read(*state, info)) return;
+  auto values = args.values();
+  const bool valid = values.empty() ||
+      (values.size() == 6 && values[0].tag == ServiceInput::Text && values[0].size == 1 &&
+       values[0].data[0] == 'a' && values[1].tag == ServiceInput::Node &&
+       values[1].payload == state->Unwrap(info[1].As<v8::Object>()) &&
+       values[2].size == 0 && values[3].size == 4 && values[4].size == 9 &&
+       values[5].size == 1 && values[5].data[0] == 'b');
+  info.GetReturnValue().Set(valid);
+}
+
+// The only JS root changes from a foreign descendant to a static list to
+// nothing. The original wrapper and its listener must survive precisely until
+// the final edge is dropped, without waiting for either Realm to close.
+void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
+  v8::Isolate::Scope entered(vm);
+  auto watch = [&](const char* name) {
+    v8::HandleScope handles(vm);
+    auto ctx = b.context();
+    v8::Context::Scope scope(ctx);
+    auto key = v8::String::NewFromUtf8(vm, name).ToLocalChecked();
+    auto value = ctx->Global()->Get(ctx, key).ToLocalChecked();
+    if (!value->IsObject()) throw std::runtime_error("missing GC probe");
+    v8::Global<v8::Object> weak(vm, value.As<v8::Object>());
+    weak.SetWeak();
+    return weak;
+  };
+  Check(a, R"JS((() => {
+    const parent = document.body.appendChild(document.createElement('section'));
+    const child = parent.appendChild(document.createElement('span'));
+    child.id = 'retained';
+    child.extra = 23;
+    parent.ticks = 0;
+    parent.addEventListener('tick', function () { this.ticks++; });
+    foreignDOM.live = parent.children;
+    foreignDOM.list = parent.querySelectorAll('span');
+    return foreignDOM.list[0] === child;
+  })())JS");
+  Check(b, R"JS((() => {
+    const {live, list} = foreignDOM, child = list[0], parent = child.parentNode;
+    const invalid = run => { try { run(); } catch (e) { return e instanceof TypeError; } };
+    if (!invalid(() => NodeList.prototype.item.call(live, 0)) ||
+        !invalid(() => HTMLCollection.prototype.namedItem.call(list, 'retained')) ||
+        !invalid(() => Node.prototype.appendChild.call({}, child))) return false;
+    if (document.adoptNode(parent) !== parent || document.body.appendChild(parent) !== parent ||
+        parent.ownerDocument !== document || child.ownerDocument !== document ||
+        foreignDOM.document.contains(child) || document.getElementById('retained') !== child ||
+        !(child instanceof foreignDOM.Element) || child instanceof Element ||
+        parent.children !== live || live.retained !== child ||
+        NodeList.prototype.item.call(list, 0) !== child ||
+        HTMLCollection.prototype.item.call(live, 0) !== child) return false;
+    parent.remove();
+    delete foreignDOM.live;
+    delete foreignDOM.list;
+    globalThis.parentProbe = parent;
+    globalThis.retainedLeaf = child;
+    return true;
+  })())JS");
+  auto parent = watch("parentProbe"), child = watch("retainedLeaf");
+  Check(b, "delete globalThis.parentProbe");
+  vm->LowMemoryNotification();
+  Check(b, R"JS((() => {
+    const parent = retainedLeaf.parentNode;
+    parent.dispatchEvent(new Event('tick'));
+    globalThis.retainedList = Element.prototype.querySelectorAll.call(parent, 'span');
+    return parent.ticks === 1 && retainedLeaf.extra === 23 && retainedList[0] === retainedLeaf &&
+           retainedList instanceof foreignDOM.NodeList && delete globalThis.retainedLeaf;
+  })())JS");
+  auto list = watch("retainedList");
+  vm->LowMemoryNotification();
+  Check(b, "retainedList[0].extra === 23 && retainedList[0].parentNode.ticks === 1");
+  if (parent.IsEmpty() || child.IsEmpty()) throw std::runtime_error("lost a detached node wrapper");
+  Check(b, "delete globalThis.retainedList");
+  vm->LowMemoryNotification();
+  if (!list.IsEmpty() || !child.IsEmpty() || !parent.IsEmpty())
+    throw std::runtime_error("detached subtree or static collection has a native strong root");
+
+  // Only the list survives between calls. Reattaching one member must not
+  // release the other disconnected components during the snapshot update.
+  Check(b, R"JS((() => {
+    const p = document.createElement('div');
+    for (let i = 0; i < 64; ++i) p.appendChild(document.createElement('i')).index = i;
+    globalThis.saved = p.querySelectorAll('i');
+    globalThis.tail = saved[63];
+    p.replaceChildren();
+    return !p.firstChild;
+  })())JS");
+  auto tail = watch("tail");
+  Check(b, "delete globalThis.tail");
+  vm->LowMemoryNotification();
+  Check(b, "document.body.appendChild(saved[0]) === saved[0]");
+  vm->LowMemoryNotification();
+  Check(b, "Array.from(saved).every((n, i) => n.index === i && n.isConnected === (i === 0))");
+  Check(b, "saved[0].remove(); delete globalThis.saved");
+  vm->LowMemoryNotification();
+  if (!tail.IsEmpty()) throw std::runtime_error("static list leaked a removed root");
+}
+
+void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
+  // Both bodies have node number 3, but each mount owns a separate tree.
+  constexpr auto snapshot = R"({
+    "nodes":[
+      {"kind":9,"name":"#document","parent":null,"children":[1],"attrs":[],"text":""},
+      {"kind":1,"name":"html","parent":0,"children":[2,3],"attrs":[],"text":""},
+      {"kind":1,"name":"head","parent":1,"children":[],"attrs":[],"text":""},
+      {"kind":1,"name":"body","parent":1,"children":[],"attrs":[],"text":""}
+    ],"html":1,"head":2,"body":3,"url":"about:blank","cookie":""
+  })";
+  {
+    v8::Isolate::Scope entered(vm);
+    v8::HandleScope handles(vm);
+    v8::Context::Scope first(a.context());
+    bindings.Mount(a.context(), snapshot);
+    auto convert = v8::Function::New(a.context(), ReadNodesOrStrings).ToLocalChecked();
+    a.context()->Global()->Set(a.context(), v8::String::NewFromUtf8Literal(vm, "convert"), convert).Check();
+    Check(a, R"JS(convert() && convert('a', document.body, '', null, undefined,
+                  {toString() { return document.contains(document.body) ? 'b' : ''; }}))JS");
+    Check(a, "globalThis.foreignDOM = {document, Node, Element, DOMException, NodeList}; true");
+    auto key = v8::String::NewFromUtf8Literal(vm, "foreignDOM");
+    auto foreign = a.context()->Global()->Get(a.context(), key).ToLocalChecked();
+    v8::Context::Scope second(b.context());
+    bindings.Mount(b.context(), snapshot);
+    b.context()->Global()->Set(b.context(), key, foreign).Check();
+  }
+  Check(b, R"JS((() => {
+    const {isSameNode, contains, getRootNode} = foreignDOM.Node.prototype;
+    const body = document.body, other = foreignDOM.document.body;
+    const root = getRootNode.call(body);
+    return isSameNode.call(body, document.body) && !isSameNode.call(body, other) &&
+      contains.call(document, body) && !contains.call(document, other) &&
+      root === document && root instanceof Document && !(root instanceof foreignDOM.Node) &&
+      Node.prototype.getRootNode.call(other) === foreignDOM.document;
+  })())JS");
+  Check(b, R"JS((() => {
+    try { foreignDOM.Element.prototype.setAttribute.call(document.body, 'bad name', 'x'); }
+    catch (e) {
+      return e.name === 'InvalidCharacterError' && e instanceof foreignDOM.DOMException &&
+        !(e instanceof DOMException);
+    }
+    return false;
+  })())JS");
 }
 
 // Use V8's real-property query to prove an existence probe does not force the
@@ -93,9 +245,26 @@ int main(int argc, char** argv) {
     Check(b,"!(borrowed instanceof DOMRect) && Object.getOwnPropertyDescriptor(DOMRectReadOnly.prototype,'left').get.call(borrowed)===3");
     Check(b,"borrowed.x=12; true");
     Check(a,"rect.left===9");
-    Check(a,"(() => {try{p.matrixTransform()}catch(e){return e.message.includes('not implemented')}})()");
+    TestNodeRealms(bindings, a, b, engine.isolate());
+    TestAdoptionAndGc(a, b, engine.isolate());
+    Check(a,"p.matrixTransform() === undefined && p.y === 5");
+    Check(a,R"JS((() => {
+      try { Document.prototype.createRange.call({}); }
+      catch (e) { return e instanceof TypeError; }
+      return false;
+    })())JS");
     if(bindings.Diagnostics(true) != R"({"DOMPointReadOnly.matrixTransform.method":1})" || bindings.Diagnostics(false)!="{}")
       throw std::runtime_error("unexpected placeholder diagnostics");
+    Check(a, R"JS((() => {
+      const audio = new AudioContext();
+      let called = false;
+      audio.addEventListener('test', () => { called = true; });
+      audio.dispatchEvent(new Event('test'));
+      audio.onerror = () => {};
+      return audio instanceof AudioContext && audio instanceof EventTarget && called &&
+        audio.onerror === undefined && audio.baseLatency === undefined &&
+        CSS.supports('display', 'grid') === undefined;
+    })())JS");
     TestEffects(a);
     TestDetachedPromise(agent,bindings,b);
     TestGc(a,engine.isolate());

@@ -82,9 +82,9 @@ pub(super) fn execute(
                 _ => Mode::Values,
             };
             let iterator = values::cursor(mode);
-            let tag = iterator.interface();
-            let mut out = Output::new(Kind::Iterator, session.insert(iterator));
-            store_tag(&mut session.effects.values, tag, &mut out);
+            let mut out = Output::new(Kind::Iterator, 0);
+            store_tag(&mut session.effects.values, iterator.interface(), &mut out);
+            out.value = session.insert(iterator);
             out
         }
         _ => return None,
