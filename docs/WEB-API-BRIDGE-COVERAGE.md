@@ -29,8 +29,22 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 226 | 80 | 138 | 7939 | 394 |
-| 154.0.8030.0 | 917 | 226 | 80 | 139 | 8269 | 394 |
+| 145.0.7632.162 | 896 | 299 | 80 | 138 | 7866 | 394 |
+| 154.0.8030.0 | 917 | 299 | 80 | 139 | 8196 | 394 |
+
+### W8 样式和布局
+
+双版本的 Window 链接计划各将 73 个普通占位动作转为 Rust 服务。属性读和写分别计数；动态 CSS 名称、已有 innerWidth / innerHeight 的子窗口行为修正和通用拦截器不另计。
+
+| 范围 | 动作数 | 实际行为 |
+| --- | ---: | --- |
+| Window、Document、CSSStyleDeclaration | 13 | getComputedStyle、styleSheets、有序声明、值与优先级、只读错误 |
+| Element、HTMLElement、SVGElement、DOMRectList | 19 | style 读写、offset/client/scroll 尺寸、矩形和列表 |
+| HTMLStyleElement、HTMLLinkElement | 18 | 样式表关联、禁用状态、同源 HTTP(S) 资源与属性反射 |
+| StyleSheet、CSSStyleSheet、StyleSheetList | 13 | 作者样式表、规则列表、插入和删除、所属节点 |
+| CSSRule、CSSStyleRule、CSSRuleList | 10 | 样式规则、选择器、声明和序号访问 |
+
+[版本对照](../tools/compare_chrome.py)覆盖真实页面读写、已用尺寸和动态变化，不能据此推断完整 CSS 属性表、任意选择器、跨源样式表或像素级渲染兼容。范围见[样式和布局](ARCHITECTURE.md#样式和布局)。
 
 ### W7 文档加载与子窗口
 

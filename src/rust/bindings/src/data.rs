@@ -176,7 +176,10 @@ unsafe extern "C" fn bindings_data(
             .iter()
             .map(|v| unsafe { v.read() })
             .collect::<Option<Vec<_>>>()?;
-        let result = match plan.domains[index]? {
+        let crate::Domain::Data(domain) = plan.domains[index]? else {
+            return None;
+        };
+        let result = match domain {
             Domain::Clone => return None, // consumed directly by the V8 graph adapter
             Domain::Url => url::execute(session, owner, key, action, receiver, realm, &args),
             Domain::Binary => binary::execute(session, owner, key, action, receiver, &args),
@@ -197,12 +200,28 @@ fn publish(session: &mut Session, value: Object) -> Option<DataObject> {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bindings_is_native(session: &Session, handle: u64, interface_name: u32) -> bool {
-    session
+pub(crate) extern "C" fn bindings_is_native(
+    session: &Session,
+    handle: u64,
+    interface_name: u32,
+) -> bool {
+    let Some((object, name)) = session
         .objects
         .get(&handle)
         .zip(session.plan.try_name(interface_name))
-        .is_some_and(|(o, name)| o.supports(name))
+    else {
+        return false;
+    };
+    // Node subtypes can be several IDL ancestors away from the required
+    // interface. Use the same immutable brand chain as receiver validation.
+    let plan = &session.plan;
+    object.supports(name)
+        || (session.is_node(handle)
+            && plan
+                .classes
+                .get(object.interface())
+                .zip(plan.classes.get(name))
+                .is_some_and(|(&brand, &base)| plan.inherits(brand, base)))
 }
 
 #[unsafe(no_mangle)]

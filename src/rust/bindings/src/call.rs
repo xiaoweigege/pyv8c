@@ -95,7 +95,7 @@ pub(crate) struct Session {
     next: u64,
 }
 impl Plan {
-    fn inherits(&self, mut id: u32, base: u32) -> bool {
+    pub(crate) fn inherits(&self, mut id: u32, base: u32) -> bool {
         while let Some(interface) = self.interfaces.get(id as usize) {
             if id == base {
                 return true;
@@ -205,7 +205,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 11,
+            version: 12,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,

@@ -1,6 +1,7 @@
 """Run the same behavioral checks used by the installed wheel verifier."""
 
 import asyncio
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,6 +17,48 @@ test_navigation = wheel.check_navigation
 test_data_objects = wheel.check_data_objects
 test_dom_events = wheel.check_dom_events
 test_timers = wheel.check_timers
+
+
+def test_style_lifetime_after_adoption():
+    with Browser() as browser:
+        page = browser.new_page()
+        result = page.evaluate("""
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const child = frame.contentDocument;
+            const box = child.body.appendChild(child.createElement('div'));
+            box.style = 'width: 17px';
+            const inline = box.style, live = frame.contentWindow.getComputedStyle(box);
+            const rects = box.getClientRects(), records = [];
+            const foreign = inline instanceof frame.contentWindow.CSSStyleDeclaration &&
+                !(inline instanceof CSSStyleDeclaration);
+            document.body.appendChild(document.adoptNode(box));
+            frame.remove();
+            const observer = new MutationObserver(rs => {
+                for (const r of rs) records.push([r.target === box, r.attributeName, r.oldValue]);
+            });
+            observer.observe(box, {attributes: true, attributeOldValue: true});
+            let calls = 0, invalid, readonly;
+            const value = {toString() { calls++; return '23px' }};
+            try { getComputedStyle(document, value) } catch (e) { invalid = e.name }
+            inline.extra = value;
+            inline.width = value;
+            try { live.width = '31px' } catch (e) { readonly = e.name }
+            JSON.stringify({
+                identity: [foreign, inline === box.style, inline.extra === value],
+                conversion: [calls, invalid, readonly],
+                live: [inline[0], inline.width, live.width],
+                geometry: [rects[0].width, box.getBoundingClientRect().width],
+            })
+        """)
+        assert json.loads(result) == {
+            "identity": [True, True, True],
+            "conversion": [1, "TypeError", "NoModificationAllowedError"],
+            "live": ["width", "23px", "23px"],
+            "geometry": [17, 23],
+        }
+        assert json.loads(page.evaluate("JSON.stringify(records)")) == [
+            [True, "style", "width: 17px;"]
+        ]
 
 
 def test_fetch_cancellation_and_retirement():
@@ -99,11 +142,13 @@ def test_document_resource_cancellation():
 
     def load(request):
         path = request.url.removeprefix(base)
-        if path in ("pending.js", "pending.html"):
+        if path in ("pending.js", "pending.html", "pending.css"):
             entered.set()
             if not release.wait(5):
                 raise TimeoutError("owner did not cancel the pending document resource")
             returned.set()
+            if path == "pending.css":
+                return Response(200, b"body{color:red}", (("content-type", b"text/css"),))
             body = b"document.hasFocus()"
             if path.endswith(".html"):
                 body = b"<script>" + body + b"</script>"
@@ -113,6 +158,10 @@ def test_document_resource_cancellation():
             {
                 "script": b"<script src='pending.js'></script><i id='later'></i>",
                 "frame": b"<iframe id='child' src='pending.html'></iframe>",
+                "style": (
+                    b"<link id='child' rel='stylesheet' href='pending.css'>"
+                    b"<script>window.resumed = true</script>"
+                ),
                 "spin": b"<body><script>document.title;while(true){}</script><script>document.hasFocus()</script>",
                 "recover.js": b"document.title",
                 "next": b"<script>window.fresh = true</script>",
@@ -134,7 +183,12 @@ def test_document_resource_cancellation():
             progress.set()
             return ""
 
-        for resource, action in (("script", "navigate"), ("frame", "remove"), ("frame", "close")):
+        for resource, action in (
+            ("script", "navigate"),
+            ("frame", "remove"),
+            ("frame", "close"),
+            ("style", "remove"),
+        ):
             for signal in entered, release, returned:
                 signal.clear()
             page = profile.new_page()
@@ -150,10 +204,21 @@ def test_document_resource_cancellation():
                         )
                         == "true"
                     )
+                if resource == "style":
+                    blocked = page.evaluate("""
+                        const link = document.getElementById('child');
+                        link.addEventListener('load', () => document.hasFocus());
+                        link.addEventListener('error', () => document.hasFocus());
+                        document.readyState === 'loading' && !window.resumed && link.sheet === null
+                    """)
+                    assert blocked == "true"
                 if action == "remove":
                     page.evaluate("document.getElementById('child').remove()", timeout=2)
                     assert pending.result(timeout=2) == base + resource
-                    assert page.evaluate("window.length") == "0"
+                    if resource == "style":
+                        assert page.evaluate("resumed && !document.styleSheets.length") == "true"
+                    else:
+                        assert page.evaluate("window.length") == "0"
                 else:
                     if action == "navigate":
                         page.goto(base + "next", timeout=2)

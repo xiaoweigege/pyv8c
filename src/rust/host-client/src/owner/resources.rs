@@ -110,6 +110,7 @@ fn decode(meta: &[u8], body: Vec<u8>) -> Option<Work> {
         let url = || Some(m["url"].as_str()?.to_owned());
         let resource = match destination.as_str()? {
             "script" => DocumentResource::Script(url()?),
+            "style" => DocumentResource::Style(url()?),
             "document" => match m["srcdoc"].as_str() {
                 Some(source) => DocumentResource::Srcdoc(source.to_owned()),
                 None => DocumentResource::Frame(url()?),
@@ -169,7 +170,7 @@ impl Delivery {
         } else if let Some(fetched) = result {
             let response = fetched.response;
             let meta = if document_resource {
-                // Script and frame consumers only need the final URL and status;
+                // Document consumers only need the final URL and status;
                 // raw HTTP headers (including Set-Cookie) stay in the transport.
                 serde_json::json!({"url":response.url,"status":response.status})
             } else {

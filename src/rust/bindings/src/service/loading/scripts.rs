@@ -2,14 +2,13 @@
 //! dynamic scripts and completion-order scripts have distinct eligibility.
 use super::*;
 
-type Source = (String, String);
 #[derive(Default)]
 pub(super) struct Scripts {
     blocking: Option<Ticket>,
     deferred: VecDeque<Ticket>,
     ordered: VecDeque<Ticket>,
     asynchronous: VecDeque<Ticket>,
-    pending: HashMap<Ticket, NodeId>,
+    pending: HashMap<Ticket, (NodeId, bool)>, // node and external (needs a load event)
     results: HashMap<Ticket, Option<Source>>,
 }
 impl Scripts {
@@ -32,20 +31,30 @@ impl Scripts {
                 .front()
                 .is_some_and(|id| self.results.contains_key(id))
     }
-    pub fn unblocked(&self) -> bool {
+    pub fn unblocked(&self, styles_ready: bool) -> bool {
         self.blocking
-            .is_none_or(|id| self.results.contains_key(&id))
+            .is_none_or(|id| styles_ready && self.results.contains_key(&id))
     }
-    pub fn deferred_ready(&self) -> bool {
+    pub fn deferred_ready(&self, styles_ready: bool) -> bool {
         self.deferred
             .front()
-            .is_none_or(|id| self.results.contains_key(id))
+            .is_none_or(|id| styles_ready && self.results.contains_key(id))
     }
-    pub fn next(&mut self, realm: Realm, deferred: bool, run: &mut Run) -> bool {
-        let ticket = if let Some(id) = self.blocking.filter(|id| self.results.contains_key(id)) {
+    pub fn next(
+        &mut self,
+        realm: Realm,
+        deferred: bool,
+        styles_ready: bool,
+        run: &mut Run,
+    ) -> bool {
+        let ticket = if let Some(id) = self
+            .blocking
+            .filter(|id| styles_ready && self.results.contains_key(id))
+        {
             self.blocking = None;
             id
         } else if deferred
+            && styles_ready
             && self
                 .deferred
                 .front()
@@ -63,10 +72,12 @@ impl Scripts {
         } else {
             return false;
         };
-        let node = self.pending.remove(&ticket).unwrap();
+        let (node, external) = self.pending.remove(&ticket).unwrap();
         run.push(Operation::Release(realm, node, ticket));
         if let Some((url, source)) = self.results.remove(&ticket).flatten() {
-            run.push(Operation::Dispatch(realm, node, c"load"));
+            if external {
+                run.push(Operation::Dispatch(realm, node, c"load"));
+            }
             run.push(Operation::Script(realm, node, url, source));
         } else {
             run.push(Operation::Dispatch(realm, node, c"error"));
@@ -122,7 +133,14 @@ impl Session {
         }
         let Some(src) = src else {
             let url = tree.document_url(doc.node).unwrap_or_default().to_owned();
-            run.push(Operation::Script(realm, node, url, text));
+            if parser && doc.stylesheets.blocking() {
+                doc.scripts.blocking = Some(id);
+                doc.scripts.pending.insert(id, (node, false));
+                doc.scripts.complete(id, Some((url, text)));
+                run.push(Operation::Retain(realm, node, id));
+            } else {
+                run.push(Operation::Script(realm, node, url, text));
+            }
             return;
         };
         let scripts = &mut doc.scripts;
@@ -135,7 +153,7 @@ impl Session {
                 scripts.blocking = Some(id);
             }
         }
-        scripts.pending.insert(id, node);
+        scripts.pending.insert(id, (node, true));
         run.push(Operation::Retain(realm, node, id));
         let Ok(url) = resolve(&src, Some(&tree.base_uri(node))) else {
             scripts.complete(id, None);

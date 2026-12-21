@@ -8,6 +8,7 @@ mod parser;
 mod records;
 mod resources;
 mod selector;
+pub mod style;
 
 use crate::{
     Action,
@@ -122,6 +123,7 @@ pub struct DomRules {
     pub hidden_collection_names: bool,
     offline_document_loading: bool,
     independent_option_disabledness: bool,
+    compact_default_border: bool,
 }
 impl DomRules {
     pub fn for_chromium(version: &str) -> Self {
@@ -130,6 +132,7 @@ impl DomRules {
             hidden_collection_names: v145,
             offline_document_loading: v145,
             independent_option_disabledness: v145,
+            compact_default_border: v145,
         }
     }
 }
@@ -208,6 +211,12 @@ impl Tree {
             }
             (None, None) => return,
         }
+        self.invalidate_style(id);
+        if name == "style" {
+            self[id].inline = Default::default();
+        } else if name == "type" && self[id].name == "style" {
+            self.clear_stylesheet(id);
+        }
         self.attributes = self.attributes.wrapping_add(1);
         self.form_attr_changed(id, name);
         self.resource_attr_changed(id, name);
@@ -260,6 +269,9 @@ impl Tree {
     ) -> Option<ResultValue> {
         if !self.contains_id(id) {
             return None;
+        }
+        if write {
+            self.invalidate_style(id);
         }
         let text = |i: usize| args.get(i)?.text();
         let n = &self[id];
@@ -417,7 +429,11 @@ impl Tree {
                 Undefined
             }
             "id" | "className" => Text(n.attr(attr).unwrap_or_default().into()),
-            _ if matches!(n.name.as_str(), "script" | "iframe" | "base") => {
+            _ if matches!(
+                n.name.as_str(),
+                "script" | "iframe" | "base" | "link" | "style"
+            ) =>
+            {
                 return self.resource_property(id, key, write, args);
             }
             _ => return self.form(id, key, write, args),

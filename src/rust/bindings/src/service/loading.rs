@@ -3,6 +3,7 @@
 mod frames;
 mod scripts;
 mod steps;
+mod stylesheets;
 use super::{Kind, Output, Services, Session, Snapshot, Value};
 use frames::{Child, Mount};
 use pyv8c_web::{
@@ -12,9 +13,11 @@ use pyv8c_web::{
 use scripts::Scripts;
 use std::collections::{HashMap, VecDeque};
 use steps::{Operation, Run};
+use stylesheets::Stylesheets;
 
 type Realm = u32;
 type Ticket = u64;
+type Source = (String, String);
 #[derive(Default)]
 pub(crate) struct Loading {
     documents: HashMap<Realm, Document>,
@@ -28,6 +31,7 @@ pub(crate) struct Loading {
 }
 enum Destination {
     Script,
+    Style(NodeId),
     Frame(NodeId),
 }
 #[derive(PartialEq, Eq)]
@@ -50,11 +54,25 @@ struct Document {
     parser: Option<Parser>,
     phase: Phase,
     scripts: Scripts,
+    stylesheets: Stylesheets,
     current: Vec<NodeId>,
     commits: VecDeque<(NodeId, Ticket, Option<Snapshot>)>,
     notify: bool,
 }
+impl Document {
+    fn advanceable(&self, waiting: bool) -> bool {
+        match self.phase {
+            Phase::Parsing => self.scripts.unblocked(!self.stylesheets.blocking()),
+            Phase::Deferred => self.scripts.deferred_ready(!self.stylesheets.blocking()),
+            Phase::Children => self.scripts.empty() && self.stylesheets.empty() && !waiting,
+            Phase::Idle => false,
+        }
+    }
+}
 impl Services {
+    pub(crate) fn retire(&mut self, realm: Realm) {
+        self.loading.retire(realm, &mut self.tree);
+    }
     pub(super) fn collect_resources(&mut self) -> bool {
         self.loading.changes = self.tree.take_resource_changes();
         !self.loading.changes.is_empty()
@@ -140,6 +158,7 @@ impl Services {
                 parser,
                 phase,
                 scripts: Default::default(),
+                stylesheets: Default::default(),
                 current: vec![],
                 commits: VecDeque::new(),
                 notify: false,
@@ -160,6 +179,18 @@ impl Loading {
             &doc.referrer
         })
     }
+    pub(super) fn frame_path(&self, doc: NodeId) -> Option<Vec<NodeId>> {
+        let mut current = self.owner(doc)?;
+        let mut path = vec![];
+        while let Some((parent, frame)) = self.documents.get(&current)?.parent {
+            if self.frames.get(&frame)?.active != current {
+                return None;
+            }
+            path.push(frame);
+            current = parent;
+        }
+        Some(path)
+    }
     fn owner(&self, node: NodeId) -> Option<Realm> {
         self.documents
             .iter()
@@ -176,12 +207,8 @@ impl Loading {
         };
         !doc.commits.is_empty()
             || doc.scripts.available()
-            || match doc.phase {
-                Phase::Parsing => doc.scripts.unblocked(),
-                Phase::Deferred => doc.scripts.deferred_ready(),
-                Phase::Children => doc.scripts.empty() && !self.waiting(realm),
-                _ => false,
-            }
+            || doc.stylesheets.available()
+            || doc.advanceable(doc.phase == Phase::Children && self.waiting(realm))
     }
     pub(crate) fn take_success(&mut self, root: Realm) -> bool {
         self.documents
@@ -208,10 +235,11 @@ impl Loading {
             self.cancel(id);
         }
     }
-    pub(crate) fn retire(&mut self, realm: Realm) {
+    pub(super) fn retire(&mut self, realm: Realm, tree: &mut pyv8c_web::tree::Tree) {
         let Some(doc) = self.documents.remove(&realm) else {
             return;
         };
+        tree.clear_layout(doc.node);
         if let Some((_, frame)) = doc.parent {
             self.stop_requests(realm);
             if self
@@ -240,8 +268,8 @@ impl Loading {
         }
         let response = serde_json::from_slice::<Meta>(meta).ok();
         match destination {
-            Destination::Script => {
-                let script = response
+            Destination::Script | Destination::Style(_) => {
+                let source = response
                     .filter(|m| (200..300).contains(&m.status))
                     .map(|m| {
                         (
@@ -252,7 +280,11 @@ impl Loading {
                             .into_owned(),
                         )
                     });
-                doc.scripts.complete(ticket, script);
+                if let Destination::Style(node) = destination {
+                    doc.stylesheets.complete(node, source);
+                } else {
+                    doc.scripts.complete(ticket, source);
+                }
             }
             Destination::Frame(node) => {
                 let snapshot = response
@@ -283,6 +315,7 @@ extern "C" fn bindings_cancel_load(session: &mut Session, root: Realm, realm: Re
         d.phase = Phase::Idle;
         d.notify = false;
         d.scripts = Scripts::default();
+        d.stylesheets = Stylesheets::default();
         d.parser = None;
         d.commits.clear();
     }

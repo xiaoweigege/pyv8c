@@ -156,6 +156,22 @@ void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
   if (!list.IsEmpty() || !child.IsEmpty() || !parent.IsEmpty())
     throw std::runtime_error("detached subtree or static collection has a native strong root");
 
+  // The live declaration keeps its node alive, but the bidirectional
+  // [SameObject] edge must not become a native root after both go away.
+  Check(b, R"JS((() => {
+    const node = globalThis.styledNode = document.createElement('div');
+    globalThis.savedStyle = node.style;
+    node.style.width = '13px';
+    return savedStyle === node.style;
+  })())JS");
+  auto styled = watch("styledNode"), style = watch("savedStyle");
+  Check(b, "delete globalThis.styledNode");
+  vm->LowMemoryNotification();
+  if (styled.IsEmpty()) throw std::runtime_error("live declaration lost its element");
+  Check(b, "savedStyle.width === '13px' && delete globalThis.savedStyle");
+  vm->LowMemoryNotification();
+  if (!styled.IsEmpty() || !style.IsEmpty()) throw std::runtime_error("detached style retained");
+
   // Only the list survives between calls. Reattaching one member must not
   // release the other disconnected components during the snapshot update.
   Check(b, R"JS((() => {

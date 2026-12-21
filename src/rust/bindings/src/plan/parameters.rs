@@ -44,6 +44,9 @@ pub(super) const NULLABLE: u32 = 2;
 const VARIADIC: u32 = 4;
 const SKIP_NULL: u32 = 8;
 impl Parameter {
+    pub fn required_interface(&self) -> Option<u32> {
+        (self.reserved_field != super::ABSENT).then_some(self.reserved_field)
+    }
     pub fn optional(&self) -> bool {
         self.flags & OPTIONAL != 0
     }
@@ -71,7 +74,7 @@ fn union(ty: &Type, names: &[&str]) -> bool {
 
 fn matches_type(param: Param, ty: &Type) -> bool {
     use Param::*;
-    if param == NullToEmpty {
+    if matches!(param, NullToEmpty | OptionalNullToEmpty) {
         return ty.kind == "named"
             && ty.name.as_deref() == Some("DOMString")
             && ty.annotations == ["LegacyNullToEmptyString"];
@@ -81,8 +84,8 @@ fn matches_type(param: Param, ty: &Type) -> bool {
     }
     let nested = ty.inner.as_deref();
     match param {
-        NullToEmpty => unreachable!(),
-        Index => named(ty, "unsigned long"),
+        NullToEmpty | OptionalNullToEmpty => unreachable!(),
+        Index | OptionalIndex => named(ty, "unsigned long"),
         CreationOptions => union(ty, &["DOMString", "ElementCreationOptions"]),
         ImportOptions => named(ty, "boolean") || union(ty, &["boolean", "ImportNodeOptions"]),
         String | OptionalString(_) | OptionalText => named(ty, "DOMString"),
@@ -90,6 +93,9 @@ fn matches_type(param: Param, ty: &Type) -> bool {
         ScriptUrl => union(ty, &["TrustedScriptURL", "USVString"]),
         ScriptText => union(ty, &["TrustedScript", "DOMString"]),
         HtmlText => union(ty, &["DOMString", "TrustedHTML"]),
+        OptionalNullableString => {
+            ty.kind == "nullable" && nested.is_some_and(|inner| named(inner, "DOMString"))
+        }
         NullableString => {
             ty.kind == "nullable"
                 && nested.is_some_and(|inner| {
@@ -98,6 +104,7 @@ fn matches_type(param: Param, ty: &Type) -> bool {
         }
         Boolean | OptionalBool | DefaultFalse => named(ty, "boolean"),
         Node => named(ty, "Node"),
+        Element => named(ty, "Element"),
         NullableNode => ty.kind == "nullable" && nested.is_some_and(|t| named(t, "Node")),
         BoolOptions { dictionary, .. } => named(ty, dictionary),
         NodesOrStrings => {
@@ -115,6 +122,9 @@ fn compatible(signature: &Signature, params: &[Param]) -> bool {
         && signature.arguments.iter().zip(params).all(|(arg, &param)| {
             let optionality = match param {
                 Param::OptionalBool
+                | Param::OptionalIndex
+                | Param::OptionalNullableString
+                | Param::OptionalNullToEmpty
                 | Param::OptionalText
                 | Param::DefaultFalse
                 | Param::ImportOptions
@@ -159,10 +169,21 @@ impl Builder<'_> {
             let item = member.context("missing service declaration")?;
             ensure!(!item.is_static, "unexpected static service");
             if action == Action::Set {
+                // PutForwards writes the referenced attribute, not the
+                // readonly object. Only accept the trusted forwarding pair.
+                let forwarded = item.readonly == Some(true)
+                    && item.name == "style"
+                    && named(&item.result, "CSSStyleDeclaration")
+                    && item
+                        .extended_attributes
+                        .iter()
+                        .any(|a| a == "PutForwards=cssText")
+                    && params == [Param::String];
                 ensure!(
-                    item.readonly == Some(false)
-                        && params.len() == 1
-                        && matches_type(params[0], &item.result),
+                    forwarded
+                        || (item.readonly == Some(false)
+                            && params.len() == 1
+                            && matches_type(params[0], &item.result)),
                     "incompatible setter"
                 );
                 // A missing setter value is converted as JS undefined.
@@ -200,6 +221,9 @@ impl Builder<'_> {
             let default = signature.arguments[i].default.as_deref();
             let valid = match param {
                 Param::DefaultFalse | Param::ImportOptions => default == Some("false"),
+                Param::OptionalIndex => default == Some("0"),
+                Param::OptionalNullToEmpty => default == Some("\"\""),
+                Param::OptionalNullableString => matches!(default, None | Some("null")),
                 Param::BoolOptions { .. } => default == Some("{}"),
                 Param::OptionalString(value) => {
                     default
@@ -232,12 +256,21 @@ impl Builder<'_> {
             | Param::ScriptText
             | Param::HtmlText => (Text, 0),
             Param::Index => (Index, 0),
+            Param::OptionalIndex => (Index, OPTIONAL),
             Param::Boolean => (Boolean, 0),
             Param::NullToEmpty => (NullToEmpty, 0),
+            Param::OptionalNullToEmpty => (NullToEmpty, OPTIONAL),
             Param::DefaultFalse | Param::OptionalBool => (Boolean, OPTIONAL),
             Param::OptionalText | Param::OptionalString(_) => (Text, OPTIONAL),
             Param::NullableString => (Text, NULLABLE),
+            Param::OptionalNullableString => (Text, OPTIONAL | NULLABLE),
             Param::Node => (Node, 0),
+            Param::Element => {
+                return Ok(Parameter {
+                    reserved_field: self.offset("Element")?,
+                    ..Parameter::leaf(Node)
+                });
+            }
             Param::NullableNode => (Node, NULLABLE),
             Param::NodesOrStrings => (NodeOrText, VARIADIC),
             Param::CreationOptions => {

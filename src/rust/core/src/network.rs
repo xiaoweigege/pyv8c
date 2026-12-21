@@ -262,6 +262,41 @@ impl Session {
         self.fetch(client, request, document, None).await
     }
 
+    pub(crate) async fn stylesheet(
+        &self,
+        client: &Client,
+        url: String,
+        document: &Url,
+    ) -> Result<FetchResponse> {
+        // The CSSOM currently exposes every installed rule. Restrict every
+        // hop until an origin-unclean sheet can enforce its own access policy.
+        let options = FetchOptions::new(document.as_str(), "same-origin", "same-origin", "follow")?;
+        let request = Request {
+            url,
+            method: "GET".into(),
+            headers: vec![("accept".into(), "text/css,*/*;q=0.1".into())],
+            ..Default::default()
+        };
+        let result = self.fetch(client, request, None, Some(options)).await?;
+        if let Some((_, mime)) = result
+            .response
+            .headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+        {
+            let essence = mime
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            ensure!(
+                essence.eq_ignore_ascii_case(b"text/css"),
+                "not a CSS response"
+            );
+        }
+        Ok(result)
+    }
+
     async fn fetch(
         &self,
         client: &Client,

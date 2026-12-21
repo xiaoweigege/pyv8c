@@ -158,29 +158,38 @@ struct Builder<'a> {
 pub(super) struct PropertyPolicy([u8; 6]);
 
 impl PropertyPolicy {
+    const CHECK_OWN: u8 = 8;
+    const CHECK_PROTOTYPE: u8 = 16;
+    const SILENT_SUCCESS: u8 = 128;
+
+    // Non-masking writable named properties. A descriptor can be writable
+    // even when a particular backing object must reject mutation at runtime.
+    fn named_text() -> Self {
+        let visible = Self::CHECK_OWN | Self::CHECK_PROTOTYPE;
+        let accept = visible | Self::SILENT_SUCCESS;
+        Self([visible, visible, visible, accept, accept, accept])
+    }
+
     fn collection(named: bool, hidden_names: bool) -> Self {
         const READ_ONLY: u8 = 1;
         const DONT_ENUM: u8 = 2;
         // Attribute bit 4 (DontDelete) stays clear: the property is configurable.
-        const CHECK_OWN: u8 = 8;
-        const CHECK_PROTOTYPE: u8 = 16;
         const ALL_KEYS: u8 = 32;
         const THROW_STRICT: u8 = 64;
-        const SILENT_SUCCESS: u8 = 128;
         let query = if named {
-            READ_ONLY | DONT_ENUM | CHECK_OWN
+            READ_ONLY | DONT_ENUM | Self::CHECK_OWN
         } else {
             READ_ONLY
         };
         let visible = if named {
-            query | CHECK_PROTOTYPE
+            query | Self::CHECK_PROTOTYPE
         } else {
             query
         };
         // Chrome 145 can query, define and delete supported names that a
         // prototype shadows. Ordinary reads and writes still see the prototype.
         let supported = if hidden_names { query } else { visible };
-        let write = THROW_STRICT | SILENT_SUCCESS | if named { 0 } else { ALL_KEYS };
+        let write = THROW_STRICT | Self::SILENT_SUCCESS | if named { 0 } else { ALL_KEYS };
         Self([
             supported,                // has
             visible,                  // descriptor
@@ -227,8 +236,19 @@ impl Builder<'_> {
         if definition.name == "Window" {
             item.indexed = PropertyPolicy::collection(false, false);
         }
-        if matches!(definition.name.as_str(), "NodeList" | "HTMLCollection") {
-            let named = definition.name == "HTMLCollection";
+        if matches!(
+            definition.name.as_str(),
+            "NodeList"
+                | "HTMLCollection"
+                | "DOMRectList"
+                | "StyleSheetList"
+                | "CSSRuleList"
+                | "CSSStyleDeclaration"
+        ) {
+            let named = matches!(
+                definition.name.as_str(),
+                "HTMLCollection" | "CSSStyleDeclaration"
+            );
             let has = |kind: &str| {
                 definition
                     .handlers
@@ -240,7 +260,16 @@ impl Builder<'_> {
                 "missing collection handlers"
             );
             item.indexed = PropertyPolicy::collection(false, false);
-            if named {
+            if definition.name == "CSSStyleDeclaration" {
+                ensure!(
+                    definition.handlers.iter().any(|h| h.kind == "named"
+                        && h.site == Site::Instance
+                        && h.operations.iter().any(|op| op == "setter")
+                        && h.flags.iter().any(|flag| flag == "NonMasking")),
+                    "missing writable named handler"
+                );
+                item.named = PropertyPolicy::named_text();
+            } else if named {
                 item.named =
                     PropertyPolicy::collection(true, self.plan.dom_rules.hidden_collection_names);
             }
@@ -423,9 +452,15 @@ impl Builder<'_> {
                     CALLBACK
                 } else if let Some((executor, input)) = crate::data::link(&owner.name, name, action)
                 {
-                    domain = Some(executor);
+                    domain = Some(crate::Domain::Data(executor));
                     self.data_parameters(&mut slot, owner, declaration, action, input)?;
                     DATA
+                } else if let Some(params) =
+                    pyv8c_web::tree::style::signature(&owner.name, name, action)
+                {
+                    domain = Some(crate::Domain::Style);
+                    self.service_parameters(&mut slot, owner, declaration, action, params)?;
+                    SERVICE
                 } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
                     self.service_parameters(&mut slot, owner, declaration, action, params)?;
                     SERVICE

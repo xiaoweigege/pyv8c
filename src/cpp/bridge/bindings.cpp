@@ -78,7 +78,7 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 11 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 12 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }

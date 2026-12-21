@@ -43,13 +43,15 @@ bool ServiceInputs::Read(State& state, const Info& info) {
       case Parameter::Node:
       case Parameter::NodeOrText: {
         const auto handle = value->IsObject() ? state.Unwrap(value.As<v8::Object>()) : 0;
-        if (handle && bindings_is_node(state.session, handle)) {
+        if (handle && bindings_is_node(state.session, handle) &&
+            (conversion->reserved_field == absent ||
+             bindings_is_native(state.session, handle, conversion->reserved_field))) {
           arg.tag = ServiceInput::Node;
           arg.payload = handle;
           break;
         }
         if (param.kind == Parameter::Node) {
-          TypeError(vm, "Expected a Node");
+          TypeError(vm, "Invalid node argument");
           return false;
         }
         if (!set_string()) return false;

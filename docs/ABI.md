@@ -9,7 +9,7 @@ pyv8c 有公开 SDK ABI 和仅供 Engine 内部使用的桥接 ABI。ABI 是跨 
 | Python/Rust Host SDK | [host_abi.h](../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
 | 资源提交视图 | [resource_abi.h](../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
 | Engine 内部 C ABI | [host.h](../src/abi/host.h) | 内部版本 `0x4e520009`。脚本名与源码均以指针和长度借用，控制命令与结果在 owner 上交付。Trace 配置带模式，首次文档提交前生效。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_task_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务，`UINT64_MAX - 1` 表示 owner 需提取资源命令，`UINT64_MAX - 2` 为一次性顶层加载完成通知。`nr_engine_task_run` 在 owner 上最多执行一个到期任务。 |
-| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 11。Window 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及按操作区分的索引/具名属性策略，Service、Data、Effect 槽按起点和数量引用同一份只读参数表，回调输入类型在链接阶段确定。最少实参数、单例缓存位置和 Promise 返回契约分别存放。 |
+| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 12。Window 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及按操作区分的索引/具名属性策略，Service、Data、Effect 槽按起点和数量引用同一份只读参数表，回调输入类型在链接阶段确定。最少实参数、单例缓存位置和 Promise 返回契约分别存放。 |
 | Trace 快照 | [trace.h](../src/abi/trace.h) | TraceInput、可选 TraceProperty 和键值切片只在同步记录时借用。Rust 按页持有值快照。报告和批次文本由 Rust 在本次控制调用内生成，Host 的同步 sink 复制后即释放临时缓冲。可选接口探针掩码由 Rust 记录器持有，建页后只读，关闭时释放。 |
 | 数据对象 | [data.h](../src/abi/data.h) | `Route::Data` 的 `Slot.first/count` 引用参数树顶层连续区间，`required` 是最低参数数。`DataArg` 描述输入片段，`DataReply` 描述返回值和需要释放的原生存储。 |
 | V8 effects | [effects.h](../src/abi/effects.h) | Rust 决定事件路径、监听器顺序、回调检查点、观察记录 ID 批次和任务选择，C++ 执行 V8 操作。 |
@@ -20,6 +20,7 @@ Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等
 
 - C ABI 输入 view 只在同步调用期间借用，除非契约明确转移所有权。异步提交需要复制普通数据或取得明确所有权，不能保留调用方栈指针。
 - `ServiceInput` 中的 UTF-16 由本次 C++ 调用帧持有，节点只传包装器 ID。转换可能重入 JS，不能在转换期间持有 Rust 的树借用。Rust 按计划重新校验标签与对象归属。返回文本在下次服务调用前复制到 V8，构造或抛出对象时由包装器接管句柄。
+- `bindings_set_named` 复用 `ServiceInput` 与 `ServiceReply`。先以无输出方式查询虚拟名称，只有命中可写名称才在 JS 端转换值；普通扩展属性原样交给 V8。转换完成后提交名称和 UTF-16 或 null，Rust 负责再次检查、写入或返回异常及观察者引用边。没有新增持久缓冲区。
 - `ServiceReply.links` 是 Rust 会话借出的 `ObjectLink` 数组，下一次服务或集合查询前由 C++ 同步消费，不跨回调保留。Rust 选择节点所属分组、集合根和同一对象关系，V8 以堆内引用实现。更新静态列表时，连续的同一列表 `Snapshot` 边构成整组替换，在所有新根保活后才发布。GC 弱回调只释放句柄，不重写待消费的边。
 - `bindings_mount` 关联 Realm ID、Window 包装器与文档。`bindings_event_path` 的路径和 `bindings_observer_batch` 的批次均为 Rust 借出的 ID 切片。C++ 在执行任何 JS 回调前将对应包装器保存为当前作用域内的 V8 Local，不跨回调持有切片或 Rust 借用。
 - 调用 `ObjectLink` 的 `Create` 动作创建包装器。`Enqueue` 发起当前 Realm 的通知微任务，`Notify` 复用已排队的通知。观察记录保留目标、兄弟和静态节点列表，不能提前释放被移除的节点。断开观察清除未取走的记录，不影响 JS 已取得的记录。

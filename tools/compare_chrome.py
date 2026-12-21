@@ -567,7 +567,86 @@ PROBE_NETWORK = r"""void (async () => {
 
 # Keep the synchronous parser timeline separate from independently completing
 # resources. Only the load barrier must order the latter before window.load.
+STYLES = b"""<!doctype html><link rel="stylesheet" href="/styles.css">
+<script>window.linked = [document.readyState, getComputedStyle(document.documentElement).color,
+  document.styleSheets[0] === document.querySelector('link').sheet];</script><style>
+html { font-size: 10px } body { margin: 0 }
+#wrap { --gap: 8px; width: 240px; color: red; font-size: 2rem; position: relative; }
+#wrap > .box { width: calc(50% - var(--gap)); height: 2em; padding: 3px 4px;
+  border: 2px solid currentColor; background-color: currentColor }
+#wrap[data-wide] > .box { width: 80% !important }
+.tone {color: blue} .tone {color: green}
+input:checked + .box {color: blue}
+</style><body><div id="wrap"><input style="display:none" type="checkbox"><div class="box tone"></div></div>
+<div id="row" style="display:flex;width:320px;gap:20px;height:40px"><div style="flex:1"></div><div style="flex:2"></div></div>
+<iframe style="width:220px;height:70px" srcdoc="<!doctype html><body style='margin:0'><div style='width:50%'></div>"></iframe>"""
+
+PROBE_STYLES = """(() => {
+  const q = s => document.querySelector(s), wrap = q('#wrap'), el = q('.box');
+  const style = el.style, c = getComputedStyle(el), result = {};
+  const box = () => {
+    const r = el.getBoundingClientRect();
+    return [c.width, c.height, c.color, c.backgroundColor, c.padding, c.borderLeftWidth,
+      el.offsetWidth, el.clientWidth, el.clientLeft, el.offsetParent === wrap,
+      r.left, r.top, r.right, r.bottom, el.getClientRects().length];
+  };
+  const link = q('link');
+  result.external = [window.linked, link.sheet.ownerNode === link, link.sheet.href.endsWith('/styles.css'),
+    link.sheet.cssRules[0].selectorText, link.sheet.cssRules[0].style.color];
+  const sample = document.createElement('div').style;
+  sample.cssText = 'flex:1; border:none; height:calc(20px + 1em)';
+  result.declarations = [sample.cssText, sample.border, sample.length, Array.from(sample)];
+  result.initial = box();
+  q('input').checked = true;
+  wrap.style.setProperty('--gap','12px'); document.documentElement.style.fontSize = '12px';
+  result.inherited = [box(),c.getPropertyValue('--gap')];
+  wrap.setAttribute('data-wide',''); style.width = '60px';
+  result.important = box();
+  style.setProperty('width','80px','important'); style.boxSizing = 'border-box';
+  result.inline = [box(), style.getPropertyPriority('width'), style['box-sizing'],
+      style.item(0), Array.from(style), style === el.style, c !== getComputedStyle(el)];
+  const descriptor = Object.getOwnPropertyDescriptor(style, 'width');
+  result.properties = [descriptor.writable, descriptor.enumerable, descriptor.configurable,
+    Object.keys(style).includes('boxSizing'), 'marginLeft' in style, 'margin-left' in style,
+    'missingProperty' in style, Object.getOwnPropertyDescriptor(style, '0').writable];
+  result.removed = style.removeProperty('width'); wrap.removeAttribute('data-wide');
+  style.transform = 'translate(50%, 25%) scale(2)';
+  result.transformed = [box(), c.transform];
+  style.cssText = ''; q('input').checked = false; el.className = 'box';
+  const extra = document.createElement('style'); document.head.append(extra);
+  const sheets = document.styleSheets, sheet = extra.sheet, rules = sheet.cssRules;
+  sheet.insertRule('.box {color: purple}'); const rule = rules[0];
+  result.rules = [sheets.length, sheets.item(sheets.length-1) === sheet, rules.item(0) === rule,
+    rule.parentStyleSheet === sheet, rule.style.parentRule === rule, rule.selectorText, c.color];
+  rule.style.color = 'orange'; result.rules.push(c.color); sheet.disabled = true;
+  result.rules.push(c.color); sheet.disabled = false; sheet.deleteRule(0);
+  result.rules.push(c.color, rules.length, rule.parentStyleSheet === null);
+  extra.textContent = '.box {color:teal}';
+  result.replaced = [extra.sheet !== sheet, sheet.ownerNode === null, c.color];
+  extra.firstChild.data = '.box {color:red}'; result.replaced.push(c.color);
+  wrap.style.display = 'none'; result.hidden = box();
+  el.remove(); result.detached = box();
+  const row = q('#row'), a = row.firstElementChild, b = row.lastElementChild;
+  const tracks = () => [a.offsetWidth, b.offsetWidth, b.offsetLeft, getComputedStyle(row).gridTemplateColumns];
+  result.flex = tracks(); row.style.display = 'grid'; row.style.gridTemplateColumns = 'repeat(2, 1fr)';
+  result.grid = tracks();
+  const frame = q('iframe'), child = frame.contentDocument.body.firstElementChild;
+  const inner = frame.contentWindow.getComputedStyle(child);
+  result.frame = [inner.width, child.clientWidth, frame.contentWindow.innerWidth,
+    inner instanceof frame.contentWindow.CSSStyleDeclaration];
+  frame.style.width = '340px'; result.frame.push(inner.width, child.clientWidth, frame.contentWindow.innerWidth);
+  return JSON.stringify(result);
+})()"""
+
+
+def probe_styles(page, url):
+    page.goto(url.removesuffix("/start") + "/styles")
+    return json.loads(page.evaluate(PROBE_STYLES))
+
+
 LOADING = {
+    "/styles": STYLES,
+    "/styles.css": b"html {color:purple}",
     "/loading": b"""<!doctype html><base href="/assets/">
 <script id="first">
   const first = document.currentScript;
@@ -719,9 +798,8 @@ class Fixture(BaseHTTPRequestHandler):
         if path in LOADING or path == "/foreign":
             body = LOADING.get(path, b"<title>foreign</title>")
             self.send_response(200)
-            self.send_header(
-                "Content-Type", "text/javascript" if path.endswith(".js") else "text/html"
-            )
+            types = {".js": "text/javascript", ".css": "text/css"}
+            self.send_header("Content-Type", types.get(Path(path).suffix, "text/html"))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -851,6 +929,7 @@ def probe(page, url, reflection, deep_fixture=False):
         "dom": json.loads(page.evaluate(PROBE_DOM)),
         "interfaces": json.loads(page.evaluate(reflection)),
         "loading": probe_loading(page, url),
+        "styles": probe_styles(page, url),
     }
 
 
@@ -983,7 +1062,7 @@ def main():
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(
         f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events, timers, "
-        "mutations, data objects, networking, scripts and frames matched"
+        "mutations, data objects, networking, scripts, frames, styles and layout matched"
     )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")

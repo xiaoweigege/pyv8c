@@ -16,6 +16,7 @@ pub struct Document {
 /// Resource requested by a live, owner-side parser or DOM insertion.
 pub enum DocumentResource {
     Script(String),
+    Style(String),
     Frame(String),
     Srcdoc(String),
 }
@@ -112,6 +113,9 @@ impl Session {
                 let document = match resource {
                     DocumentResource::Script(url) => {
                         return profile.get(&client, Url::parse(&url)?, Some(&parent)).await;
+                    }
+                    DocumentResource::Style(url) => {
+                        return profile.stylesheet(&client, url, &parent).await;
                     }
                     DocumentResource::Frame(url) => {
                         Document::load_url(&profile, client, Url::parse(&url)?, Some(&parent))

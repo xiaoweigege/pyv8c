@@ -57,7 +57,7 @@ extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
     {
         t.resources.retire(&mut load.outgoing);
     }
-    load.retire(realm);
+    session.services.retire(realm);
 }
 
 // The owner cannot be blocked on the channel while JS is submitting a read.

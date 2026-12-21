@@ -27,6 +27,7 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
 - 普通 DOM 成员从 [Rust 签名](../src/rust/web/src/tree.rs) 出发，由[参数链接器](../src/rust/bindings/src/plan/parameters.rs)核对 IDL 类型、必选项、重载与默认值。未匹配或存在歧义就拒绝构建计划。已支持的类型见 [service.rs](../src/rust/web/src/service.rs)。
 - 调用时，[V8 适配器](../src/cpp/bridge/service.cpp)先验证接收者和最少实参，再按顺序读取参数。[Rust 会话](../src/rust/bindings/src/service.rs)解析句柄，调用领域实现。转换错误保留 JS 原异常，领域错误可返回 [DOMException](../src/rust/web/src/exception.rs)，由当前方法所属 Realm 包装并抛出。
 - 节点和集合通过统一对象句柄返回。`NodeList`、`HTMLCollection` 的特殊属性模式在链接时确定，V8 [索引与具名拦截器](../src/cpp/bridge/indexed.cpp)与深度 Trace 共用入口，[Rust 集合桥](../src/rust/bindings/src/service/indexed.rs)调用与 `item`、`namedItem` 相同的查询逻辑。版本差异由 [DomRules](../src/rust/web/src/tree.rs) 选择，与 Profile 环境无关。
+- [样式服务](../src/rust/web/src/tree/style/view.rs)按 IDL 验证 Element 品牌、可空参数、默认值和 PutForwards 写入。链接器识别具名拦截器，普通 JS 属性不强制字符串化。样式属性、索引、规则及矩形列表复用[通用 V8 拦截器](../src/cpp/bridge/indexed.cpp)；属性名映射、只读错误、版本差异和实际业务均留在 Rust。
 - [事件和观察者](../src/rust/bindings/src/plan/effects.rs)在链接时核对选项字典，按基类到子类、同层字段名字序生成转换表。V8 按表读取，Rust 决定如何使用这些值。回调、JS 对象引用和序列按类型转换，不在 C++ 维护另一份字段名表。
 - [数据对象](../src/rust/bindings/src/data.rs)将可信签名链接为共享的参数表，按需组合序列、记录、字典、联合、字节视图与写回描述。Rust 保留分组并在整个序列转换后校验参数对。V8 负责 Web IDL 转换、包装器、迭代回调和对象图序列化。URL、二进制内容及编解码状态由 Rust 持有。
 - C++ 通用 V8 安装和绑定调用：src/cpp/bridge/；计划只在借用期间使用。

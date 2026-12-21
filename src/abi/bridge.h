@@ -148,6 +148,10 @@ Id bindings_retire_child(const Session*, Id root) noexcept;
 bool bindings_remote(Session*, Id target, const std::uint16_t* name, size_t len, ServiceReply*) noexcept;
 bool bindings_index(Session*, std::uint64_t, Id, ServiceReply*) noexcept;
 bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, ServiceReply*) noexcept;
+// Writable virtual names accept one converted text or null value. Probe
+// support before converting, so ordinary expando assignments cannot run JS.
+bool bindings_set_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t,
+                        const ServiceInput*, ServiceReply*) noexcept;
 bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
 bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_t, ServiceReply*) noexcept;
 bool bindings_environment(Session*, const char*, size_t) noexcept;

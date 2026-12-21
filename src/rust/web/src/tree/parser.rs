@@ -24,11 +24,12 @@ impl Tree {
         (document, Parser { remaining, mounted })
     }
 
-    /// Advance the validated snapshot up to the next script or iframe. New
+    /// Advance the validated snapshot up to the next resource boundary. New
     /// parser nodes have no JS wrappers yet, so avoid tracking graph moves
     /// for them. Observed insertions still use normal childList records.
     pub fn parse_step(&mut self, parser: &mut Parser) -> Option<NodeId> {
         let document = parser.mounted[0]?;
+        self.invalidate_style(document);
         let mut boundary = None;
         let mut form_roots = vec![];
         while let Some(next) = parser.remaining.as_slice().first() {
@@ -61,6 +62,7 @@ impl Tree {
                 position: self[parent].children.len(),
                 children: Vec::with_capacity(n.children.len()),
                 form: None,
+                inline: Default::default(),
                 force_async: false,
                 started: false,
             });
@@ -85,7 +87,9 @@ impl Tree {
             if self[id].namespace == HTML {
                 match self[id].name.as_str() {
                     "input" | "option" => form_roots.push(id),
-                    "iframe" | "script" if self.connected(id) => boundary = Some((id, index)),
+                    "iframe" | "script" | "link" if self.connected(id) => {
+                        boundary = Some((id, index))
+                    }
                     _ => (),
                 }
             }

@@ -438,6 +438,7 @@ impl Tree {
     }
 
     pub(super) fn replace_text(&mut self, id: NodeId, text: &str) {
+        self.invalidate_sheet(id);
         match self[id].kind {
             3 | 8 => {
                 let old_value = std::mem::replace(&mut self[id].text, text.to_owned());

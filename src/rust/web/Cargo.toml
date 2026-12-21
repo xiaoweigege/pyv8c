@@ -10,6 +10,8 @@ encoding_rs = "0.8.35"
 url = "2.5.9"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 cssparser = "0.38"
+csscolorparser = "=0.8.1"
+taffy = { version = "=0.11.0", default-features = false, features = ["std", "taffy_tree", "block_layout", "flexbox", "grid", "content_size", "parse", "detailed_layout_info"] }
 form_urlencoded = "1.2.3"
 precomputed-hash = "0.1.1"
 pyv8c-web-macros = { path = "../web-macros" }

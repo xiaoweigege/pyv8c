@@ -12,7 +12,7 @@ pub(crate) struct Rect {
 impl Rect {
     #[constructor]
     #[static_method("fromRect")]
-    fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+    pub(crate) fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             x,
             y,

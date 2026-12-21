@@ -10,6 +10,8 @@ use url::Url;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceChange {
     Script(NodeId),
+    Link(NodeId),
+    DetachLink(NodeId),
     Frame(NodeId),
     DetachFrame(NodeId),
 }
@@ -21,7 +23,12 @@ pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<&'stat
         ("HTMLScriptElement", "type") => &[Param::String],
         ("HTMLScriptElement", "async" | "defer" | "noModule") => &[Param::Boolean],
         ("HTMLIFrameElement", "srcdoc") => &[Param::HtmlText],
-        ("HTMLIFrameElement", "src") | ("HTMLBaseElement", "href") => &[Param::UsvString],
+        ("HTMLIFrameElement", "src") | ("HTMLBaseElement" | "HTMLLinkElement", "href") => {
+            &[Param::UsvString]
+        }
+        ("HTMLLinkElement", "rel") | ("HTMLLinkElement" | "HTMLStyleElement", "media" | "type") => {
+            &[Param::String]
+        }
         _ => return None,
     };
     match action {
@@ -117,9 +124,11 @@ impl Tree {
             "text" => Text(self.script_text(id)),
             "async" => Bool(self.script_async(id)),
             "defer" | "noModule" => Bool(value.is_some()),
-            "href" if value.is_none() => Text(self.documents[&self.document(id)].url.clone()),
+            "href" if value.is_none() && self[id].name == "base" => {
+                Text(self.documents[&self.document(id)].url.clone())
+            }
             "src" | "href" => {
-                let base = if key == "href" {
+                let base = if self[id].name == "base" {
                     self.fallback_base(self.document(id)).to_owned()
                 } else {
                     self.base_uri(id)
@@ -156,6 +165,7 @@ impl Tree {
             }
             ("iframe", "srcdoc") => ResourceChange::Frame(id),
             ("iframe", "src") if node.attr("srcdoc").is_none() => ResourceChange::Frame(id),
+            ("link", "href" | "rel" | "type" | "disabled") => ResourceChange::Link(id),
             _ => return,
         };
         if self.connected(id) {
@@ -175,7 +185,9 @@ impl Tree {
         for (inserting, roots) in [(false, removed), (true, added)] {
             for &root in roots {
                 let node = &self[root];
-                if node.children.is_empty() && !matches!(node.name.as_str(), "iframe" | "script") {
+                if node.children.is_empty()
+                    && !matches!(node.name.as_str(), "iframe" | "script" | "link")
+                {
                     continue;
                 }
                 for id in self.subtree(root) {
@@ -184,6 +196,8 @@ impl Tree {
                         continue;
                     }
                     match n.name.as_str() {
+                        "link" if inserting => changes.push(ResourceChange::Link(id)),
+                        "link" => changes.push(ResourceChange::DetachLink(id)),
                         "iframe" if inserting => changes.push(ResourceChange::Frame(id)),
                         "iframe" => changes.push(ResourceChange::DetachFrame(id)),
                         "script" if inserting && !n.started => {

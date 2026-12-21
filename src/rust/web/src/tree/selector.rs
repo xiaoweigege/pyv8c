@@ -6,16 +6,52 @@ mod syntax;
 use super::{HTML, NodeId, Tree};
 use crate::exception::DomException;
 use selectors::{
-    Element, OpaqueElement,
+    Element, OpaqueElement, SelectorList,
     attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint},
     bloom::BloomFilter,
     matching::{
         ElementSelectorFlags, MatchingContext, MatchingForInvalidation, MatchingMode,
-        NeedsSelectorFlags, QuirksMode, SelectorCaches, matches_selector_list,
+        NeedsSelectorFlags, QuirksMode, SelectorCaches, matches_selector, matches_selector_list,
     },
 };
 use std::fmt;
 use syntax::{Attr, Name, Pseudo, State, Syntax};
+
+#[derive(Default)]
+pub(super) struct Matcher(SelectorCaches);
+
+impl Matcher {
+    fn context(&mut self) -> MatchingContext<'_, Syntax> {
+        MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut self.0,
+            QuirksMode::NoQuirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        )
+    }
+}
+
+pub(super) struct StyleSelector(SelectorList<Syntax>);
+
+impl StyleSelector {
+    pub(super) fn parse(source: &str) -> Option<Self> {
+        syntax::stylesheet(source).map(Self)
+    }
+
+    // Only the matching arms of a selector list contribute specificity.
+    pub(super) fn specificity(&self, tree: &Tree, id: NodeId, cache: &mut Matcher) -> Option<u32> {
+        let element = ElementRef { tree, id };
+        let mut context = cache.context();
+        self.0
+            .slice()
+            .iter()
+            .filter(|s| matches_selector(s, 0, None, &element, &mut context))
+            .map(|s| s.specificity())
+            .max()
+    }
+}
 
 pub(super) fn query(
     tree: &Tree,
@@ -29,15 +65,8 @@ pub(super) fn query(
         _ => "Element",
     };
     let list = syntax::parse(source, owner, key)?;
-    let mut cache = SelectorCaches::default();
-    let mut context = MatchingContext::new(
-        MatchingMode::Normal,
-        None,
-        &mut cache,
-        QuirksMode::NoQuirks,
-        NeedsSelectorFlags::No,
-        MatchingForInvalidation::No,
-    );
+    let mut cache = Matcher::default();
+    let mut context = cache.context();
     // None matches the document element. A fragment has no element scope.
     // In closest(), keep this same anchor even as we move to an ancestor.
     let anchor = ElementRef { tree, id: root };

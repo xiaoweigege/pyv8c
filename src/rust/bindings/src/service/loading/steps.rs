@@ -101,18 +101,28 @@ impl Session {
             }
             return None;
         }
-        if doc.scripts.next(realm, doc.phase == Phase::Deferred, run) {
+        if doc
+            .stylesheets
+            .next(&mut services.tree, doc.node, realm, run)
+            || doc.scripts.next(
+                realm,
+                doc.phase == Phase::Deferred,
+                !doc.stylesheets.blocking(),
+                run,
+            )
+            || !doc.advanceable(waiting)
+        {
             return None;
         }
         match doc.phase {
-            Phase::Parsing if doc.scripts.unblocked() => {
+            Phase::Parsing => {
                 let next = services.tree.parse_step(doc.parser.as_mut()?);
                 let mut step = Step::new(Action::Links, realm);
                 if let Some(node) = next {
-                    let change = if services.tree[node].name == "iframe" {
-                        ResourceChange::Frame(node)
-                    } else {
-                        ResourceChange::Script(node)
+                    let change = match services.tree[node].name.as_str() {
+                        "iframe" => ResourceChange::Frame(node),
+                        "link" => ResourceChange::Link(node),
+                        _ => ResourceChange::Script(node),
                     };
                     run.push(Operation::Pump(realm));
                     run.push(Operation::Discover(change, true));
@@ -125,17 +135,17 @@ impl Session {
                 self.finish_links(&mut step.result)?;
                 (step.result.link_count != 0).then_some(step)
             }
-            Phase::Deferred if doc.scripts.deferred_ready() => {
+            Phase::Deferred => {
                 doc.phase = Phase::Children;
                 Some(Step::event(realm, c"DOMContentLoaded", 2))
             }
-            Phase::Children if doc.scripts.empty() && !waiting => {
+            Phase::Children => {
                 services.tree.ready(doc.node, 2)?;
                 doc.phase = Phase::Idle;
                 run.push(Operation::Load(realm));
                 Some(Step::event(realm, c"readystatechange", 0))
             }
-            _ => None,
+            Phase::Idle => None,
         }
     }
     fn target_step(&mut self, realm: Realm, node: NodeId, kind: Action) -> Option<Step> {
@@ -154,6 +164,8 @@ impl Session {
             let services = &mut self.services;
             let load = &mut services.loading;
             match op {
+                Discover(ResourceChange::DetachLink(node), _) => services.detach_link(node),
+                Discover(ResourceChange::Link(node), parser) => self.prepare_link(node, parser),
                 Discover(ResourceChange::DetachFrame(node), _) => {
                     if let Some(old) = load.detach(node) {
                         return Some(Step::new(Action::Drop, old));

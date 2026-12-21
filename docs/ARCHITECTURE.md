@@ -88,6 +88,16 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。同文档的 Fetch 和异步 XHR 可以获取 Blob URL。
 - [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。[Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先按类型和重复身份检查列表，序列化运行 getter 后再判断分离和可转移状态。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
 
+## 样式和布局
+
+- **所有权。** [Rust 活动树](../src/rust/web/src/tree/style.rs)是布局输入。节点按需解析行内声明，CSSOM 编辑保持声明顺序，并通过普通属性写入路径产生变更记录。直接替换属性清除解析缓存。[文档样式表](../src/rust/web/src/tree/style/sheet.rs)持有解析后的规则；insertRule、deleteRule 和规则声明编辑不回写 style 元素的文本，替换文本会分离旧表。
+- **计算。** [级联](../src/rust/web/src/tree/style/cascade.rs)用 cssparser 和现有 selectors 处理声明、匹配、优先级及继承，用 csscolorparser 解析颜色。百分比保留到包含块确定。[Taffy](../src/rust/web/src/tree/style/layout.rs)只在一次计算中持有临时盒树，求解块、Flex 与 Grid。Rust 再计算实际使用值、偏移、客户区、滚动范围和二维变换。没有第二份 DOM 或跨调用的布局节点指针。
+- **失效。** 每个 Document 以带代次的 NodeId 索引同一份计算样式和几何结果。解析、树移动、属性、文本、表单状态或规则变更会使当前文档失效；下次读取时按当前视口重算，退役后释放结果。顶层取 Profile 视口，子文档取 iframe 未变换的内容盒。保留的计算样式随节点收养更新，DOMRect 和 DOMRectList 是快照。
+- **桥接。** [Rust 绑定](../src/rust/bindings/src/service/style.rs)决定视图身份和引用边。V8 用堆内边保活同一元素的行内声明、可达的节点和矩形列表成员。弱回调回收句柄。可写动态名称复用[通用属性协议](ABI.md#内存和线程)，C++ 只做 V8 拦截、转换和包装，不识别 CSS 名称。默认路径不经过 Python。
+- **外链。** [样式表请求](../src/rust/bindings/src/service/loading/stylesheets.rs)复用文档资源票据和 Profile 的逐跳请求策略，当前仅接收同源 HTTP(S) 及 UTF-8 文本。匹配的解析器样式表阻塞后续普通和 defer 脚本；异步脚本独立。移除、替换链接或文档退役会取消旧请求，迟到结果不能安装样式。
+
+当前覆盖常用属性与简写、基础选择器、var/calc、相对单位和常用布局。动态属性枚举仅包含已支持的名称。媒体条件限空值、all 和 screen；未实现通用 at-rule、伪元素、构造样式表、跨源样式表、完整字体与行内排版或绘制。Grid 只处理有界显式轨道，release 构建的布局盒深度上限为 96，超过限制的子树不生成盒，DOM 本身不截断。
+
 ## 文档加载与子窗口
 
 - Rust 在 [bindings 的文档控制器](../src/rust/bindings/src/service/loading.rs)管理每个文档的解析位置、脚本资格、子窗口关系、来源、加载屏障及退役决定。core 解析 HTML 为纯数据，owner 将网络结果按票据送回，不能在 owner 等待网络。

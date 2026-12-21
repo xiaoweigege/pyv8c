@@ -351,6 +351,10 @@ fn parse_list(source: &str) -> Result<SelectorList<Syntax>, ParseError<Error>> {
     SelectorList::parse(&Syntax, &mut Parser::new(&filtered), ParseRelative::No)
 }
 
+pub(super) fn stylesheet(source: &str) -> Option<SelectorList<Syntax>> {
+    parse_list(source).ok()
+}
+
 pub(super) fn parse(
     source: &str,
     owner: &str,

@@ -3,6 +3,7 @@ mod graph;
 mod indexed;
 pub(crate) mod loading;
 pub(crate) mod observer;
+mod style;
 use super::{
     call::Session,
     environment,
@@ -47,6 +48,7 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
 pub(crate) struct Services {
     env: Environment,
     tree: Tree,
+    styles: style::Views,
     pub(crate) loading: loading::Loading,
     graph: Graph,
     mutations: observer::State,
@@ -65,6 +67,7 @@ impl Services {
     }
     pub fn release(&mut self, handle: u64) {
         self.clocks.remove(&handle);
+        self.styles.release(handle);
         self.mutations.records.remove(&handle);
         self.mutations.observers.release(handle);
         if let Some(&node) = self.graph.nodes.get(&handle) {
@@ -127,7 +130,7 @@ mod tag {
     pub const BOOLEAN_FIELD: u32 = 6;
     pub const TEXT_FIELD: u32 = 7;
 }
-impl Services {
+impl Session {
     fn arguments(&self, params: &[Parameter], inputs: &[Input]) -> Option<Vec<Argument>> {
         let trailing = params.last().filter(|p| p.variadic());
         let fixed = params.len() - usize::from(trailing.is_some());
@@ -168,7 +171,13 @@ impl Services {
             tag::BOOLEAN_FIELD if param.kind == Dictionary => Argument::Bool(input.payload != 0),
             tag::BOOLEAN_FIELD if param.kind == Union => Argument::BoolField(input.payload != 0),
             tag::NODE if matches!(param.kind, Node | NodeOrText) => {
-                Argument::Node(*self.graph.nodes.get(&input.payload)?)
+                if param
+                    .required_interface()
+                    .is_some_and(|name| !crate::data::bindings_is_native(self, input.payload, name))
+                {
+                    return None;
+                }
+                Argument::Node(*self.services.graph.nodes.get(&input.payload)?)
             }
             tag::INDEX if param.kind == Index => Argument::Index(input.payload.try_into().ok()?),
             _ => return None,
@@ -264,7 +273,7 @@ impl Session {
             .parameters
             .get(row.first as usize..)?
             .get(..row.count as usize)?;
-        let args = self.services.arguments(params, inputs)?;
+        let args = self.arguments(params, inputs)?;
         let key = self.plan.name(row.member);
         let interface = self
             .plan
@@ -294,6 +303,19 @@ impl Session {
         if row.owner == self.plan.window {
             if window == 0 {
                 return None;
+            }
+            if matches!(key, "innerWidth" | "innerHeight")
+                && self.services.loading.root(window) != window
+            {
+                let doc = self.timelines.get(&window)?.window?.1;
+                let node = *self.services.graph.nodes.get(&doc)?;
+                let viewport = self.services.viewport(node).unwrap_or_default();
+                let dimension = if key == "innerWidth" {
+                    viewport.width
+                } else {
+                    viewport.height
+                };
+                return self.output(Value::Number(dimension.into()));
             }
             if matches!(key, "length" | "closed" | "frameElement") {
                 return self.output(self.window_property(window, key)?);
@@ -334,6 +356,9 @@ impl Session {
                 | ("HTMLIFrameElement", "contentWindow" | "contentDocument")
         ) {
             return self.frame_property(receiver, key);
+        }
+        if matches!(self.plan.domains[slot as usize], Some(crate::Domain::Style)) {
+            return self.serve_style(receiver, row.member, action, &args);
         }
         if interface == "MutationRecord" {
             return self.record_property(receiver, row.member);

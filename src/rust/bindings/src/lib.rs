@@ -61,6 +61,14 @@ struct Arg {
     default_value: f64,
 }
 
+// Rust-only dispatch metadata, parallel to slots. Never expose a web domain
+// as an opcode or a new callback in the V8 ABI.
+#[derive(Copy, Clone)]
+enum Domain {
+    Data(data::Domain),
+    Style,
+}
+
 #[derive(Default)]
 struct Plan {
     version: String,
@@ -75,7 +83,7 @@ struct Plan {
     args: Vec<Arg>,
     parameters: Vec<plan::Parameter>,
     functions: Vec<Option<pyv8c_web::Capability>>,
-    domains: Vec<Option<data::Domain>>,
+    domains: Vec<Option<Domain>>,
     window: u32,
 }
 pub use plan::coverage::coverage;

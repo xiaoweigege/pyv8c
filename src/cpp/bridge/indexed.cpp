@@ -78,6 +78,33 @@ Local<Object> Descriptor(Isolate* vm, Local<Value> value, Id flags) {
   return Object::New(vm, Null(vm), names, values, std::size(names));
 }
 
+bool WriteNamed(State& state, Local<Context> ctx, Local<Object> holder, Local<Name> key,
+                Local<Value> value) {
+  // The supported-name probe has returned. Conversion can now reenter the
+  // engine without keeping a Rust borrow, a borrowed result or a graph edge.
+  auto* vm = state.vm;
+  const bool null = value->IsNull();
+  Local<String> text = String::Empty(vm);
+  if (!null && !value->ToString(vm->GetCurrentContext()).ToLocal(&text)) return false;
+  String::Value name(vm, key), converted(vm, text);
+  ServiceInput input{null ? ServiceInput::Null : ServiceInput::Text,
+                     static_cast<Id>(converted.length()), 0, *converted};
+  ServiceReply reply{};
+  if (!*name || (!*converted && text->Length()) ||
+      !bindings_set_named(state.session, state.Unwrap(holder), *name, name.length(), &input, &reply)) {
+    if (!vm->IsExecutionTerminating())
+      vm->ThrowException(Exception::Error(String::NewFromUtf8Literal(vm, "Native property write failed")));
+    return false;
+  }
+  if (!state.LinkObjects(ctx, holder, reply)) return false;
+  if (reply.kind == ServiceReply::Throw) {
+    auto error = state.Wrap(ctx, reply.brand, reply.handle);
+    if (!error.IsEmpty()) vm->ThrowException(error);
+    return false;
+  }
+  return true;
+}
+
 // V8 only accepts one handler per key type. Resolve the virtual property once,
 // then let the optional observer preview the same result. Ordinary properties
 // always fall through to the engine, including when a trace is active.
@@ -138,15 +165,22 @@ struct Handlers {
     ServiceReply reply{};
     bool handled = Lookup(*state, ctx, holder, brand, flags, key, read ? &reply : nullptr);
     if constexpr (read) {
-      handled = handled && (reply.kind == ServiceReply::Object || reply.kind == ServiceReply::Window);
       if (handled) {
-        Local<Object> value;
+        Local<Value> value;
         if (reply.kind == ServiceReply::Window) {
           auto realm = state->FindContext(static_cast<Id>(reply.handle));
           if (realm.IsEmpty()) return Intercepted::kNo;
           value = realm->Global();
-        } else {
+        } else if (reply.kind == ServiceReply::Object) {
           value = state->WrapService(ctx, holder, reply);
+        } else if (reply.kind == ServiceReply::String) {
+          Local<String> text;
+          if (!String::NewFromTwoByte(vm, reply.data, NewStringType::kNormal, static_cast<int>(reply.size))
+                   .ToLocal(&text) || !state->LinkObjects(ctx, holder, reply))
+            return Intercepted::kYes;
+          value = text;
+        } else {
+          return Intercepted::kNo;
         }
         if (value.IsEmpty()) return Intercepted::kYes;
         if constexpr (kind == Probe::Descriptor) {
@@ -162,6 +196,10 @@ struct Handlers {
         info.GetReturnValue().Set(flags & (Policy::ReadOnly | Policy::DontEnum | Policy::DontDelete));
         preview = True(vm);
       }
+    } else if constexpr (named && (kind == Probe::Set || kind == Probe::Define)) {
+      if (handled && !(flags & Policy::ReadOnly) && !preview.IsEmpty() &&
+          !WriteNamed(*state, ctx, holder, key, preview))
+        return Intercepted::kYes;
     }
     if (state->trace_limit && !state->probing && state->trace_probes &&
         (state->trace_probes[brand] & (1u << kind)))

@@ -38,6 +38,7 @@ pub struct LiveNode {
     pub position: usize,
     pub children: Vec<NodeId>,
     pub form: Option<Box<FormState>>,
+    pub(super) inline: super::style::InlineStyle,
     pub(super) force_async: bool,
     pub(super) started: bool,
 }
@@ -60,6 +61,7 @@ impl LiveNode {
             attrs: vec![],
             prefix: None,
             form: None,
+            inline: Default::default(),
             force_async: true,
             started: false,
         }
@@ -80,6 +82,7 @@ impl LiveNode {
 
 #[derive(Default)]
 pub(super) struct Document {
+    pub style: super::style::State,
     pub current_script: Option<NodeId>,
     pub fallback_base: Option<String>,
     pub ready: usize,
@@ -193,6 +196,7 @@ impl Tree {
             attrs: n.attrs.clone(),
             text: n.text.clone(),
             form: n.form.clone(),
+            inline: n.inline.clone(),
             // A clone is not parser-inserted, but inherits already-started.
             force_async: n.attr("async").is_none(),
             started: n.started,
@@ -250,6 +254,8 @@ impl Tree {
         next: Option<NodeId>,
     ) {
         self.structure = self.structure.wrapping_add(1);
+        self.invalidate_sheet(parent);
+        self.detach_sheets(parent, removed);
         if !removed.is_empty() {
             self.form_removed(parent);
         }
@@ -270,6 +276,7 @@ impl Tree {
         }
     }
     pub(super) fn adopted(&mut self, id: NodeId) {
+        self.invalidate_style(id);
         self.moved.push(id);
         self.structure = self.structure.wrapping_add(1);
     }
