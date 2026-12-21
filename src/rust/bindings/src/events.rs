@@ -43,8 +43,10 @@ pub(crate) fn supports(interface: &str, key: &str) -> bool {
                 | "returnValue"
                 | "srcElement"
                 | "composedPath"
-        ) | ("Window", "queueMicrotask")
-            | ("Blob", "constructor" | "text" | "size")
+        ) | (
+            "Window",
+            "queueMicrotask" | "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval"
+        ) | ("Blob", "constructor" | "text" | "size")
             | (
                 "URLSearchParams",
                 "constructor"
@@ -77,6 +79,8 @@ enum Input {
     OptionalText,
     Strings,
     Parts,
+    Timer,
+    TimerId,
 }
 
 #[repr(C)]
@@ -114,6 +118,8 @@ enum Kind {
     Enqueue,
     Iterator,
     Deferred,
+    Schedule,
+    Cancel,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -169,6 +175,8 @@ fn spec(session: &Session, slot: u32, id: u64, global: bool) -> Option<Spec> {
         (_, "addEventListener") => (CallbackOptions, 2, &b"capture\0once\0passive\0\0"[..]),
         (_, "removeEventListener") => (CallbackOptions, 2, &b"capture\0\0"[..]),
         (_, "dispatchEvent") => (Wrapped, 1, &b"\0"[..]),
+        ("Window", "setTimeout" | "setInterval") => (Timer, 1, &b"\0"[..]),
+        ("Window", "clearTimeout" | "clearInterval") => (TimerId, 0, &b"\0"[..]),
         (_, "queueMicrotask") => (Function, 1, &b"\0"[..]),
         _ => (Empty, 0, &b"\0"[..]),
     };
@@ -208,8 +216,31 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         };
         return Some(Output::new(Kind::Bind, session.insert(object)));
     }
-    if key == "queueMicrotask" {
-        return Some(Output::new(Kind::Enqueue, 0));
+    if owner == "Window" {
+        if key == "queueMicrotask" {
+            return Some(Output::new(Kind::Enqueue, 0));
+        }
+        let timeline = session
+            .timelines
+            .get_mut(&u32::try_from(args.argument).ok()?)?;
+        return match key {
+            "setTimeout" | "setInterval" => {
+                if args.present == 0 {
+                    return Some(Output::new(Kind::Integer, 0));
+                }
+                let id = timeline.timers.schedule(
+                    args.bits as i32,
+                    key == "setInterval",
+                    std::time::Instant::now(),
+                )?;
+                Some(Output::new(Kind::Schedule, id.into()))
+            }
+            "clearTimeout" | "clearInterval" if timeline.timers.cancel(args.bits) => {
+                Some(Output::new(Kind::Cancel, args.bits.into()))
+            }
+            "clearTimeout" | "clearInterval" => Some(Output::default()),
+            _ => None,
+        };
     }
     let add = key == "addEventListener";
     if add || key == "removeEventListener" {

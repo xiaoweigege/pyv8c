@@ -172,7 +172,31 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
     return true;
   };
   Local<Map> callbacks;
+  Local<Value> timer;
   switch (spec.input) {
+    case ShapeIn::Timer:
+    case ShapeIn::TimerId: {
+      const bool creating = spec.input == ShapeIn::Timer;
+      if (creating) {
+        if (info[0]->IsFunction()) {
+          v8::LocalVector<Value> values(vm);
+          values.push_back(info[0]);
+          for (int i = 2; i < info.Length(); ++i) values.push_back(info[i]);
+          timer = v8::Array::New(vm, values.data(), values.size());
+          args.present = 1;
+        } else {
+          Local<String> source;
+          if (!info[0]->ToString(ctx).ToLocal(&source)) return;
+          args.present = source->Length() != 0;
+          timer = source;
+        }
+      }
+      const auto delay_or_id = info[creating ? 1 : 0]->Int32Value(ctx);
+      if (delay_or_id.IsNothing()) return;
+      args.bits = static_cast<Id>(delay_or_id.FromJust());
+      args.argument = state.RealmId(ctx);
+      break;
+    }
     case ShapeIn::OptionalText:
       if (info[0]->IsObject()) return TypeError(vm, "Expected a string initializer");
       if (!info[0]->IsUndefined() && !append(info[0])) return;
@@ -280,6 +304,24 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       auto exception = state.Wrap(ctx, static_cast<Id>(output.length), output.value);
       if (!exception.IsEmpty()) vm->ThrowException(exception);
       return;
+    }
+    case Effect::Schedule:
+    case Effect::Cancel: {
+      const auto key = state.TimerKey();
+      const auto value = ctx->GetEmbedderData(key);
+      auto table = value->IsMap() ? value.As<Map>() : Map::New(vm);
+      const auto id = v8::Integer::NewFromUnsigned(vm, static_cast<Id>(output.value));
+      if (output.kind == Effect::Cancel) {
+        // The current callback is already held by RunTimer's local scope.
+        if (table->Delete(ctx, id).IsNothing()) return;
+        return;
+      }
+      if (!value->IsMap()) ctx->SetEmbedderData(key, table);
+      if (table->Set(ctx, id, timer).IsEmpty()) {
+        bindings_discard_timer(state.session, state.RealmId(ctx), static_cast<Id>(output.value));
+        return;
+      }
+      return info.GetReturnValue().Set(id);
     }
     case Effect::Enqueue:
       return ctx->GetMicrotaskQueue()->EnqueueMicrotask(vm, info[0].As<v8::Function>());

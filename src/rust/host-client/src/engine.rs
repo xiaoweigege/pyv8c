@@ -2,6 +2,7 @@
 //! capability is an interrupt, borrowed while the current ticket is published.
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use crate::overrides::{Entry, Override};
 pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
@@ -39,6 +40,8 @@ unsafe extern "C" {
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
+    fn nr_engine_timer_wait(page: *mut c_void) -> u64;
+    fn nr_engine_timer_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
     fn nr_engine_reset(page: *mut c_void);
     #[cfg(feature = "navigation")]
@@ -57,6 +60,7 @@ unsafe extern "C" {
         page: *mut c_void,
         bytes: *const u8,
         len: usize,
+        elapsed_ns: u64,
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
@@ -79,6 +83,11 @@ pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size
         let output = unsafe { &mut *data.cast::<String>() };
         *output = String::from_utf8_lossy(bytes).into_owned();
     }
+}
+
+pub(crate) enum TimerError {
+    Terminated,
+    Failed(String),
 }
 
 pub struct Session(NonNull<c_void>, Vec<Override>);
@@ -131,13 +140,35 @@ impl Session {
             nr_engine_trace(p, command.as_ptr(), command.len(), sink, data)
         })
     }
+    pub fn timer_wait(&self) -> Option<Duration> {
+        match unsafe { nr_engine_timer_wait(self.0.as_ptr()) } {
+            u64::MAX => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
+    }
+    pub fn run_timer(&self) -> Result<(), TimerError> {
+        let (status, text) =
+            self.invoke(|p, sink, data| unsafe { nr_engine_timer_run(p, sink, data) });
+        match status {
+            0 => Ok(()),
+            2 => Err(TimerError::Terminated),
+            _ => Err(TimerError::Failed(text)),
+        }
+    }
     pub fn reset(&self) {
         unsafe { nr_engine_reset(self.0.as_ptr()) }
     }
     #[cfg(feature = "navigation")]
-    pub fn commit(&self, snapshot: &[u8]) -> Result<String, String> {
+    pub fn commit(&self, snapshot: &[u8], elapsed: Duration) -> Result<String, String> {
         self.call(|p, sink, data| unsafe {
-            nr_engine_commit(p, snapshot.as_ptr(), snapshot.len(), sink, data)
+            nr_engine_commit(
+                p,
+                snapshot.as_ptr(),
+                snapshot.len(),
+                elapsed.as_nanos() as u64,
+                sink,
+                data,
+            )
         })
     }
     #[cfg(feature = "navigation")]
@@ -177,16 +208,20 @@ impl Session {
             )
         })
     }
-    fn call(
-        &self,
-        run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32,
-    ) -> Result<String, String> {
+    fn invoke(&self, run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32) -> (i32, String) {
         let mut text = String::new();
         let status = run(
             self.0.as_ptr(),
             collect,
             std::ptr::from_mut(&mut text).cast(),
         );
+        (status, text)
+    }
+    fn call(
+        &self,
+        run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32,
+    ) -> Result<String, String> {
+        let (status, text) = self.invoke(run);
         match status {
             0 => Ok(text),
             #[cfg(feature = "navigation")]

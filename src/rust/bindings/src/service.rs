@@ -19,7 +19,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Param]> {
     match (owner, key, action) {
-        ("Window", "document" | "navigator" | "screen", Action::Get) => Some(&[]),
+        ("Window", "document" | "navigator" | "screen" | "performance", Action::Get) => Some(&[]),
+        ("Performance", "now", Action::Method) | ("Performance", "timeOrigin", Action::Get) => {
+            Some(&[])
+        }
         ("DOMException", _, _) => exception::signature(key, action),
         (_, _, Action::Get) if environment::supports(owner, key) => Some(&[]),
         _ => tree::signature(owner, key, action),
@@ -30,6 +33,7 @@ pub(crate) struct Services {
     env: Environment,
     tree: Tree,
     graph: Graph,
+    clocks: std::collections::HashMap<u64, pyv8c_web::timing::TimeOrigin>,
     output: Vec<u16>,
 }
 impl Services {
@@ -40,6 +44,7 @@ impl Services {
         }
     }
     pub fn release(&mut self, handle: u64) {
+        self.clocks.remove(&handle);
         self.graph.release(&mut self.tree, handle);
     }
 }
@@ -174,13 +179,7 @@ impl Session {
         }
         Some(out)
     }
-    fn serve(
-        &mut self,
-        slot: u32,
-        receiver: u64,
-        global: bool,
-        inputs: &[Input],
-    ) -> Option<Output> {
+    fn serve(&mut self, slot: u32, receiver: u64, window: u32, inputs: &[Input]) -> Option<Output> {
         self.services.graph.links.clear();
         let row = self.plan.slots.get(slot as usize)?;
         if row.kind != super::plan::SERVICE {
@@ -220,13 +219,14 @@ impl Session {
             return Some(reply);
         }
         if row.owner == self.plan.window {
-            if !global {
+            if window == 0 {
                 return None;
             }
             let intrinsic = match key {
                 "document" => Some(""),
                 "navigator" => Some("Navigator"),
                 "screen" => Some("Screen"),
+                "performance" => Some("Performance"),
                 _ => None,
             };
             if let Some(brand) = intrinsic {
@@ -238,12 +238,23 @@ impl Session {
                 };
                 if index != 0 && receiver == 0 {
                     out.brand = self.class_id(brand)?;
-                    out.handle = self.insert(pyv8c_web::environment::object(brand)?);
+                    out.handle = if brand == "Performance" {
+                        let clock = self.timelines.get(&window)?.clock;
+                        let id = self.insert(pyv8c_web::events::target_for("Performance"));
+                        self.services.clocks.insert(id, clock);
+                        id
+                    } else {
+                        self.insert(pyv8c_web::environment::object(brand)?)
+                    };
                 }
                 return Some(out);
             }
         } else if !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
+        }
+        if interface == "Performance" {
+            let number = self.services.clocks.get(&receiver)?.read(key)?;
+            return self.output(Value::Number(number));
         }
         if interface == "DOMException" {
             let result = DomException::get(self.objects.get_mut(&receiver)?, key)?;
@@ -324,7 +335,7 @@ unsafe extern "C" fn bindings_service(
     s: &mut Session,
     slot: u32,
     receiver: u64,
-    global: bool,
+    window: u32,
     args: *const Input,
     len: usize,
     out: &mut Output,
@@ -340,7 +351,7 @@ unsafe extern "C" fn bindings_service(
         } else {
             unsafe { std::slice::from_raw_parts(args, len) }
         };
-        *out = s.serve(slot, receiver, global, inputs)?;
+        *out = s.serve(slot, receiver, window, inputs)?;
         s.finish_links(out)
     })
 }

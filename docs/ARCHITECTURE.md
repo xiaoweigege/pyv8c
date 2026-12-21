@@ -11,7 +11,8 @@ flowchart LR
     PyO3 --> Client[Rust host-client]
     Client --> SDK[Rust SDK / Browser Profile Page]
     SDK --> Core[Rust core：导航、文档、请求、Cookie、取消与生命周期]
-    SDK --> Engine[C++ V8 Engine：Platform、Isolate、Context、owner]
+    SDK --> Owner[Rust 页面 owner 与任务调度]
+    Owner --> Engine[C++ V8 Engine：Platform、Isolate、Context]
 
     IDL[版本化 IDL 包：definitions + exposure] --> Linker[Rust IDL Loader / Bindings Linker]
     Caps[Rust Web 能力表] --> Linker
@@ -25,12 +26,18 @@ flowchart LR
     Web --> Bridge
     Bridge --> JS
 
-    Core -->|普通请求/文档数据与任务| Engine
+    Core -->|普通请求与文档数据| Owner
     Engine -->|脚本、事件等 V8 动作| V8
     Hook[显式 Python override / loader / interceptor] -.仅显式注册.-> PyAPI
 ```
 
 普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
+
+## 定时器与时间
+
+- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。无定时器时阻塞收信，宿主操作和关闭可立即唤醒。定时器和宿主命令持续就绪时交替执行。
+- [V8 适配器](../src/cpp/bridge/timers.cpp)只在当前 Context 保存回调及参数。一次取出一个到期任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
+- [时间基准](../src/rust/web/src/timing.rs)使用单调时钟。导航请求在途时旧文档仍可运行，提交后新文档的 `performance.now()` 包含从发起导航到提交的时间。不同文档的 `performance` 对象和 timer ID 空间相互独立。
 
 ## 职责与代码位置
 

@@ -39,7 +39,7 @@ struct Source {
       return false;
     in.depth = state.trace_depth;
     in.generation = ctx->GetEmbedderData(state.RealmKey() + 1).As<Uint32>()->Value();
-    in.realm = ctx->GetEmbedderData(state.RealmKey()).As<Uint32>()->Value();
+    in.realm = state.RealmId(ctx);
     return true;
   }
 };

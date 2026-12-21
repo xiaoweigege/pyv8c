@@ -4,7 +4,7 @@
 
 namespace {
 // Test-only global. The engine takes its real template from the IDL installer.
-v8::Local<v8::Context> TestContext(v8::Isolate* vm, v8::MicrotaskQueue* queue) {
+pyv8c::Realm::Installation TestContext(v8::Isolate* vm, v8::MicrotaskQueue* queue) {
   auto global = v8::FunctionTemplate::New(vm);
   auto name = v8::String::NewFromUtf8Literal(vm, "Window");
   global->SetClassName(name);
@@ -16,7 +16,7 @@ v8::Local<v8::Context> TestContext(v8::Isolate* vm, v8::MicrotaskQueue* queue) {
   if (!context->Global()->DefineOwnProperty(context, v8::String::NewFromUtf8Literal(vm, "window"),
           context->Global(), static_cast<v8::PropertyAttribute>(v8::ReadOnly | v8::DontDelete))
           .FromMaybe(false)) return {};
-  return context;
+  return {context};
 }
 void Expect(pyv8c::Realm& realm, std::string_view source, std::string_view expected) {
   const auto result = realm.Evaluate(source);

@@ -45,11 +45,17 @@ struct Result {
 class Realm final {
  public:
   // The installer runs under an isolate and handle scope, on the owner thread.
-  using Installer = std::function<v8::Local<v8::Context>(v8::Isolate*, v8::MicrotaskQueue*)>;
+  struct Installation {
+    v8::Local<v8::Context> context;
+    std::uint32_t id = 0;
+    void (*retire)(v8::Local<v8::Context>) noexcept = nullptr;
+  };
+  using Installer = std::function<Installation(v8::Isolate*, v8::MicrotaskQueue*)>;
   Realm(Agent& agent, const Installer& install);
   ~Realm();
   Realm(const Realm&) = delete;
   Realm& operator=(const Realm&) = delete;
+  [[nodiscard]] std::uint32_t id() const { return id_; }
   [[nodiscard]] v8::Local<v8::Context> context() const;
   [[nodiscard]] Result Evaluate(std::string_view source, std::string_view filename = {});
   [[nodiscard]] Result Execute(std::string_view source, std::string_view filename = {});
@@ -58,5 +64,7 @@ class Realm final {
   Result Run(std::string_view source, std::string_view filename, bool stringify);
   Agent& agent_;
   v8::Global<v8::Context> context_;
+  std::uint32_t id_;
+  decltype(Installation::retire) retire_;
 };
 }  // namespace pyv8c

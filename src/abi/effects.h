@@ -13,7 +13,9 @@ enum class ShapeIn : Id {
   Function,
   OptionalText,
   Strings,
-  Parts
+  Parts,
+  Timer,
+  TimerId
 };
 struct EffectSpec {
   ShapeIn input;
@@ -42,7 +44,9 @@ struct Effect {
     Throw,
     Enqueue,
     Iterator,
-    Deferred
+    Deferred,
+    Schedule,
+    Cancel
   } kind;
   Id release;
   std::uint64_t value;
@@ -60,6 +64,12 @@ struct Iteration {
 };
 static_assert(sizeof(Slice) == 16 && sizeof(Iteration) == 40);
 extern "C" {
+Id bindings_open_timeline(Session*, std::uint64_t elapsed_ns) noexcept;
+void bindings_close_timeline(Session*, Id realm) noexcept;
+std::uint64_t bindings_timer_wait(const Session*, Id realm) noexcept;
+Id bindings_begin_timer(Session*, Id realm) noexcept;
+void bindings_discard_timer(Session*, Id realm, Id timer) noexcept;
+bool bindings_finish_timer(Session*, Id realm, bool completed) noexcept;
 std::uint64_t bindings_global(Session*) noexcept;
 bool bindings_lifecycle(Session*, std::uint64_t, const char*, bool, Effect*) noexcept;
 bool bindings_effect_spec(const Session*, Id slot, std::uint64_t receiver, bool global, EffectSpec*) noexcept;

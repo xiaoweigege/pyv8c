@@ -1,6 +1,7 @@
 #include "bridge/bindings.h"
 #include "bridge/state.h"
 #include "bridge/effects.h"
+#include <effects.h>
 #include <stdexcept>
 #include <cmath>
 #include <vector>
@@ -15,10 +16,19 @@ std::string_view Bindings::Diagnostics(bool reset) {
   return {bytes, size};
 }
 Bindings::~Bindings() = default;
-Realm::Installer Bindings::installer() {
-  return [this](v8::Isolate* vm, v8::MicrotaskQueue* queue) {
+Realm::Installer Bindings::installer(std::uint64_t elapsed_ns) {
+  return [this, elapsed_ns](v8::Isolate* vm, v8::MicrotaskQueue* queue) {
     if (vm != state_->vm) throw std::logic_error("binding plan belongs to another isolate");
-    return state_->Install(queue);
+    const auto id = bridge::bindings_open_timeline(state_->session, elapsed_ns);
+    if (!id) throw std::runtime_error("Failed to create Window timeline");
+    try {
+      const auto ctx = state_->Install(queue, id);
+      if (ctx.IsEmpty()) throw std::runtime_error("Realm installation failed");
+      return Realm::Installation{ctx, id, bridge::RetireTimeline};
+    } catch (...) {
+      bridge::bindings_close_timeline(state_->session, id);
+      throw;
+    }
   };
 }
 namespace bridge {
@@ -26,7 +36,7 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 5 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 6 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }

@@ -105,7 +105,7 @@ bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
 bool bindings_mount(Session*, const char*, size_t, ServiceReply*) noexcept;
 bool bindings_ready(Session*, std::uint64_t, size_t) noexcept;
 bool bindings_environment(Session*, const char*, size_t) noexcept;
-bool bindings_service(Session*, Id, std::uint64_t, bool, const ServiceInput*, size_t, ServiceReply*) noexcept;
+bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;
 Session* bindings_open(const std::uint8_t*, std::size_t, View*, char*, std::size_t) noexcept;
 // Validate and record a placeholder. Only a constructor returns a new handle.
 bool bindings_stub(Session*, Id, std::uint64_t, bool, std::uint64_t* handle) noexcept;

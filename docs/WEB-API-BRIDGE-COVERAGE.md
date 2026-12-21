@@ -27,12 +27,25 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 ## 当前 Window 实现范围
 
-| IDL | 接口 | W0 → W2 的 `rust_service` 动作 | 普通未实现 | Promise 占位 |
-| --- | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 39 → 188 | 8149 | 407 |
-| 154.0.8030.0 | 917 | 39 → 188 | 8480 | 407 |
+| IDL | 接口 | `rust_service` | `rust_effect` | 普通未实现 | Promise 占位 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 145.0.7632.162 | 896 | 191 | 37 | 8142 | 407 |
+| 154.0.8030.0 | 917 | 191 | 37 | 8473 | 407 |
 
-按完整动作键逐项比较，两版新增项相同：18 个接口上的 149 个动作由普通占位改为 `rust_service`，包括 3 个构造、56 个方法调用、59 个 getter、31 个 setter。其余路由不变。读写分开计数；V8 索引拦截与数组内建迭代不重复计为新动作。
+### W3 定时器与时间基准
+
+对比 W2，145 的 13,477 个动作和 154 的 13,886 个动作中各有 7 个普通占位转为真实路由。两版变更相同，其他动作不变。
+
+| 绑定 | 动作数 | 路由与验收 |
+| --- | ---: | --- |
+| Window.setTimeout、setInterval、clearTimeout、clearInterval | 4 | `rust_effect`。函数和字符串、参数与 this、互相取消、重复与嵌套、微任务顺序、文档退役及 GC。 |
+| Window.performance、Performance.now、Performance.timeOrigin | 3 | `rust_service`。每个 Window 返回同一个 Performance 对象，校验接收者、单调性、导航计时和时间基准。 |
+
+验证见[同页对照](../tools/compare_chrome.py)、[导航与关闭](../src/tests/wheel.py)、[跨 Realm 及 GC](../src/tests/effects.h)。未覆盖 Performance Timeline、后台节流和渲染帧。
+
+### W1、W2 动态树、选择器与集合
+
+W0 至 W2 两版各有 149 个动作由普通占位改为 `rust_service`，包括 3 个构造、56 个方法调用、59 个 getter、31 个 setter。读写分开计数，V8 索引拦截与数组内建迭代不重复计为新动作。
 
 | 行为组 | 新增动作 | 范围与证据 |
 | --- | ---: | --- |

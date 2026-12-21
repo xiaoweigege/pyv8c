@@ -96,7 +96,36 @@ inline void TestDetachedPromise(pyv8c::Agent& agent, pyv8c::Bindings& bindings, 
     throw std::runtime_error("late promise delivery after detach: " + result.text);
 }
 
-inline void TestGc(pyv8c::Realm& realm, v8::Isolate* vm) {
+inline void TestTimers(pyv8c::Agent& agent, pyv8c::Bindings& bindings, pyv8c::Realm& survivor) {
+  auto* vm = agent.isolate();
+  v8::Isolate::Scope entered(vm);
+  v8::Global<v8::Object> argument;
+  v8::Global<v8::Context> retained;
+  {
+    pyv8c::Realm old(agent, bindings.installer());
+    v8::HandleScope handles(vm);
+    auto ctx = old.context();
+    retained.Reset(vm, ctx);
+    v8::Context::Scope scope(ctx);
+    auto code = v8::String::NewFromUtf8Literal(vm, R"JS((() => {
+      const token = {};
+      setInterval(() => {}, 60000, token);
+      return token;
+    })())JS");
+    v8::Local<v8::Script> script;
+    v8::Local<v8::Value> obj;
+    if (!v8::Script::Compile(ctx, code).ToLocal(&script) || !script->Run(ctx).ToLocal(&obj) ||
+        !obj->IsObject() || bindings.TimerWait(old) == UINT64_MAX ||
+        bindings.TimerWait(survivor) != UINT64_MAX)
+      throw std::runtime_error("timer ownership crossed Realms");
+    argument.Reset(vm, obj.As<v8::Object>());
+    argument.SetWeak();
+  }
+  vm->LowMemoryNotification();
+  if (!argument.IsEmpty()) throw std::runtime_error("retired timer retained its arguments");
+}
+
+inline void TestGc(pyv8c::Realm& realm, pyv8c::Bindings& bindings, v8::Isolate* vm) {
   v8::Isolate::Scope entered(vm);
   v8::Global<v8::Object> weak;
   {
@@ -138,6 +167,17 @@ inline void TestGc(pyv8c::Realm& realm, v8::Isolate* vm) {
   )JS");
   if (result.status != pyv8c::Result::Terminated) throw std::runtime_error("listener termination was swallowed");
   vm->CancelTerminateExecution();
+  auto armed = realm.Evaluate(R"JS(
+    setInterval(() => {
+      terminateListener();
+      for (let i = 0; i < 100000; ++i) {}
+    }, 0)
+  )JS");
+  if (armed.status != pyv8c::Result::Ok || bindings.RunTimer(realm).status != pyv8c::Result::Terminated)
+    throw std::runtime_error("interval termination was swallowed");
+  vm->CancelTerminateExecution();
+  if (bindings.TimerWait(realm) != UINT64_MAX)
+    throw std::runtime_error("terminated interval was rearmed");
   auto recovered = realm.Evaluate(R"JS(
     followingCalls === 0 && interruptedEvent.currentTarget === null &&
     interruptedTarget.dispatchEvent(interruptedEvent) && followingCalls === 1

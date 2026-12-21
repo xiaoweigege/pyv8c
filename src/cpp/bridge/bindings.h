@@ -21,7 +21,9 @@ class Bindings final {
   ~Bindings();
   Bindings(const Bindings&) = delete;
   Bindings& operator=(const Bindings&) = delete;
-  Realm::Installer installer();
+  Realm::Installer installer(std::uint64_t elapsed_ns = 0);
+  std::uint64_t TimerWait(const Realm&) const noexcept;
+  Result RunTimer(Realm&);
   using Fn = int (*)(void*, const char*, std::size_t, void (*)(void*, const char*, std::size_t), void*);
   void Override(const char* interface_name, const char* key, const char* kind, const char* fixed_json,
                 Fn callback, void* data);

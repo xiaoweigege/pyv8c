@@ -58,6 +58,63 @@ PROBE_PAGE = """(() => {
 })()"""
 
 
+# Use a synchronous starter and poll a JSON snapshot. Playwright would await a
+# returned Promise, while the Host returns the immediate JS evaluation result.
+PROBE_TIMERS = """(() => {
+  const p = performance, origin = p.timeOrigin, start = p.now(), token = {};
+  const order = [], times = [];
+  const state = globalThis.w3Timers = {
+    order, cancelled: 0, strings: 0, ticks: 0, args: true, done: false
+  };
+  const timeout = setTimeout(() => ++state.cancelled, 0);
+  state.empty = setTimeout('') === 0;
+  state.errors = [() => setTimeout(), () => setInterval(), () => p.now.call({})].map(run => {
+    try { run(); } catch (e) { return e.name; }
+    return null;
+  });
+  setTimeout('globalThis.w3Timers.strings++', 0);
+  function repeat(value, n) {
+    state.args &&= this === window && value === token && n === 7;
+    if (++state.ticks === 3) {
+      clearTimeout(interval);
+      // Observe past the next nominal interval before taking the final snapshot.
+      setTimeout(() => {
+        const now = p.now();
+        state.clock = [p === window.performance, p instanceof Performance,
+          Number.isFinite(origin) && origin > 0 && p.timeOrigin === origin,
+          Math.abs(origin + now - Date.now()) < 1000,
+          start >= 0 && now > start && times.every((t, i) => t >= (i ? times[i-1] : start) && t <= now)];
+        state.done = true;
+      }, 12);
+    } else if (state.ticks > 3) clearInterval(interval);
+  }
+  let interval;
+  function tick(value, n) {
+    times.push(p.now());
+    state.args &&= this === window && value === token && n === times.length;
+    if (n === 1) {
+      order.push('first');
+      Promise.resolve().then(() => order.push('first promise'));
+      queueMicrotask(() => order.push('first microtask'));
+    } else if (n === 2) order.push('second');
+    if (n < 10) {
+      Promise.resolve().then(() => setTimeout(tick, 0, token, n + 1));
+    } else {
+      // Both supported Chrome versions clamp from callback seven. Check four
+      // accumulated delays, allowing 1 ms for clock coarsening.
+      state.clamped = times[9] - times[5] >= 15;
+      interval = setInterval(repeat, 0, token, 7);
+    }
+  }
+  const id = setTimeout(tick, 0, token, 1);
+  clearInterval(timeout);
+  state.ids = Number.isInteger(id) && id > 0 && timeout > 0 && id !== timeout;
+  Promise.resolve().then(() => order.push('promise'));
+  queueMicrotask(() => order.push('microtask'));
+  order.push('sync');
+})()"""
+
+
 PROBE_W0 = """(() => {
   const el = document.getElementById('fixture'), child = el.lastChild;
   const nodes = [el.contains(child), child.contains(el), el.contains(null),
@@ -270,9 +327,19 @@ def probe(page, url, reflection, deep_fixture=False):
         if monotonic() >= deadline:
             raise TimeoutError("Blob.text() did not resolve")
         sleep(0.01)
+    page.evaluate(PROBE_TIMERS)
+    deadline = monotonic() + 5
+    while True:
+        timers = json.loads(page.evaluate("JSON.stringify(w3Timers)"))
+        if timers["done"]:
+            break
+        if monotonic() >= deadline:
+            raise TimeoutError(f"Timers did not complete: {timers}")
+        sleep(0.01)
     return {
         **extra,
         "page": result,
+        "timers": timers,
         "after": after,
         "text": text,
         "w0": json.loads(page.evaluate(PROBE_W0)),
@@ -404,11 +471,13 @@ def main():
         name for name in names if actual["interfaces"].get(name) != expected["interfaces"][name]
     ]
     if actual != expected:
-        for key in ("page", "after", "text", "w0", "dom", "deep"):
+        for key in ("page", "after", "text", "w0", "dom", "timers", "deep"):
             if actual.get(key) != expected.get(key):
                 print(key, "Chrome", expected.get(key), "Host", actual.get(key))
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
-    print(f"{version}: {len(names)} interfaces, navigation, DOM, geometry and events matched")
+    print(
+        f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events and timers matched"
+    )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")
     if args.trace_mode:

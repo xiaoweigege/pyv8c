@@ -196,7 +196,7 @@ void TestProbes(pyv8c::Engine& engine, pyv8c::Agent& agent, const std::vector<ui
   }
   Check(b, "shared.extra = 9; 'x' in shared && shared.x === 3 && !(shared instanceof DOMRect)");
   Check(a, "Object.getOwnPropertyDescriptor(shared, 'extra').value === 9");
-  TestGc(a, vm);
+  TestGc(a, deep, vm);
 }
 }
 int main(int argc, char** argv) {
@@ -265,9 +265,10 @@ int main(int argc, char** argv) {
         audio.onerror === undefined && audio.baseLatency === undefined &&
         CSS.supports('display', 'grid') === undefined;
     })())JS");
+    TestTimers(agent, bindings, a);
     TestEffects(a);
     TestDetachedPromise(agent,bindings,b);
-    TestGc(a,engine.isolate());
+    TestGc(a,bindings,engine.isolate());
     TestProbes(engine, agent, bytes);
     return 0;
   } catch(const std::exception& error) {

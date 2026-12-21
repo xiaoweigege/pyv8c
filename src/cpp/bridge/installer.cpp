@@ -1,6 +1,5 @@
 #include "bridge/state.h"
 #include <algorithm>
-#include <atomic>
 #include <stdexcept>
 #include <string_view>
 
@@ -201,7 +200,7 @@ struct Installation {
     }
   }
 
-  Local<Context> Create(MicrotaskQueue* queue) {
+  Local<Context> Create(MicrotaskQueue* queue, Id realm) {
     auto& templates = state.templates;
     if (templates.size() != view.count) {
       templates.clear();
@@ -216,11 +215,10 @@ struct Installation {
     if (ctx.IsEmpty()) return {};
     Context::Scope scope(ctx);
     // State and templates survive navigation. These identifiers belong to the Context.
-    static std::atomic<Id> next_realm{1};
     // Set the highest slot first to grow the embedder array only once.
+    ctx->SetEmbedderData(state.TimerKey(), Undefined(vm));
     ctx->SetEmbedderData(state.RealmKey() + 1, Integer::NewFromUnsigned(vm, state.generation + 1));
-    ctx->SetEmbedderData(state.RealmKey(), Integer::NewFromUnsigned(
-        vm, next_realm.fetch_add(1, std::memory_order_relaxed)));
+    ctx->SetEmbedderData(state.RealmKey(), Integer::NewFromUnsigned(vm, realm));
     for (Id i = 0; i < view.count; ++i) {
       const auto& row = view.interfaces[i];
       if (!templates[i].IsEmpty())
@@ -256,10 +254,10 @@ bool State::EnsureBrand(v8::Local<v8::Context> ctx, Id type) {
   return !installer.Materialize(type).IsEmpty();
 }
 
-v8::Local<v8::Context> State::Install(v8::MicrotaskQueue* queue) {
+v8::Local<v8::Context> State::Install(v8::MicrotaskQueue* queue, Id realm) {
   v8::TryCatch catcher(vm);
   Installation installer{*this, vm, view};
-  auto result = installer.Create(queue);
+  auto result = installer.Create(queue, realm);
   if (result.IsEmpty() && catcher.HasCaught()) {
     v8::String::Utf8Value message(vm, catcher.Exception());
     throw std::runtime_error(*message ? *message : "V8 template installation failed");

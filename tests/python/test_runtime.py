@@ -10,6 +10,7 @@ test_close_races = wheel.check_close
 test_callbacks = wheel.check_callbacks
 test_requests = wheel.check_requests
 test_navigation = wheel.check_navigation
+test_timers = wheel.check_timers
 
 
 def test_async():

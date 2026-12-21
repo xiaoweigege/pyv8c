@@ -9,7 +9,7 @@
 | W0 | 普通 DOM 调用的类型化参数与异常协议。用真实成员验证对象、可空、布尔、可选参数、异常和重入 | 已完成 |
 | W1 | 动态 DOM。创建、插入、移动、移除、替换和克隆节点，验证文档归属、身份和释放 | 已完成 |
 | W2 | 选择器与集合。查询、匹配、最近祖先、静态和实时集合共用 W1 的树 | 已完成 |
-| W3 | 事件循环和时间。复用 owner 唤醒和 V8 微任务队列，补齐定时器、单调时钟、嵌套与文档取消 | 待实施 |
+| W3 | 事件循环和时间。复用 owner 唤醒和 V8 微任务队列，补齐定时器、单调时钟、嵌套与文档取消 | 已完成 |
 | W4 | 事件与观察。复用 EventTarget，沿动态树捕获与冒泡，加入常用事件、MutationObserver 和微任务顺序 | 待实施 |
 | W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 待实施 |
 | W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，验收 Promise、取消与迟到响应 | 待实施 |
@@ -62,9 +62,29 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 
 **边界。** 当前覆盖普通 light DOM 和同一 Isolate 内的文档。基本命名空间和常用 SVG 标签不等于完整 SVG、命名空间属性或 XML DOM。自定义元素升级、Shadow DOM、完整表单约束、用户交互状态和全部 CSS 选择器未覆盖。树变更入口尚不交付 MutationObserver，事件路径属 W4；动态脚本和 iframe 导航属 W7。
 
+## W3 已完成 · 定时器与时间基准
+
+- [Rust 定时器](../src/rust/web/src/timers.rs)按 Realm 隔离。到期时间相同按入队顺序执行，两种定时器共享正整数 ID 和取消入口。第七次嵌套起最少 4 ms，重复任务按原节拍跳过错过的周期。长回调最多留下一个待执行的过期任务。
+- [页面 owner](../src/rust/host-client/src/owner.rs)等待原消息通道和最近截止时间，宿主任务与已到期定时器交替获得执行机会。每次只执行一个回调，独立票据复用平台 watchdog，预算 30 秒。普通回调异常记录到 stderr，未取消的 interval 继续运行。V8 终止时撤销当前 interval，跳过尚未开始的检查点。关闭中断活跃 JS 并解除等待。
+- [V8 回调](../src/cpp/bridge/timers.cpp)在所属 Context 中保存，支持函数、附加参数和字符串。Promise 与 queueMicrotask 排空后再结束当前嵌套层。新文档提交时释放旧定时器，提交前取消或请求失败保留原页面。保留旧 Context 时也解除回调引用。
+- [Performance](../src/rust/web/src/timing.rs)提供同一 Window 的稳定对象、`now()` 和 `timeOrigin`。普通上下文采用 100 微秒量化，导航从提交给调度器时计时，包含网络等待。内部 Engine ABI 为 NR6，绑定计划为 v6，公开 Host SDK 仍为 16。未实现后台节流、渲染帧、Performance Timeline 或跨源隔离的高精度策略。
+
+### W3 验收
+
+- 增量复用 `build/runtime-ninja`。Rust 工作区 14 项、原生 3 项、SDK 2 项通过。单份 wheel 在 3.15、3.15t 各通过 15 项 pytest 和 wheel 验收，Clippy、Ruff、布局与 PyO3 审计通过。
+- 本机 Chrome 145.0.7632.162、154.0.8030.0 与两种解释器、Trace 关闭 / bindings / deep 的 12 组[本地对照](../tools/compare_chrome.py)一致。Promise 续排保留嵌套层级，先排空当前回调的微任务再执行下个定时器。每版恰有 7 个占位转入 Rust，见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md)。
+- [导航测试](../src/tests/wheel.py)用旧文档定时器释放本地 HTTP 重定向，验证新页面计时覆盖等待过程。另在两种解释器内分别预热后重复 5 轮，覆盖导航失败、回调异常、2,000 个远期任务取消与关闭、无限 JS 回调中断和宿主并发提交。各轮关闭后均为 21 个线程、171 个句柄，与预热后相同。关闭后私有内存从预热到末轮分别为 38.33 → 39.27 MiB 和 90.80 → 92.69 MiB。[原生测试](../src/tests/effects.h)在旧 Context 仍有强引用时强制 GC，验证定时器参数已释放。
+- 两种解释器另测真实 watchdog。同一个 interval 第一次回调抛出普通异常，第二次进入无限循环。两次实验均在 30.01 秒后恢复，后续 timeout 和 evaluate 成功，interval 执行计数保持为 2。30 秒是当前宿主的单次回调保护预算。
+- [整页复测](../tools/bench_navigation.py)沿用 W2 的 64 页、4 个 Profile、5 轮本地场景，每种解释器校验 4,224 次请求。以下为单次复测，未作配对归因。
+
+| Python | 建页 ms/页 | 页/s | P95 ms | CPU ms/页 | 运行中 / 关闭后私有内存 MiB |
+|---|---:|---:|---:|---:|---:|
+| 3.15 | 9.01 | 720.54 | 163.83 | 19.23 | 1211.23 / 50.78 |
+| 3.15t | 8.90 | 696.51 | 176.40 | 19.35 | 1210.33 / 158.30 |
+
 ## 各阶段通用：未实现成员的默认行为（已完成）
 
-优先实现常用能力。其余已暴露的成员走[原生占位](../docs/IDL.md#未实现成员)：普通方法和 getter 返回 undefined，setter 空操作，Promise 兑现为 undefined，合法构造器保留空实例。Rust 复用每页诊断计数，首个命中提醒；Trace 仍保留未实现分类。真实异常、非法调用和显式覆盖独立处理。内部绑定协议 v5，Host SDK 16、两版 IDL 归档和覆盖统计口径不变。
+优先实现常用能力。其余已暴露的成员走[原生占位](../docs/IDL.md#未实现成员)：普通方法和 getter 返回 undefined，setter 空操作，Promise 兑现为 undefined，合法构造器保留空实例。Rust 复用每页诊断计数，首个命中提醒；Trace 仍保留未实现分类。真实异常、非法调用和显式覆盖独立处理。Host SDK 16、两版 IDL 归档和覆盖统计口径不变。
 
 ## 验收约定
 

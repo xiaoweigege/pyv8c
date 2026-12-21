@@ -130,7 +130,7 @@ void State::Service(Id index, const Info& info) {
     id = ctx->GetEmbedderData(base + slot.cache)->IsObject();
   }
   ServiceReply out{};
-  if (!bindings_service(session, index, id, global, args.data(), args.size(), &out))
+  if (!bindings_service(session, index, id, global ? RealmId(ctx) : 0, args.data(), args.size(), &out))
     throw std::runtime_error("Service failed");
   if (out.kind == ServiceReply::Bind) Bind(info.This(), out.handle, out.brand);
   if (out.kind != ServiceReply::Object && !LinkObjects(ctx, info.This(), out)) return;

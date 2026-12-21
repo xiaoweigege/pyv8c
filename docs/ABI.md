@@ -8,10 +8,10 @@ pyv8c 有公开 SDK ABI 和仅供 Engine 内部使用的桥接 ABI。ABI 是跨 
 | --- | --- | --- |
 | Python/Rust Host SDK | [host_abi.h](../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
 | 资源提交视图 | [resource_abi.h](../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
-| Engine 内部 C ABI | [host.h](../src/abi/host.h) | 内部版本 `0x4e520005`。脚本名与源码均以指针和长度借用，控制命令与结果在 owner 上交付。Trace 配置带模式，首次文档提交前生效。 |
-| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 5。接口行给出延迟安装资格、内建原型及索引/具名属性模式，Service 槽按起点和数量引用只读参数表。必需参数数目和单例缓存位置独立存放。 |
+| Engine 内部 C ABI | [host.h](../src/abi/host.h) | 内部版本 `0x4e520006`。脚本名与源码均以指针和长度借用，控制命令与结果在 owner 上交付。Trace 配置带模式，首次文档提交前生效。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_timer_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务。`nr_engine_timer_run` 在 owner 上最多执行一个到期任务。 |
+| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 6。Window 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及索引/具名属性模式，Service 槽按起点和数量引用只读参数表。必需参数数目和单例缓存位置独立存放。 |
 | Trace 快照 | [trace.h](../src/abi/trace.h) | TraceInput、可选 TraceProperty 和键值切片只在同步记录时借用。Rust 按页持有值快照。报告和批次文本由 Rust 在本次控制调用内生成，Host 的同步 sink 复制后即释放临时缓冲。可选接口探针掩码由 Rust 记录器持有，建页后只读，关闭时释放。 |
-| V8 effects | [effects.h](../src/abi/effects.h) | Rust 选择 effect/action；C++ 把动作映射为 V8 执行。 |
+| V8 effects | [effects.h](../src/abi/effects.h) | Rust 决定动作和定时器 ID，C++ 执行 V8 操作。 |
 
 Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等对应组件。tools/check_layout.py 审查正式源码边界和独立 crate 的依赖图；跨语言结构的 size、alignment 与关键 offset 由 C++ static_assert 和对应 Rust/ABI 编译测试锁定。
 

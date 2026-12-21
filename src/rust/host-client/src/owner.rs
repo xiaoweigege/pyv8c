@@ -2,7 +2,7 @@
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
 use crate::{
     Override,
-    engine::{Interrupt, Session},
+    engine::{Interrupt, Session, TimerError},
     in_callback,
     operation::{Operation, Slot},
     platform::{Clock, Watch},
@@ -12,6 +12,7 @@ use pyv8c_core::{Cancel, Document, Request, Response, Session as Network};
 use std::{
     collections::HashMap,
     ffi::CString,
+    io::Write,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -36,7 +37,7 @@ enum Work {
     Diagnostics(bool),
     Trace(String),
     #[cfg(feature = "navigation")]
-    Commit(Box<Document>, Cancel),
+    Commit(Box<Document>, Cancel, Instant),
     #[cfg(feature = "navigation")]
     Replace,
 }
@@ -108,6 +109,25 @@ impl State {
         self.next = self.next.checked_add(1).ok_or(Error::Closed)?;
         Ok(self.next)
     }
+    // Dropping a Watch unarms it, but an expiration can already be in
+    // flight. The callback must validate the ticket under the owner lock.
+    fn watch(
+        shared: &Shared,
+        clock: &Clock,
+        id: u64,
+        end: Instant,
+        expire: fn(&Shared, u64),
+    ) -> Result<Watch, Error> {
+        let weak = Arc::downgrade(shared);
+        let key = (end, weak.as_ptr() as usize, id);
+        clock
+            .watch(key, move || {
+                if let Some(shared) = weak.upgrade() {
+                    expire(&shared, id);
+                }
+            })
+            .ok_or(Error::Closed)
+    }
     fn interrupt(&self, ticket: u64) {
         if let Some((id, engine)) = &self.active
             && *id == ticket
@@ -175,6 +195,78 @@ impl State {
     }
 }
 
+// Timers are local to this thread. New host work and shutdown wake the
+// existing channel; no helper thread posts timer jobs or stale wakeups.
+fn next_job(
+    receive: &mpsc::Receiver<Job>,
+    session: &Session,
+    shared: &Shared,
+    clock: &Clock,
+) -> Option<Job> {
+    let mut ran_timer = false;
+    loop {
+        let Some(delay) = session.timer_wait() else {
+            return receive.recv().ok();
+        };
+        if !delay.is_zero() {
+            match receive.recv_timeout(delay) {
+                Ok(job) => return Some(job),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue, // Recheck the engine clock.
+            }
+        }
+        // After each host command a due timer gets first turn, then offer
+        // the channel a turn before selecting another already-due timer.
+        if ran_timer {
+            match receive.try_recv() {
+                Ok(job) => return Some(job),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !run_timer(session, shared, clock) {
+            State::stop(shared);
+            return None;
+        }
+        ran_timer = true;
+    }
+}
+
+fn run_timer(session: &Session, shared: &Shared, clock: &Clock) -> bool {
+    // An independent callback has no submitting waiter to enforce a budget.
+    // Only arm the shared watchdog while actually running this JS task.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let watch = {
+        let mut state = shared.lock().unwrap();
+        let Ok(id) = state.ticket() else { return false };
+        let Ok(watch) = State::watch(shared, clock, id, deadline, |shared, id| {
+            shared.lock().unwrap().interrupt(id);
+        }) else {
+            return false;
+        };
+        state.active = Some((id, session.interrupt()));
+        watch
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_timer()));
+    let closed = {
+        let mut state = shared.lock().unwrap();
+        state.active = None;
+        session.reset();
+        state.pending.is_none()
+    };
+    drop(watch);
+    let message = match result {
+        Ok(Ok(())) => return !closed,
+        Ok(Err(TimerError::Terminated)) if closed => return false,
+        Ok(Err(TimerError::Terminated)) if Instant::now() >= deadline => "callback timed out",
+        Ok(Err(TimerError::Terminated)) => "JavaScript execution was terminated",
+        Ok(Err(TimerError::Failed(ref error))) => error,
+        Err(_) => return false,
+    };
+    let _ = writeln!(std::io::stderr().lock(), "pyv8c timer: {message}");
+    !closed
+}
+
 // Declared before the engine session: drop order ensures the signal follows
 // destruction of all V8 handles, even if the worker unwinds.
 struct Finished(Arc<Slot<()>>);
@@ -201,6 +293,7 @@ impl Owner {
             return Err("Cannot start a page from an owner callback".into());
         }
         let clock = Clock::get()?;
+        let timer_clock = clock.clone();
         let stopped = Slot::new();
         let signal = stopped.clone();
         let (send, receive) = mpsc::channel::<Job>();
@@ -234,7 +327,7 @@ impl Owner {
                 }
                 #[cfg(feature = "navigation")]
                 if let Err(error) = session
-                    .commit(blank_snapshot())
+                    .commit(blank_snapshot(), Duration::ZERO)
                     .and_then(|_| session.ready(2))
                 {
                     let _ = ready.send(Err(error));
@@ -243,7 +336,7 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for job in receive {
+                while let Some(job) = next_job(&receive, &session, &shared, &timer_clock) {
                     let trace_waiter = {
                         let mut state = shared.lock().unwrap();
                         if state.pending.is_none() {
@@ -280,10 +373,11 @@ impl Owner {
                                 session.diagnostics(reset).map_err(Error::Failed)
                             }
                             #[cfg(feature = "navigation")]
-                            Work::Commit(document, cancel) => crate::navigation::commit(
+                            Work::Commit(document, cancel, started) => crate::navigation::commit(
                                 &session,
                                 *document,
                                 &cancel,
+                                started,
                                 job.deadline.unwrap(),
                                 || {
                                     State::committed(&shared);
@@ -291,7 +385,9 @@ impl Owner {
                             ),
                             #[cfg(feature = "navigation")]
                             Work::Replace => {
-                                session.commit(blank_snapshot()).map_err(Error::Failed)?;
+                                session
+                                    .commit(blank_snapshot(), Duration::ZERO)
+                                    .map_err(Error::Failed)?;
                                 let old = shared.lock().unwrap().cancel_navigation();
                                 if let Some(old) = old {
                                     old.slot.complete(Err(Error::Closed));
@@ -449,6 +545,7 @@ impl Owner {
         url: String,
         deadline: Instant,
     ) -> Result<Operation, Error> {
+        let started = Instant::now();
         let cancel = Cancel::new();
         let mut state = self.state.lock().unwrap();
         let op = self.reserve(&mut state, Some(deadline))?;
@@ -477,7 +574,7 @@ impl Owner {
                 Ok(document) => {
                     let job = Job {
                         id,
-                        work: Work::Commit(Box::new(document), token),
+                        work: Work::Commit(Box::new(document), token, started),
                         deadline: Some(deadline),
                     };
                     if state
@@ -538,21 +635,13 @@ impl Owner {
     }
     fn reserve(&self, state: &mut State, deadline: Option<Instant>) -> Result<Operation, Error> {
         let id = state.ticket()?;
-        let timer = if let Some(end) = deadline {
-            let weak = Arc::downgrade(&self.state);
-            let key = (end, weak.as_ptr() as usize, id);
-            Some(
-                self.clock
-                    .watch(key, move || {
-                        if let Some(shared) = weak.upgrade() {
-                            State::abort(&shared, id, Error::Timeout);
-                        }
-                    })
-                    .ok_or(Error::Closed)?,
-            )
-        } else {
-            None
-        };
+        let timer = deadline
+            .map(|end| {
+                State::watch(&self.state, &self.clock, id, end, |shared, id| {
+                    State::abort(shared, id, Error::Timeout)
+                })
+            })
+            .transpose()?;
         let slot = Slot::new();
         state.jobs.insert(
             id,

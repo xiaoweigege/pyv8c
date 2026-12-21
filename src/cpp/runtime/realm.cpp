@@ -54,9 +54,11 @@ Realm::Realm(Agent& agent, const Installer& install) : agent_(agent) {
   auto* vm = agent_.isolate();
   v8::Isolate::Scope entered(vm);
   v8::HandleScope handles(vm);
-  auto context = install(vm, agent_.queue());
+  const auto [context, id, retire] = install(vm, agent_.queue());
   if (context.IsEmpty() || context->GetMicrotaskQueue() != agent_.queue())
     throw std::runtime_error("Realm installation failed");
+  id_ = id;
+  retire_ = retire;
   context_.Reset(vm, context);
 }
 
@@ -64,7 +66,9 @@ Realm::~Realm() {
   auto* vm = agent_.isolate();
   v8::Isolate::Scope entered(vm);
   v8::HandleScope handles(vm);
-  context()->DetachGlobal();
+  const auto ctx = context();
+  if (retire_) retire_(ctx);
+  ctx->DetachGlobal();
   context_.Reset();
 }
 

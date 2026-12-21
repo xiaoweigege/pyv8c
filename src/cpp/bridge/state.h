@@ -18,8 +18,8 @@ struct State {
   // Isolate-local templates only. Contexts own all JS constructors and prototypes.
   std::vector<v8::Global<v8::FunctionTemplate>> templates;
   Session* session;
-  static constexpr int kState = 1, kBrands = 2, kSingletonCount = 3;
-  v8::Local<v8::Context> Install(v8::MicrotaskQueue*);
+  static constexpr int kState = 1, kBrands = 2, kSingletonCount = 4;
+  v8::Local<v8::Context> Install(v8::MicrotaskQueue*, Id realm);
   v8::Local<v8::String> Text(Id offset) const {
     return v8::String::NewFromUtf8(vm, view.strings + offset, v8::NewStringType::kInternalized)
         .ToLocalChecked();
@@ -43,6 +43,10 @@ struct State {
   Id trace_depth = 0;
   Id generation = 0;
   int RealmKey() const { return kBrands + 2 * view.count + kSingletonCount; }
+  Id RealmId(v8::Local<v8::Context> ctx) const {
+    return ctx->GetEmbedderData(RealmKey()).As<v8::Uint32>()->Value();
+  }
+  int TimerKey() const { return RealmKey() + 2; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
   struct Override {

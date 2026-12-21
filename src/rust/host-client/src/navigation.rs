@@ -7,6 +7,7 @@ pub fn commit(
     session: &Session,
     doc: Document,
     cancel: &Cancel,
+    started: Instant,
     deadline: Instant,
     committed: impl FnOnce(),
 ) -> Result<String, Error> {
@@ -28,7 +29,9 @@ pub fn commit(
     current()?;
     let snapshot = doc.snapshot();
     current()?;
-    session.commit(&snapshot).map_err(Error::Failed)?;
+    session
+        .commit(&snapshot, started.elapsed())
+        .map_err(Error::Failed)?;
     committed();
     step(&|| session.ready(0))?;
     for script in doc.scripts.iter().filter(|s| !s.defer) {

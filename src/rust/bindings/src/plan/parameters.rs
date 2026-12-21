@@ -129,6 +129,7 @@ impl Builder<'_> {
                 slot.cache = match self.plan.name(slot.member) {
                     "navigator" => 1,
                     "screen" => 2,
+                    "performance" => 3,
                     _ => 0,
                 };
             }

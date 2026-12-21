@@ -319,8 +319,60 @@ def check_close():
                 raise AssertionError("Profile close missed a racing page")
 
 
+def check_timers():
+    with Browser() as browser:
+        profile = browser.new_profile()
+        tick = threading.Event()
+        calls = []
+
+        @profile.web_api_overrides.method("Document", "hasFocus")
+        def notify():
+            calls.append(1)
+            tick.set()
+            return True
+
+        page = profile.new_page()
+        origin = float(
+            page.evaluate("""
+            const p = performance;
+            setInterval(() => document.hasFocus(), 2);
+            p.timeOrigin
+        """)
+        )
+        assert tick.wait(3)  # No evaluate loop to drive the owner.
+        assert page.replace_document() == 2
+        before = len(calls)
+        tick.clear()
+        assert float(page.evaluate("performance.timeOrigin")) > origin
+        page.evaluate("""
+            const order = [];
+            const id = setInterval(() => {
+                order.push("timer");
+                Promise.resolve().then(() => {
+                    order.push("promise");
+                    clearTimeout(id);
+                    queueMicrotask(() => order.push("micro"));
+                });
+            }, 0);
+            setTimeout(() => document.hasFocus(), 25);
+        """)
+        assert tick.wait(3)
+        assert page.evaluate("order.join()") == "timer,promise,micro"
+        assert len(calls) == before + 1  # No old interval or extra tick.
+        tick.clear()
+        page.evaluate("""
+            setTimeout(() => document.hasFocus(), 2 ** 30);
+            setTimeout(() => { document.hasFocus(); while (true) {} }, 0);
+        """)
+        assert tick.wait(3)
+        page.close()  # Interrupt the active callback and drop the far deadline.
+        assert profile.new_page().evaluate("1 + 1") == "2"
+        assert len(calls) == before + 2
+
+
 def check_navigation():
     started = threading.Event()
+    redirect = threading.Event()
     finish = threading.Event()
     requests = []
 
@@ -333,6 +385,9 @@ def check_navigation():
                 (self.path, self.headers.get("Cookie"), self.headers.get("Accept-Language"))
             )
             if self.path == "/start":
+                started.set()
+                if not redirect.wait(5):
+                    return
                 self.send_response(302)
                 self.send_header("Location", "/page")
                 self.send_header("Set-Cookie", "seen=1; Path=/")
@@ -371,7 +426,14 @@ def check_navigation():
         base = f"http://127.0.0.1:{server.server_port}"
         try:
             with Browser(environment={"locale": {"language": "fr"}}) as browser:
-                page = browser.new_page()
+                profile = browser.new_profile()
+
+                @profile.web_api_overrides.method("Document", "hasFocus")
+                def resume_navigation():
+                    redirect.set()
+                    return True
+
+                page = profile.new_page()
                 assert (
                     page.evaluate("""(() => {
                   const node = document.createElement('p'), live = document.body.children;
@@ -386,7 +448,14 @@ def check_navigation():
                 })()""")
                     == "true"
                 )
-                assert page.goto(base + "/start") == base + "/page"
+                # The old document stays active until commit. Its timer releases
+                # the redirect, so the next time origin must include that delay.
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    pending = workers.submit(page.goto, base + "/start", 6)
+                    assert started.wait(3)
+                    page.evaluate("setTimeout(() => document.hasFocus(), 30)")
+                    assert pending.result(timeout=5) == base + "/page"
+                assert float(page.evaluate("performance.now()")) >= 29
                 assert (
                     page.evaluate(
                         "typeof old === 'undefined' && !document.querySelector('#old-node')"
@@ -418,6 +487,7 @@ def check_navigation():
                         else:
                             raise AssertionError("Pending navigation reported success")
         finally:
+            redirect.set()
             finish.set()
             server.shutdown()
             thread.join()
@@ -494,5 +564,6 @@ if __name__ == "__main__":
         check_callbacks()
         check_requests()
         check_navigation()
+        check_timers()
     asyncio.run(check_async())
     print(sys.version, "GIL", sys._is_gil_enabled(), "OK")

@@ -86,7 +86,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e520005U; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520006U; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -163,6 +163,19 @@ std::int32_t nr_engine_trace(EngineSession *session, const char *command,
   return session->bindings.Trace({command, size}, sink, data) ? 0 : 1;
 }
 
+std::uint64_t nr_engine_timer_wait(EngineSession *session) noexcept {
+  return session && session->realm ? session->bindings.TimerWait(*session->realm) : UINT64_MAX;
+}
+std::int32_t nr_engine_timer_run(EngineSession *session, Sink sink, void *data) noexcept {
+  if (!session || !session->realm || !sink)
+    return 1;
+  return Invoke(sink, data, [&] {
+    const auto result = session->bindings.RunTimer(*session->realm);
+    if (result.status == pyv8c::Result::Exception)
+      sink(data, result.text.data(), result.text.size());
+    return static_cast<int>(result.status);
+  });
+}
 #ifdef PYV8C_NAVIGATION
 std::int32_t nr_engine_script(EngineSession *session, const char *source,
                               std::size_t size, const char *filename,
@@ -181,13 +194,13 @@ std::int32_t nr_engine_script(EngineSession *session, const char *source,
   });
 }
 std::int32_t nr_engine_commit(EngineSession *session, const char *snapshot,
-                              std::size_t size, Sink sink,
+                              std::size_t size, std::uint64_t elapsed_ns, Sink sink,
                               void *data) noexcept {
   if (!session || !snapshot || !sink)
     return 1;
   return Invoke(sink, data, [&] {
     auto replacement = std::make_unique<pyv8c::Realm>(
-        session->agent, session->bindings.installer());
+        session->agent, session->bindings.installer(elapsed_ns));
     {
       v8::Isolate::Scope entered(session->vm);
       v8::HandleScope handles(session->vm);
