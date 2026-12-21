@@ -1,6 +1,6 @@
 //! Adapter for explicitly registered Python transports. No Python objects cross
 //! into the request data or V8; Rust owns both snapshots and cancellation.
-use crate::NativeError;
+use crate::{CallbackId, NativeError};
 use pyo3::prelude::*;
 use pyv8c_core::{Hook, HttpError, Request, Response, Session};
 use std::{cell::Cell, sync::Arc};
@@ -13,8 +13,9 @@ pub fn in_hook() -> bool {
     INVOKING.get()
 }
 
-fn hook(callback: Py<PyAny>) -> Hook {
-    Arc::new(move |request| {
+fn hook(callback: Py<PyAny>) -> PyResult<Hook> {
+    let id = CallbackId::register(callback)?;
+    Ok(Arc::new(move |request| {
         struct Guard;
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -23,14 +24,14 @@ fn hook(callback: Py<PyAny>) -> Hook {
         }
         INVOKING.set(true);
         let _guard = Guard;
-        Python::try_attach(|py| -> PyResult<Option<Response>> {
+        id.invoke(|callback| {
             let args = (
                 &request.url,
                 &request.method,
                 &request.headers,
                 request.body.as_slice(),
             );
-            let result: Option<Output> = callback.call1(py, args)?.extract(py)?;
+            let result: Option<Output> = callback.call1(args)?.extract()?;
             Ok(result.map(|(status, body, headers, url)| Response {
                 status,
                 body,
@@ -38,9 +39,8 @@ fn hook(callback: Py<PyAny>) -> Hook {
                 url,
             }))
         })
-        .ok_or_else(|| HttpError::msg("Python interpreter is closing"))?
-        .map_err(|e| HttpError::msg(e.to_string()))
-    })
+        .map_err(HttpError::msg)
+    }))
 }
 
 #[pyclass(frozen)]
@@ -58,8 +58,10 @@ impl Network {
         loader: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let env = env.0.clone();
+        let interceptor = interceptor.map(hook).transpose()?;
+        let loader = loader.map(hook).transpose()?;
         let transport = py
-            .detach(move || Session::with_hooks(env, interceptor.map(hook), loader.map(hook)))
+            .detach(move || Session::with_hooks(env, interceptor, loader))
             .map_err(|e| NativeError::new_err(e.to_string()))?;
         Ok(Self { transport })
     }

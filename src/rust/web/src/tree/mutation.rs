@@ -183,7 +183,11 @@ impl Tree {
                 Ok(Node(self.duplicate(
                     source,
                     document,
-                    matches!(args.last(), Some(Argument::Bool(true))),
+                    // importNode's boolean is deep, but its dictionary field is selfOnly.
+                    matches!(
+                        args.last(),
+                        Some(Argument::Bool(true) | Argument::BoolField(false))
+                    ),
                 )))
             }
             _ => unreachable!("unregistered tree mutation"),

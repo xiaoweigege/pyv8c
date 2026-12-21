@@ -338,6 +338,17 @@ def check_data_objects():
             [duplicate?.name, thrown === marker, reads, nested?.name, other.byteLength, kept[0]].join()
         """)
         assert failures == "DataCloneError,true,1,DataCloneError,0,42"
+        assert (
+            page.evaluate("""
+            const err = attempt({get a() { throw marker; }}, kept.buffer, other);
+            let later = false;
+            try {
+                new URLSearchParams([['short'], {[Symbol.iterator]() { throw marker; }}]);
+            } catch (e) { later = e === marker; }
+            err === marker && kept[0] === 42 && later
+        """)
+            == "true"
+        )
 
         # Snapshot just the view, mutate the source, then transfer its whole buffer.
         result = page.evaluate("""
@@ -349,7 +360,9 @@ def check_data_objects():
             const blob = new Blob([view]), file = new File([blob], 'euro', {lastModified:17});
             raw.set([65, 66, 67], 1);
             const copy = structuredClone({raw, view, blob, file, alias:file}, {transfer:[raw.buffer]});
-            copy.file.text().then(text => globalThis.fileText = text);
+            const fileLog = [];
+            copy.file.text().then(text => fileLog.push(text));
+            Promise.resolve().then(() => fileLog.push(1)).then(() => fileLog.push(2));
             [url.search, raw.byteLength, copy.raw.buffer === copy.view.buffer,
              new TextDecoder().decode(copy.view), copy.blob !== blob, copy.file !== file,
              Object.getPrototypeOf(copy.blob) === Blob.prototype,
@@ -357,7 +370,26 @@ def check_data_objects():
              copy.file.name, copy.file.lastModified].join()
         """)
         assert result == "?x=%E2%82%AC&x=a+b,0,true,ABC,true,true,true,true,true,euro,17"
-        assert page.evaluate("fileText") == "€"
+        assert page.evaluate("fileLog.join()") == "1,2,€"
+
+        profile = browser.new_profile()
+        profile.web_api_overrides.method("Blob", "text", lambda: "override")
+
+        @profile.web_api_overrides.method("Blob", "bytes")
+        def reject():
+            raise ValueError("rejection")
+
+        page = profile.new_page()
+        assert (
+            page.evaluate("""
+            const value = new Blob().text();
+            value instanceof Promise && !!value.then(v => globalThis.resolved = v)
+        """)
+            == "true"
+        )
+        assert page.evaluate("resolved") == "override"
+        page.evaluate("new Blob().bytes().catch(e => globalThis.rejected = e.message)")
+        assert "rejection" in page.evaluate("rejected")
 
 
 def check_dom_events():
@@ -421,6 +453,7 @@ def check_dom_events():
                 const waiting = new MutationObserver(() => old.hasFocus());
                 waiting.observe(old.body, {attributes:true});
                 old.body.setAttribute('id', 'changed');
+                new Blob(['stale']).text().then(() => old.hasFocus());
                 old.title;
                 while (true) {}
             """)
@@ -516,7 +549,11 @@ def check_navigation():
                 body = b"""<title>Result</title><script>
                     window.trace=[document.readyState];
                     document.addEventListener('readystatechange',()=>trace.push(document.readyState));
-                    document.addEventListener('DOMContentLoaded',()=>trace.push('dcl'));
+                    document.addEventListener('DOMContentLoaded',()=>{
+                        trace.push('dcl');
+                        Promise.resolve().then(()=>trace.push('between'));
+                    });
+                    document.addEventListener('DOMContentLoaded',()=>trace.push('next'));
                     window.addEventListener('load',()=>trace.push('load'));
                     Promise.resolve().then(()=>trace.push('micro'));
                     ({toString(){trace.push('coerced')}})
@@ -580,7 +617,9 @@ def check_navigation():
                 assert page.evaluate("document.title") == "Result"
                 assert page.evaluate("document.cookie") == "seen=1"
                 order = page.evaluate("trace.join()")
-                assert order == "loading,micro,inline,interactive,defer,dcl,complete,load", order
+                assert order == (
+                    "loading,micro,inline,interactive,defer,dcl,between,next,complete,load"
+                ), order
                 assert requests[1:] == [
                     ("/page", "seen=1", "fr"),
                     ("/external.js", "seen=1", "fr"),

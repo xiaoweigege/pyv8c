@@ -1,8 +1,8 @@
+#include "bridge/data.h"
 #include "bridge/effects.h"
 #include "bridge/observers.h"
 #include "bridge/state.h"
 #include <effects.h>
-#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -70,22 +70,59 @@ bool Release(Local<Context> ctx, Local<Map> map, Local<Value> callback, Local<Va
   return map->Delete(ctx, id).FromMaybe(false) && map->Delete(ctx, callback).FromMaybe(false);
 }
 
-bool Options(Local<Context> ctx, Local<Value> value, const EffectSpec& spec, Id& bits) {
+// Consume an IDL sequence once, including non-array iterables. Length-prefix
+// each DOMString so neither an empty filter nor embedded NULs lose information.
+bool ReadStrings(Local<Context> ctx, Local<Value> value, std::vector<std::uint16_t>& text) {
   auto* vm = v8::Isolate::GetCurrent();
-  if (value->IsNullOrUndefined()) return true;
-  if (!value->IsObject()) {
+  return Each(ctx, value, [&](Local<Value> element) {
+    Local<String> name;
+    if (!element->ToString(ctx).ToLocal(&name)) return false;
+    auto length = static_cast<Id>(name->Length());
+    text.push_back(static_cast<std::uint16_t>(length));
+    text.push_back(static_cast<std::uint16_t>(length >> 16));
+    auto start = text.size();
+    text.resize(start + length);
+    if (length) name->Write(vm, 0, length, text.data() + start);
+    return true;
+  });
+}
+
+bool Options(State& state, Local<Value> value, const Slot& spec, EffectArgs& args,
+             std::vector<std::uint16_t>& text, Local<Value>& retained) {
+  auto* vm = state.vm;
+  const auto ctx = vm->GetCurrentContext();
+  if (!value->IsNullOrUndefined() && !value->IsObject()) {
     if (spec.input == ShapeIn::CallbackOptions) {
-      bits = value->BooleanValue(vm);
+      args.bits = value->BooleanValue(vm);
       return true;
     }
     TypeError(vm, "Expected a dictionary");
     return false;
   }
   Id mask = 1;
-  for (const char* field = spec.options; *field; field += std::strlen(field) + 1) {
-    Local<Value> flag;
-    if (!value.As<Object>()->Get(ctx, StringKey(vm, field)).ToLocal(&flag)) return false;
-    if (flag->BooleanValue(vm)) bits |= mask;
+  for (const auto& field : std::span(state.view.parameters + spec.first, spec.count)) {
+    Local<Value> item = v8::Undefined(vm);
+    if (value->IsObject() && !value.As<Object>()->Get(ctx, state.Text(field.name)).ToLocal(&item)) return false;
+    if (field.kind == Parameter::AnyNull) {
+      retained = item->IsUndefined() ? Local<Value>(v8::Null(vm)) : item;
+    } else if (!item->IsUndefined()) {
+      args.present |= mask;
+      switch (field.kind) {
+        case Parameter::Boolean:
+          if (item->BooleanValue(vm)) args.bits |= mask;
+          break;
+        case Parameter::Sequence:
+          if (!ReadStrings(ctx, item, text)) return false;
+          break;
+        case Parameter::Native:
+          if (!item->IsObject() || !bindings_is_native(state.session, state.Unwrap(item.As<Object>()), field.reserved_field)) {
+            TypeError(vm, "Invalid dictionary member type");
+            return false;
+          }
+          break;
+        default: throw std::logic_error("Invalid callback option");
+      }
+    }
     mask <<= 1;
   }
   return true;
@@ -102,8 +139,21 @@ struct ActiveCall {
   }
 };
 
+void CallListener(v8::Isolate* vm, Local<Context> ctx, Local<Value> callback, Local<Object> current,
+                  Local<Object> argument) {
+  Local<Value> self = current;
+  if (!callback->IsFunction()) {
+    self = callback;
+    if (!self.As<Object>()->Get(ctx, StringKey(vm, "handleEvent")).ToLocal(&callback)) return;
+  }
+  if (!callback->IsFunction()) return TypeError(vm, "Expected a callable callback member");
+  Local<Value> argv[]{argument};
+  Local<Value> ignored;
+  if (!callback.As<v8::Function>()->Call(ctx, self, 1, argv).ToLocal(&ignored)) return;
+}
+
 void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, const EffectArgs& args,
-              bool& accepted) {
+              bool& accepted, bool top_level = false) {
   ActiveCall guard{state.session, args};
   auto* vm = state.vm;
   const auto ctx = vm->GetCurrentContext();
@@ -142,27 +192,22 @@ void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, cons
     if (step.release && !Release(ctx, map, callback, key)) return;
     v8::TryCatch errors(vm);
     errors.SetVerbose(true);
-    Local<Value> self = current;
-    if (!callback->IsFunction()) {
-      self = callback;
-      if (!self.As<Object>()->Get(ctx, StringKey(vm, "handleEvent")).ToLocal(&callback)) {
-        if (errors.HasTerminated()) return;
-        continue;
-      }
+    CallListener(vm, ctx, callback, current, argument);
+    // Rust selects callback boundaries. No new JS may run on a nested
+    // entry or during termination, even if an earlier listener threw.
+    if (step.checkpoint && top_level && !errors.HasTerminated() && !vm->IsExecutionTerminating()) {
+      if (errors.HasCaught()) errors.Reset();
+      ctx->GetMicrotaskQueue()->PerformCheckpoint(vm);
     }
-    if (!callback->IsFunction()) {
-      TypeError(vm, "Expected a callable callback member");
-      continue;
-    }
-    Local<Value> argv[]{argument};
-    Local<Value> ignored;
-    if (!callback.As<v8::Function>()->Call(ctx, self, 1, argv).ToLocal(&ignored) && errors.HasTerminated())
+    if (errors.HasTerminated()) {
+      errors.ReThrow();
       return;
+    }
   }
 }
 }  // namespace
 
-bool DispatchLifecycle(Local<Context> ctx, bool window, const char* name, bool bubbles) {
+bool DispatchLifecycle(Local<Context> ctx, bool window, const char* name, bool bubbles, bool top_level) {
   auto data = ctx->GetEmbedderData(State::kState);
   auto& state = *static_cast<State*>(data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
   auto target = window ? ctx->Global() : ctx->GetEmbedderData(State::kBrands + state.view.count).As<Object>();
@@ -174,7 +219,7 @@ bool DispatchLifecycle(Local<Context> ctx, bool window, const char* name, bool b
   auto event = state.Wrap(ctx, static_cast<Id>(output.length), args.argument);
   if (event.IsEmpty()) return false;
   bool accepted = false;
-  Dispatch(state, target, event, args, accepted);
+  Dispatch(state, target, event, args, accepted, top_level);
   return accepted && !state.vm->IsExecutionTerminating();
 }
 
@@ -185,8 +230,8 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
   const bool global = receiver == ctx->Global();
   EffectArgs args{};
   args.receiver = global ? GlobalId(state, ctx) : state.Unwrap(receiver);
-  EffectSpec spec{};
-  if (!bindings_effect_spec(state.session, slot, args.receiver, global, &spec))
+  const auto& spec = state.view.slots[slot];
+  if (!info.IsConstructCall() && !bindings_receiver(state.session, slot, args.receiver, global))
     return TypeError(vm, "Illegal invocation");
   if (static_cast<Id>(info.Length()) < spec.required) return TypeError(vm, "Missing argument");
   std::vector<std::uint16_t> text;
@@ -200,14 +245,20 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
   };
   Local<Map> callbacks;
   Local<Value> timer;
-  Local<Value> detail = v8::Null(vm);
+  Local<Value> retained;
   switch (spec.input) {
-    case ShapeIn::Boolean:
+    case ShapeIn::Flag:
       args.bits = info[0]->BooleanValue(vm);
       break;
-    case ShapeIn::Observer:
-    case ShapeIn::Watch:
-      if (!ReadObserver(state, info, spec, args, text)) return;
+    case ShapeIn::RealmFunction:
+      args.argument = state.RealmId(ctx);
+      if (!info[0]->IsFunction()) return TypeError(vm, "Expected a function");
+      break;
+    case ShapeIn::NodeOptions:
+      if (info[0]->IsObject()) args.argument = state.Unwrap(info[0].As<Object>());
+      if (!args.argument || !bindings_is_node(state.session, args.argument))
+        return TypeError(vm, "Expected a Node");
+      if (!Options(state, info[1], spec, args, text, retained)) return;
       break;
     case ShapeIn::Timer:
     case ShapeIn::TimerId: {
@@ -232,18 +283,14 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       args.argument = state.RealmId(ctx);
       break;
     }
-    case ShapeIn::CustomOptions:
     case ShapeIn::TextOptions:
     case ShapeIn::CallbackOptions: {
       if (!append(info[0])) return;
       const bool listener = spec.input == ShapeIn::CallbackOptions;
       if (listener && !info[1]->IsNullOrUndefined() && !info[1]->IsObject())
         return TypeError(vm, "Expected a listener object");
-      if (!Options(ctx, info[listener ? 2 : 1], spec, args.bits)) return;
-      if (spec.input == ShapeIn::CustomOptions && info[1]->IsObject()) {
-        if (!info[1].As<Object>()->Get(ctx, StringKey(vm, "detail")).ToLocal(&detail)) return;
-        if (detail->IsUndefined()) detail = v8::Null(vm);
-      }
+      if (!Options(state, info[listener ? 2 : 1], spec, args, text, retained)) return;
+      if (listener) args.present = 0;  // Callback presence is independent of option flags.
       // Option getters can reenter registration. Resolve identity last.
       if (listener && info[1]->IsObject()) {
         callbacks = Callbacks(ctx, receiver);
@@ -280,7 +327,8 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
     case Effect::Text: {
       Local<String> result;
       if (output.length == 0) return info.GetReturnValue().SetEmptyString();
-      if (String::NewFromTwoByte(vm, output.text, v8::NewStringType::kNormal, static_cast<int>(output.length))
+      if (String::NewFromTwoByte(vm, static_cast<const std::uint16_t*>(output.data),
+                                v8::NewStringType::kNormal, static_cast<int>(output.length))
               .ToLocal(&result))
         info.GetReturnValue().Set(result);
       return;
@@ -292,7 +340,7 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       return ApplyObserver(state, info, output);
     case Effect::Bind:
       state.Bind(receiver, output.value, state.view.slots[slot].owner);
-      if (spec.input == ShapeIn::CustomOptions) receiver->SetInternalField(1, detail);
+      if (!retained.IsEmpty()) receiver->SetInternalField(1, retained);
       return;
     case Effect::Detail:
       return info.GetReturnValue().Set(receiver->GetInternalField(1).As<Value>());
@@ -340,7 +388,7 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       auto table = value->IsMap() ? value.As<Map>() : Map::New(vm);
       const auto id = v8::Integer::NewFromUnsigned(vm, static_cast<Id>(output.value));
       if (output.kind == Effect::Cancel) {
-        // The current callback is already held by RunTimer's local scope.
+        // The current callback is already held by RunTask's local scope.
         if (table->Delete(ctx, id).IsNothing()) return;
         return;
       }

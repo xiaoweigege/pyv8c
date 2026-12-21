@@ -94,7 +94,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e520006U; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520007U; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -177,14 +177,14 @@ std::int32_t nr_engine_trace(EngineSession *session, const char *command,
   return session->bindings.Trace({command, size}, sink, data) ? 0 : 1;
 }
 
-std::uint64_t nr_engine_timer_wait(EngineSession *session) noexcept {
-  return session && session->realm ? session->bindings.TimerWait(*session->realm) : UINT64_MAX;
+std::uint64_t nr_engine_task_wait(EngineSession *session) noexcept {
+  return session && session->realm ? session->bindings.TaskWait(*session->realm) : UINT64_MAX;
 }
-std::int32_t nr_engine_timer_run(EngineSession *session, Sink sink, void *data) noexcept {
+std::int32_t nr_engine_task_run(EngineSession *session, Sink sink, void *data) noexcept {
   if (!session || !session->realm || !sink)
     return 1;
   return Invoke(sink, data, [&] {
-    const auto result = session->bindings.RunTimer(*session->realm);
+    const auto result = session->bindings.RunTask(*session->realm);
     if (result.status == pyv8c::Result::Exception)
       sink(data, result.text.data(), result.text.size());
     return session->Status(result.status);
@@ -248,13 +248,15 @@ std::int32_t nr_engine_event(EngineSession *session, bool window,
     v8::Isolate::Scope entered(session->vm);
     v8::HandleScope handles(session->vm);
     const auto context = session->Current().context();
+    const bool top_level = !session->vm->InContext();
     v8::Context::Scope scope(context);
     v8::TryCatch caught(session->vm);
     const bool ok =
-        pyv8c::bridge::DispatchLifecycle(context, window, name, bubbles);
+        pyv8c::bridge::DispatchLifecycle(context, window, name, bubbles, top_level);
     if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
       return session->Status(pyv8c::Result::Terminated);
-    context->GetMicrotaskQueue()->PerformCheckpoint(session->vm);
+    if (top_level)
+      context->GetMicrotaskQueue()->PerformCheckpoint(session->vm);
     if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
       return session->Status(pyv8c::Result::Terminated);
     return ok && !caught.HasCaught() ? 0 : 1;

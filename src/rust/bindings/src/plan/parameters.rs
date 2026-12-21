@@ -1,6 +1,6 @@
 //! Link only verified input shapes. A package cannot choose a native call
 //! target, change its arity or turn a string argument into an object handle.
-use super::{ABSENT, Action, Builder, Declaration, Definition, Optionality, Signature, Slot, Type};
+use super::{Action, Builder, Declaration, Definition, Optionality, Signature, Slot, Type};
 use anyhow::{Context, Result, ensure};
 use pyv8c_web::service::Param;
 
@@ -10,25 +10,37 @@ pub(crate) enum Conversion {
     Text,
     Boolean,
     Node,
-    BooleanField,
     NodeOrText,
     Index,
     NullToEmpty,
-    StringOptions,
-    InvertedBooleanOptions,
+    Number,
+    Sequence,
+    Record,
+    Dictionary,
+    Union,
+    Enumeration,
+    ArrayBuffer,
+    View,
+    Native,
+    WriteBack,
+    Callable,
+    Serialize,
+    Object,
+    AnyNull,
 }
 
 #[repr(C)]
 pub(crate) struct Parameter {
     pub kind: Conversion,
-    flags: u32,
-    name: u32,
-    reserved_field: u32,
+    pub(super) flags: u32,
+    pub(super) name: u32,
+    pub(super) reserved_field: u32,
 }
 const _: () = assert!(size_of::<Parameter>() == 16);
-const OPTIONAL: u32 = 1;
+pub(super) const OPTIONAL: u32 = 1;
 const NULLABLE: u32 = 2;
 const VARIADIC: u32 = 4;
+const SKIP_NULL: u32 = 8;
 impl Parameter {
     pub fn optional(&self) -> bool {
         self.flags & OPTIONAL != 0
@@ -41,7 +53,7 @@ impl Parameter {
     }
 }
 
-fn named(ty: &Type, name: &str) -> bool {
+pub(super) fn named(ty: &Type, name: &str) -> bool {
     ty.kind == "named" && ty.name.as_deref() == Some(name) && ty.annotations.is_empty()
 }
 
@@ -148,7 +160,8 @@ impl Builder<'_> {
                     "incompatible setter"
                 );
                 // A missing setter value is converted as JS undefined.
-                self.parameter(params[0])?;
+                let value = self.parameter(params[0])?;
+                self.plan.parameters.push(value);
                 return Ok(());
             }
             &item.overloads
@@ -174,6 +187,9 @@ impl Builder<'_> {
         {
             slot.cache = 3; // constructor requires the current document
         }
+        // Build dictionary and union children first, then append one contiguous
+        // run of top-level parameters. Slot.count excludes all child nodes.
+        let mut arguments = Vec::with_capacity(params.len());
         for (i, &param) in params.iter().enumerate() {
             let default = signature.arguments[i].default.as_deref();
             let valid = match param {
@@ -188,95 +204,130 @@ impl Builder<'_> {
                 _ => default.is_none(),
             };
             ensure!(valid, "incompatible service default");
-            if param == Param::ImportOptions && named(&signature.arguments[i].ty, "boolean") {
-                self.parameter(Param::DefaultFalse)?;
-            } else {
-                self.parameter(param)?;
-            }
+            let param =
+                if param == Param::ImportOptions && named(&signature.arguments[i].ty, "boolean") {
+                    Param::DefaultFalse
+                } else {
+                    param
+                };
+            arguments.push(self.parameter(param)?);
         }
+        slot.first = self.plan.parameters.len().try_into()?;
+        self.plan.parameters.extend(arguments);
         Ok(())
     }
 
-    fn parameter(&mut self, param: Param) -> Result<()> {
+    fn parameter(&mut self, param: Param) -> Result<Parameter> {
         use Conversion::*;
-        let mut name = ABSENT;
-        let mut reserved_field = ABSENT;
-        let (kind, flags) =
-            match param {
-                Param::String => (Text, 0),
-                Param::Index => (Index, 0),
-                Param::Boolean => (Boolean, 0),
-                Param::NullToEmpty => (NullToEmpty, 0),
-                Param::DefaultFalse => (Boolean, OPTIONAL),
-                Param::OptionalText => (Text, OPTIONAL),
-                Param::CreationOptions | Param::ImportOptions => {
-                    let (dictionary, field, conversion) = if param == Param::CreationOptions {
-                        ("ElementCreationOptions", "is", StringOptions)
-                    } else {
-                        ("ImportNodeOptions", "selfOnly", InvertedBooleanOptions)
-                    };
-                    let dict = self
-                        .package
-                        .dictionary(dictionary)
-                        .context("missing node options")?;
-                    let member = dict
-                        .members
-                        .iter()
-                        .find(|m| m.name == field)
-                        .context("missing node option")?;
-                    ensure!(
-                        !member.required
-                            && named(
-                                &member.ty,
-                                if conversion == StringOptions {
-                                    "DOMString"
-                                } else {
-                                    "boolean"
-                                }
-                            ),
-                        "incompatible node option"
-                    );
-                    if dict.members.iter().any(|m| {
-                        m.name == "customElementRegistry" && m.extended_attributes.is_empty()
-                    }) {
-                        reserved_field = self.offset("customElementRegistry")?;
-                    }
-                    name = self.offset(field)?;
-                    (conversion, OPTIONAL)
-                }
-                Param::NullableString => (Text, NULLABLE),
-                Param::OptionalString(_) => (Text, OPTIONAL),
-                Param::OptionalBool => (Boolean, OPTIONAL),
-                Param::Node => (Node, 0),
-                Param::NullableNode => (Node, NULLABLE),
-                Param::NodesOrStrings => (NodeOrText, VARIADIC),
-                Param::BoolOptions { dictionary, field } => {
-                    let dict = self
-                        .package
-                        .dictionary(dictionary)
-                        .context("missing options")?;
-                    let [member] = dict.members.as_slice() else {
-                        anyhow::bail!("expected one option")
-                    };
-                    ensure!(
-                        dict.parent.is_none()
-                            && member.name == field
-                            && !member.required
-                            && member.default.as_deref() == Some("false")
-                            && named(&member.ty, "boolean"),
-                        "unsupported options"
-                    );
-                    name = self.offset(&member.name)?;
-                    (BooleanField, 0)
-                }
-            };
-        self.plan.parameters.push(Parameter {
-            kind,
+        let (kind, flags) = match param {
+            Param::String => (Text, 0),
+            Param::Index => (Index, 0),
+            Param::Boolean => (Boolean, 0),
+            Param::NullToEmpty => (NullToEmpty, 0),
+            Param::DefaultFalse | Param::OptionalBool => (Boolean, OPTIONAL),
+            Param::OptionalText | Param::OptionalString(_) => (Text, OPTIONAL),
+            Param::NullableString => (Text, NULLABLE),
+            Param::Node => (Node, 0),
+            Param::NullableNode => (Node, NULLABLE),
+            Param::NodesOrStrings => (NodeOrText, VARIADIC),
+            Param::CreationOptions => {
+                return self.options("ElementCreationOptions", "is", Some(Text));
+            }
+            Param::ImportOptions => {
+                return self.options("ImportNodeOptions", "selfOnly", Some(Boolean));
+            }
+            Param::BoolOptions { dictionary, field } => {
+                return self.options(dictionary, field, None);
+            }
+        };
+        Ok(Parameter {
             flags,
-            name,
-            reserved_field,
+            ..Parameter::leaf(kind)
+        })
+    }
+
+    // These DOM calls consume one scalar field. Validate the entire dictionary,
+    // including optional interface fields whose getters can run script first.
+    fn options(
+        &mut self,
+        dictionary: &str,
+        field: &str,
+        scalar: Option<Conversion>,
+    ) -> Result<Parameter> {
+        use Conversion::*;
+        let dict = self
+            .package
+            .dictionary(dictionary)
+            .context("missing DOM options")?;
+        ensure!(dict.parent.is_none(), "unexpected DOM dictionary parent");
+        let registry = "customElementRegistry";
+        let mut fields = Vec::new();
+        if let Some(member) = dict.members.iter().find(|m| m.name == registry) {
+            let nullable = member.ty.kind == "nullable";
+            let ty = if nullable {
+                member
+                    .ty
+                    .inner
+                    .as_deref()
+                    .context("missing nullable type")?
+            } else {
+                &member.ty
+            };
+            ensure!(
+                scalar.is_some()
+                    && !member.required
+                    && member.default.is_none()
+                    && named(ty, "CustomElementRegistry")
+                    && (member.extended_attributes.is_empty()
+                        || member.extended_attributes
+                            == ["RuntimeEnabled=ScopedCustomElementRegistry"]),
+                "incompatible registry option"
+            );
+            // Gated in 145. A disabled field must not even trigger a getter.
+            if member.extended_attributes.is_empty() {
+                fields.push(Parameter {
+                    kind: Native,
+                    flags: OPTIONAL | if nullable { NULLABLE } else { 0 },
+                    name: self.offset(registry)?,
+                    reserved_field: self.offset("CustomElementRegistry")?,
+                });
+            }
+        }
+        let member = dict
+            .members
+            .iter()
+            .find(|m| m.name == field)
+            .context("missing DOM field")?;
+        let kind = scalar.unwrap_or(Boolean);
+        let (expected, default, flags) = if kind == Text {
+            // A null legacy 'is' option does not request a customized built-in.
+            ("DOMString", None, OPTIONAL | SKIP_NULL)
+        } else {
+            ("boolean", Some("false"), OPTIONAL)
+        };
+        ensure!(
+            dict.members
+                .iter()
+                .all(|m| m.name == field || m.name == registry)
+                && !member.required
+                && member.extended_attributes.is_empty()
+                && member.default.as_deref() == default
+                && named(&member.ty, expected),
+            "incompatible DOM option"
+        );
+        fields.push(Parameter {
+            name: self.offset(field)?,
+            flags,
+            ..Parameter::leaf(kind)
         });
-        Ok(())
+        let options = self.composite(Dictionary, fields)?;
+        if let Some(kind) = scalar {
+            let mut either = self.composite(Union, vec![Parameter::leaf(kind), options])?;
+            either.flags |= OPTIONAL;
+            Ok(either)
+        } else {
+            Ok(options)
+        }
     }
 }
 

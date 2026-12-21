@@ -1,6 +1,6 @@
 //! Typed pending results. Completion posts only a wake-up to the asyncio loop;
 //! Python constructs the returned objects on the waiting thread.
-use crate::{guard, operation_error};
+use crate::{CallbackId, guard, operation_error};
 use pyo3::{IntoPyObjectExt, exceptions::PyValueError, prelude::*};
 use pyv8c_host_client::Operation;
 use std::time::Duration;
@@ -49,11 +49,14 @@ impl Pending {
 
     fn subscribe(&self, notify: Py<PyAny>) -> PyResult<()> {
         guard()?;
+        let id = CallbackId::register(notify)?;
         let wake = move || {
-            Python::try_attach(|py| {
-                if let Err(error) = notify.call0(py) {
-                    error.write_unraisable(py, Some(notify.bind(py)));
+            // No Python listener remains to wake once the interpreter closes.
+            let _ = id.invoke(|notify| {
+                if let Err(error) = notify.call0() {
+                    error.write_unraisable(notify.py(), Some(notify));
                 }
+                Ok(())
             });
         };
         match &self.0 {

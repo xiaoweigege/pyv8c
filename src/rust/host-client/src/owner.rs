@@ -2,7 +2,7 @@
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
 use crate::{
     Override,
-    engine::{Interrupt, Session, TimerError},
+    engine::{Interrupt, Session, TaskError},
     in_callback,
     operation::{Operation, Slot},
     platform::{Clock, Watch},
@@ -195,17 +195,17 @@ impl State {
     }
 }
 
-// Timers are local to this thread. New host work and shutdown wake the
-// existing channel; no helper thread posts timer jobs or stale wakeups.
+// Engine tasks are local to this thread. New host work and shutdown wake the
+// existing channel; no helper thread posts engine jobs or stale wakeups.
 fn next_job(
     receive: &mpsc::Receiver<Job>,
     session: &Session,
     shared: &Shared,
     clock: &Clock,
 ) -> Option<Job> {
-    let mut ran_timer = false;
+    let mut ran_task = false;
     loop {
-        let Some(delay) = session.timer_wait() else {
+        let Some(delay) = session.task_wait() else {
             return receive.recv().ok();
         };
         if !delay.is_zero() {
@@ -215,24 +215,24 @@ fn next_job(
                 Err(mpsc::RecvTimeoutError::Timeout) => continue, // Recheck the engine clock.
             }
         }
-        // After each host command a due timer gets first turn, then offer
-        // the channel a turn before selecting another already-due timer.
-        if ran_timer {
+        // After each host command a ready task gets first turn, then offer
+        // the channel a turn before selecting another ready task.
+        if ran_task {
             match receive.try_recv() {
                 Ok(job) => return Some(job),
                 Err(mpsc::TryRecvError::Disconnected) => return None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !run_timer(session, shared, clock) {
+        if !run_task(session, shared, clock) {
             State::stop(shared);
             return None;
         }
-        ran_timer = true;
+        ran_task = true;
     }
 }
 
-fn run_timer(session: &Session, shared: &Shared, clock: &Clock) -> bool {
+fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
     // An independent callback has no submitting waiter to enforce a budget.
     // Only arm the shared watchdog while actually running this JS task.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -247,7 +247,7 @@ fn run_timer(session: &Session, shared: &Shared, clock: &Clock) -> bool {
         state.active = Some((id, session.interrupt()));
         watch
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_timer()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_task()));
     let closed = {
         let mut state = shared.lock().unwrap();
         state.active = None;
@@ -257,13 +257,13 @@ fn run_timer(session: &Session, shared: &Shared, clock: &Clock) -> bool {
     drop(watch);
     let message = match result {
         Ok(Ok(())) => return !closed,
-        Ok(Err(TimerError::Terminated)) if closed => return false,
-        Ok(Err(TimerError::Terminated)) if Instant::now() >= deadline => "callback timed out",
-        Ok(Err(TimerError::Terminated)) => "JavaScript execution was terminated",
-        Ok(Err(TimerError::Failed(ref error))) => error,
+        Ok(Err(TaskError::Terminated)) if closed => return false,
+        Ok(Err(TaskError::Terminated)) if Instant::now() >= deadline => "callback timed out",
+        Ok(Err(TaskError::Terminated)) => "JavaScript execution was terminated",
+        Ok(Err(TaskError::Failed(ref error))) => error,
         Err(_) => return false,
     };
-    let _ = writeln!(std::io::stderr().lock(), "pyv8c timer: {message}");
+    let _ = writeln!(std::io::stderr().lock(), "pyv8c task: {message}");
     !closed
 }
 
@@ -293,7 +293,7 @@ impl Owner {
             return Err("Cannot start a page from an owner callback".into());
         }
         let clock = Clock::get()?;
-        let timer_clock = clock.clone();
+        let task_clock = clock.clone();
         let stopped = Slot::new();
         let signal = stopped.clone();
         let (send, receive) = mpsc::channel::<Job>();
@@ -336,7 +336,7 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = next_job(&receive, &session, &shared, &timer_clock) {
+                while let Some(job) = next_job(&receive, &session, &shared, &task_clock) {
                     let trace_waiter = {
                         let mut state = shared.lock().unwrap();
                         if state.pending.is_none() {

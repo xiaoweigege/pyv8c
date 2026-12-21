@@ -216,6 +216,7 @@ struct Installation {
     Context::Scope scope(ctx);
     // State and templates survive navigation. These identifiers belong to the Context.
     // Set the highest slot first to grow the embedder array only once.
+    ctx->SetEmbedderData(state.ResolverKey(), Undefined(vm));
     ctx->SetEmbedderData(state.ObserverKey(), Undefined(vm));
     ctx->SetEmbedderData(state.TimerKey(), Undefined(vm));
     ctx->SetEmbedderData(state.RealmKey() + 1, Integer::NewFromUnsigned(vm, state.generation + 1));

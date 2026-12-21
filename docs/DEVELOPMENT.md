@@ -1,5 +1,7 @@
 # 开发规范
 
+> 先读 [AGENTS.md](../AGENTS.md)。新增普通成员若需要改 C++ 或 ABI，先说明缺少哪种通用 V8 能力、由谁拥有状态、何时释放。不能把方法名改成专用枚举绕过边界。
+
 本文件用于约束新增功能，使实现继续符合[当前架构](ARCHITECTURE.md)。如果需求似乎必须打破以下边界，先更新架构方案并说明所有权变化，再开始改功能代码。
 
 ## 新增 Web API 的步骤
@@ -33,13 +35,20 @@
 
 先运行受影响的定向测试，再扩大范围。日常增量路径复用已有 build 目录：
 
-    pwsh -NoProfile -File tools/verify-incremental.ps1 -BuildDirectory build/runtime
+    pwsh -NoProfile -File tools/verify-incremental.ps1 -BuildDirectory build/runtime-ninja
 
 该脚本只构建绑定、Realm 及默认 Rust crate，不重建 V8、Engine SDK 或 wheel。涉及 C ABI、发布产物、依赖图、导航或跨语言生命周期时，使用完整 SDK 验收：
 
-    pwsh -NoProfile -File tools/verify.ps1 -BuildDirectory build/runtime -Repeat 1
+    pwsh -NoProfile -File tools/verify.ps1 -BuildDirectory build/runtime-ninja -Repeat 1
 
-Python API 修改需构建 wheel 并在 Python 3.15 与 3.15t 验证。正式 wheel 用一个 abi3t 扩展，并检查两个解释器实际加载相同文件；完整入口见根目录 build.ps1。Chrome 对照按 IDL 版本串行运行，必须使用对应版本的 Chrome 和同一份本地 fixture；对照反射结果不能代替行为测试。
+涉及 Python API 或跨语言调用时，改用下面的完整流程。第一步已包含 SDK 验收，无需再单独运行 verify.ps1。从本次构建的 staging.json 取 wheel，避免误用旧产物。每步成功后再运行下一步。
+
+    pwsh -NoProfile -File build.ps1 -BuildDirectory build/runtime-ninja -Repeat 1 -Wheel
+    $runtimeWheel = (Get-Content -Raw -Encoding utf8 build/runtime-ninja/staging.json | ConvertFrom-Json).wheel
+    build/visit315/Scripts/python.exe tools/verify_python.py --python build/visit315/Scripts/python.exe --python build/visit315t/Scripts/python.exe --wheel $runtimeWheel --output build/runtime-ninja/python-verification.json
+    build/visit315/Scripts/python.exe tools/audit_pyo3.py --build build/runtime-ninja --native build/runtime-ninja
+
+构建时运行 wheel 自检；verify_python.py 在两个干净环境运行公开 API 测试，audit_pyo3.py 核对两个解释器加载同一份扩展及 SDK、源码、资源的一致性。Chrome 对照按 IDL 版本串行运行，必须使用对应版本的 Chrome 和同一份本地 fixture；对照反射结果不能代替行为测试。
 
 修改 ABI 或 Rust/C++ 通用布局后运行：
 

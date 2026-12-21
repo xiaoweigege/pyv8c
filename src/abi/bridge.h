@@ -19,12 +19,21 @@ enum class Kind : Id {
   ObjectIntrinsic,
   Undefined
 };
-enum class Route : Id { Stub, Illegal, PromiseStub, Global, Native, Dictionary, Effect, Service, Data };
+enum class Route : Id { Stub, Illegal, Global, Native, Dictionary, Effect, Service, Data };
 enum class Shape : Id { Constructor, Callback, Namespace, Prototype };
+struct PropertyPolicy {
+  enum Flag : std::uint8_t {
+    ReadOnly = 1, DontEnum = 2, DontDelete = 4, CheckOwn = 8, CheckPrototype = 16,
+    AllKeys = 32, ThrowStrict = 64, SilentSuccess = 128
+  };
+  std::uint8_t actions[6];  // TraceProperty::Kind; zero means no interception.
+  explicit operator bool() const { return actions[0] != 0; }
+};
 struct Interface {
   Id name, parent, first, count, slot, flags, length, prototype_flags;
   Shape shape;
-  Id deferred, error_prototype, indexed;
+  Id deferred, error_prototype;
+  PropertyPolicy indexed, named;
 };
 struct Member {
   Id name;
@@ -32,15 +41,27 @@ struct Member {
   Kind kind;
   Id flags, length, slot, setter, value, unscopable;
 };
+enum class ShapeIn : std::uint16_t {
+  Empty, TextOptions, CallbackOptions, Wrapped, Function, Timer, TimerId, RealmFunction,
+  NodeOptions, Flag
+};
 struct Slot {
   Id owner, member;
   Route route;
   Id first, count, required, cache;
+  std::uint16_t returns_promise;
+  ShapeIn input;
 };
-// Immutable service conversions, in Web IDL argument order.
+// Immutable Web IDL conversions. Slot.first/count select a contiguous argument list.
+// Composite parameters point at their children via reserved_field and flags >> 16.
+// For leaves reserved_field may hold an interned default or interface name.
 struct Parameter {
-  enum Kind : Id { Text, Boolean, Node, BooleanField, NodeOrText, Index, NullToEmpty, StringOptions, InvertedBooleanOptions } kind;
-  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4 };
+  enum Kind : Id {
+    Text, Boolean, Node, NodeOrText, Index, NullToEmpty,
+    Number, Sequence, Record, Dictionary, Union, Enumeration, ArrayBuffer, View, Native,
+    WriteBack, Callable, Serialize, Object, AnyNull
+  } kind;
+  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16 };
   Id flags;
   Id name, reserved_field;
 };
@@ -70,11 +91,11 @@ struct Reply {
   const Field* fields;
   std::size_t count;
 };
-static_assert(sizeof(View) == 64 && sizeof(Interface) == 48 && sizeof(Member) == 36 && sizeof(Slot) == 28);
+static_assert(sizeof(View) == 64 && sizeof(Interface) == 56 && sizeof(Member) == 36 && sizeof(Slot) == 32 && offsetof(Slot, input) == 30);
 static_assert(sizeof(Parameter) == 16 && offsetof(View, parameters) == 48);
 static_assert(sizeof(Reply) == 40 && sizeof(Arg) == 16 && sizeof(Field) == 24);
 struct ServiceInput {
-  enum Tag : Id { Missing, Null, Text, Boolean, Node, Index } tag;
+  enum Tag : Id { Missing, Null, Text, Boolean, Node, Index, BooleanField, TextField } tag;
   Id size;
   std::uint64_t payload;
   const std::uint16_t* data;
@@ -114,6 +135,7 @@ void bindings_close(Session*) noexcept;
 Id bindings_override(const Session*, const char*, const char*, const char*, const char*) noexcept;
 bool bindings_receiver(const Session*, Id, std::uint64_t, bool) noexcept;
 bool bindings_is_node(const Session*, std::uint64_t handle) noexcept;
+bool bindings_is_native(const Session*, std::uint64_t, Id interface_name) noexcept;
 bool bindings_accepts(const Session*, Id slot, std::uint64_t object) noexcept;
 bool bindings_call(Session*, Id slot, std::uint64_t object, const double*, std::size_t, Reply*) noexcept;
 void bindings_release(Session*, std::uint64_t object) noexcept;

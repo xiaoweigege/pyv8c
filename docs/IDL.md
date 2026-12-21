@@ -27,7 +27,8 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
 - 普通 DOM 成员从 [Rust 签名](../src/rust/web/src/tree.rs) 出发，由[参数链接器](../src/rust/bindings/src/plan/parameters.rs)核对 IDL 类型、必选项、重载与默认值。未匹配或存在歧义就拒绝构建计划。已支持的类型见 [service.rs](../src/rust/web/src/service.rs)。
 - 调用时，[V8 适配器](../src/cpp/bridge/service.cpp)先验证接收者和最少实参，再按顺序读取参数。[Rust 会话](../src/rust/bindings/src/service.rs)解析句柄，调用领域实现。转换错误保留 JS 原异常，领域错误可返回 [DOMException](../src/rust/web/src/exception.rs)，由当前方法所属 Realm 包装并抛出。
 - 节点和集合通过统一对象句柄返回。`NodeList`、`HTMLCollection` 的特殊属性模式在链接时确定，V8 [索引与具名拦截器](../src/cpp/bridge/indexed.cpp)与深度 Trace 共用入口，[Rust 集合桥](../src/rust/bindings/src/service/indexed.rs)调用与 `item`、`namedItem` 相同的查询逻辑。版本差异由 [DomRules](../src/rust/web/src/tree.rs) 选择，与 Profile 环境无关。
-- [数据对象](../src/rust/bindings/src/data.rs)在链接时按接口、成员和动作选择 `rust_data` 参数形状。V8 负责 Web IDL 转换、包装器、迭代回调和对象图序列化。URL、二进制内容及编解码状态由 Rust 持有。
+- [事件和观察者](../src/rust/bindings/src/plan/effects.rs)在链接时核对选项字典，按基类到子类、同层字段名字序生成转换表。V8 按表读取，Rust 决定如何使用这些值。回调、JS 对象引用和序列按类型转换，不在 C++ 维护另一份字段名表。
+- [数据对象](../src/rust/bindings/src/data.rs)将可信签名链接为共享的参数表，按需组合序列、记录、字典、联合、字节视图与写回描述。Rust 保留分组并在整个序列转换后校验参数对。V8 负责 Web IDL 转换、包装器、迭代回调和对象图序列化。URL、二进制内容及编解码状态由 Rust 持有。
 - C++ 通用 V8 安装和绑定调用：src/cpp/bridge/；计划只在借用期间使用。
 - 离线构建工具：[tools/idl/README.md](../tools/idl/README.md)。
 - 同版本 Chrome 环境采集：[tools/environment/README.md](../tools/environment/README.md)。
@@ -65,7 +66,7 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
 | IDL 声明返回 Promise 的成员 | 返回方法所在 Realm 的 Promise，兑现值为 `undefined`，后续 `.then()` 正常排入微任务队列。兑现不表示已完成真实操作。 |
 | 允许 `new` 的未实现构造器 | 保留 V8 创建的空实例和原型链。可用显式覆盖补充成员；继承 EventTarget 的实例可使用已有的监听器机制。 |
 
-[分派入口](../src/cpp/bridge/bindings.cpp)优先处理显式覆盖。[Rust 会话](../src/rust/bindings/src/call.rs)在接收者合法后计数，每页、每个调用槽首次命中向进程标准错误流写一条提醒，例如 `[pyv8c] WARNING: Document.createRange.method is not implemented`。getter 和 setter 分开计数。提醒不包含实参，不要求开启 Trace，也不会进入页面的 console 或 Python 回调。
+[分派入口](../src/cpp/bridge/bindings.cpp)优先处理显式覆盖。是否返回 Promise 来自成员的 IDL 契约，不随占位、原生实现和显式覆盖的切换改变。[Rust 会话](../src/rust/bindings/src/call.rs)在接收者合法后计数，每页、每个调用槽首次命中向进程标准错误流写一条提醒，例如 `[pyv8c] WARNING: Document.createRange.method is not implemented`。getter 和 setter 分开计数。提醒不包含实参，不要求开启 Trace，也不会进入页面的 console 或 Python 回调。
 
 ```python
 from pyv8c import Browser

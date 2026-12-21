@@ -5,7 +5,7 @@ use super::{Kind, Output, Session, Value, graph::Edge};
 use crate::events::{Kind as Effect, Output as Action};
 use pyv8c_web::{
     Object,
-    observers::{Observers, Options},
+    observers::{Cleanup, Observers, Options},
     tree::{Collection, Mutation, MutationKind, NodeId},
 };
 use std::collections::HashMap;
@@ -15,6 +15,60 @@ pub(super) struct State {
     pub observers: Observers,
     pub records: HashMap<u64, Record>,
     ids: Vec<u64>,
+    releases: Vec<Release>,
+}
+
+#[repr(u32)]
+enum Unpin {
+    Records,
+    Target,
+    Callback,
+}
+
+#[repr(C)]
+struct Release {
+    observer: u64,
+    target: u64,
+    kind: Unpin,
+}
+const _: () = assert!(size_of::<Release>() == 24);
+
+impl super::Services {
+    fn unpin(&mut self, cleanup: impl IntoIterator<Item = Cleanup>) -> Action {
+        let releases = &mut self.mutations.releases;
+        releases.clear();
+        for Cleanup {
+            observer,
+            targets,
+            release_callback,
+        } in cleanup
+        {
+            releases.push(Release {
+                observer,
+                target: 0,
+                kind: Unpin::Records,
+            });
+            for node in targets {
+                if let Some(&target) = self.graph.pins.get(&node) {
+                    releases.push(Release {
+                        observer,
+                        target,
+                        kind: Unpin::Target,
+                    });
+                }
+            }
+            if release_callback {
+                releases.push(Release {
+                    observer,
+                    target: 0,
+                    kind: Unpin::Callback,
+                });
+            }
+        }
+        self.tree
+            .set_collecting(self.mutations.observers.collecting());
+        Action::slice(Effect::Disconnect, releases)
+    }
 }
 
 pub(super) struct Record {
@@ -75,8 +129,16 @@ pub(crate) fn operation(
             s.tree.set_collecting(true);
             Some(Action::new(Effect::Watch, argument))
         }
-        "disconnect" => Some(Action::new(Effect::Disconnect, receiver)),
-        "takeRecords" => Some(Action::new(Effect::Take, receiver)),
+        "disconnect" => {
+            let services = &mut session.services;
+            let cleanup = services.mutations.observers.disconnect(receiver);
+            Some(services.unpin([cleanup]))
+        }
+        "takeRecords" => {
+            let state = &mut session.services.mutations;
+            state.ids = state.observers.take_records(receiver);
+            Some(Action::slice(Effect::Take, &state.ids))
+        }
         _ => None,
     }
 }
@@ -160,7 +222,9 @@ impl Session {
         {
             graph.retain(id, handle, Edge::Retain);
         }
-        self.services.mutations.records.insert(id, record);
+        let state = &mut self.services.mutations;
+        state.observers.push_record(observer, id)?;
+        state.records.insert(id, record);
         Some(id)
     }
 
@@ -216,45 +280,40 @@ impl Session {
 
 // Slices are copied to local handles by the adapter before re-entering JS.
 #[unsafe(no_mangle)]
-extern "C" fn bindings_observer_batch(
+extern "C" fn bindings_observer_batch(s: &mut Session, realm: u32, out: *mut Action) -> bool {
+    crate::reply(out, || {
+        let state = &mut s.services.mutations;
+        state.ids = state.observers.begin(realm);
+        Some(Action::slice(Effect::Sequence, &state.ids))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bindings_observer_deliver(s: &mut Session, observer: u64, out: *mut Action) -> bool {
+    crate::reply(out, || {
+        let state = &mut s.services.mutations;
+        state.ids = state.observers.deliver(observer);
+        Some(if state.ids.is_empty() {
+            Action::default()
+        } else {
+            Action::slice(Effect::Invoke, &state.ids)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bindings_observer_reset(
     s: &mut Session,
     realm: u32,
-    all: bool,
-    count: &mut usize,
-) -> *const u64 {
-    let state = &mut s.services.mutations;
-    state.ids = state.observers.begin(realm);
-    if all {
-        state.ids = state.observers.realm_observers(realm);
-    }
-    *count = state.ids.len();
-    state.ids.as_ptr()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn bindings_observer_delivering(s: &mut Session, observer: u64) {
-    s.services.mutations.observers.delivering(observer);
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn bindings_observer_disconnect(
-    s: &mut Session,
-    id: u64,
     retiring: bool,
-    count: &mut usize,
-) -> *const u64 {
-    let service = &mut s.services;
-    let state = &mut service.mutations;
-    state.ids = state
-        .observers
-        .disconnect(id)
-        .into_iter()
-        .filter_map(|n| service.graph.pins.get(&n).copied())
-        .collect();
-    if retiring {
-        state.observers.release(id);
-    }
-    service.tree.set_collecting(state.observers.collecting());
-    *count = state.ids.len();
-    state.ids.as_ptr()
+    out: *mut Action,
+) -> bool {
+    crate::reply(out, || {
+        // Do not retain the previous document's last delivery across a
+        // cancellation or navigation. No slice is live on this entry.
+        s.services.mutations.ids = Vec::new();
+        s.services.mutations.releases = Vec::new();
+        let cleanup = s.services.mutations.observers.reset(realm, retiring);
+        Some(s.services.unpin(cleanup))
+    })
 }

@@ -41,7 +41,7 @@ def stage(directory):
     # Install the probe BEFORE either build, preserving the original test suite.
     # Only the input value passed via the environment changes between runs.
     tests = src / "tests/bindings.cpp"
-    hook = "    TestEffects(a);"
+    hook = "    TestEffects(bindings, a);"
     template = tests.read_text(encoding="utf-8")
     if template.count(hook) != 1:
         raise ValueError("could not find the isolated bindings test hook")

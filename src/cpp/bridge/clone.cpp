@@ -1,64 +1,57 @@
 #include "bridge/clone.h"
 #include "bridge/data.h"
 #include <data.h>
+#include <string_view>
 #include <utility>
 
 namespace pyv8c::bridge {
 namespace {
 using namespace v8;
 
-bool Invalid(Isolate* vm, const char* reason) {
-  vm->ThrowException(Exception::TypeError(String::NewFromUtf8(vm, reason).ToLocalChecked()));
-  return false;
-}
-
-bool CloneError(State& state, const char* reason) {
+// Only V8 can inspect identity and backing stores. The Rust policy selects
+// the permitted phase and exception; no borrow is held while JS executes.
+bool Step(State& state, CloneStage stage, Id facts = 0, std::string_view reason = {}) {
   auto* vm = state.vm;
   if (vm->IsExecutionTerminating()) return false;
-  auto error = bindings_data_exception(state.session, "DataCloneError", reason);
-  if (!error.handle) return Invalid(vm, reason);
-  auto exception = state.Wrap(vm->GetCurrentContext(), error.brand, error.handle);
-  if (!exception.IsEmpty()) vm->ThrowException(exception);
+  DataResult result;
+  if (!bindings_clone_step(state.session, stage, facts, reason.data(), reason.size(), &result)) {
+    vm->ThrowException(Exception::Error(String::NewFromUtf8Literal(vm, "Clone policy failed")));
+    return false;
+  }
+  if (result.kind == DataReply::Undefined) return true;
+  if (result.kind == DataReply::Throw) {
+    auto error = state.Wrap(vm->GetCurrentContext(), result.brand, result.handle);
+    if (!error.IsEmpty()) vm->ThrowException(error);
+  } else {
+    Local<String> message;
+    if (String::NewFromUtf8(vm, static_cast<const char*>(result.data), NewStringType::kNormal,
+                            static_cast<int>(result.size)).ToLocal(&message))
+      vm->ThrowException(Exception::TypeError(message));
+  }
   return false;
 }
 
-// Convert sequence<object> once, before inspecting the value being cloned. A
-// V8 Set both roots the iterable's results and compares by object identity.
-bool Transfers(State& state, Local<Value> options, LocalVector<ArrayBuffer>& buffers) {
-  if (options->IsNullOrUndefined()) return true;
-  auto* vm = state.vm;
-  auto ctx = vm->GetCurrentContext();
-  if (!options->IsObject()) return Invalid(vm, "Expected a dictionary");
-  Local<Value> transfer;
-  auto field = String::NewFromUtf8Literal(vm, "transfer");
-  if (!options.As<Object>()->Get(ctx, field).ToLocal(&transfer)) return false;
-  if (transfer->IsUndefined()) return true;
-  auto seen = Set::New(vm);
-  std::size_t count = 0;
-  if (!Each(ctx, transfer, [&](Local<Value> value) {
-        if (!value->IsObject()) return Invalid(vm, "Expected an object in the transfer list");
-        ++count;
-        return !seen->Add(ctx, value).IsEmpty();
-      })) return false;
-  if (seen->Size() != count) return CloneError(state, "Duplicate transferable");
-  auto items = seen->AsArray();
-  buffers.reserve(count);
-  for (Id i = 0; i < items->Length(); ++i) {
-    Local<Value> item;
-    if (!items->Get(ctx, i).ToLocal(&item)) return false;
-    if (!item->IsArrayBuffer()) return CloneError(state, "Object is not transferable");
-    buffers.push_back(item.As<ArrayBuffer>());
+Id BufferFacts(const LocalVector<ArrayBuffer>& buffers) {
+  Id facts = 0;
+  for (auto buffer : buffers) {
+    if (buffer->WasDetached()) facts |= TransferFact::Detached;
+    if (!buffer->IsDetachable() || buffer->IsImmutable()) facts |= TransferFact::NotDetachable;
   }
-  return true;
+  return facts;
 }
 
-bool Validate(State& state, const LocalVector<ArrayBuffer>& buffers) {
-  for (auto buffer : buffers) {
-    if (buffer->WasDetached()) return CloneError(state, "ArrayBuffer is already detached");
-    if (!buffer->IsDetachable() || buffer->IsImmutable())
-      return Invalid(state.vm, "ArrayBuffer is not detachable");
+bool Prepare(State& state, const LocalVector<Value>& transfer, LocalVector<ArrayBuffer>& buffers) {
+  auto ctx = state.vm->GetCurrentContext();
+  auto seen = Set::New(state.vm);
+  Id facts = 0;
+  buffers.reserve(transfer.size());
+  for (auto item : transfer) {
+    if (seen->Add(ctx, item).IsEmpty()) return false;
+    if (item->IsArrayBuffer()) buffers.push_back(item.As<ArrayBuffer>());
+    else facts |= TransferFact::Other;
   }
-  return true;
+  if (seen->Size() != transfer.size()) facts |= TransferFact::Duplicate;
+  return Step(state, CloneStage::Prepare, facts | BufferFacts(buffers));
 }
 
 // The two V8 delegates and the native snapshots belong to this call only.
@@ -76,24 +69,27 @@ class Message final : public ValueSerializer::Delegate, public ValueDeserializer
     writer_.WriteHeader();
     if (!writer_.WriteValue(ctx, source).FromMaybe(false)) return {};
     // Getters may detach a listed buffer, even one absent from the payload.
-    if (!Validate(state_, buffers)) return {};
+    if (!buffers.empty() && !Step(state_, CloneStage::Serialized, BufferFacts(buffers))) return {};
     auto [data, size] = writer_.Release();
     auto free = [this](std::uint8_t* bytes) { FreeBufferMemory(bytes); };
     std::unique_ptr<std::uint8_t, decltype(free)> bytes(data, free);
     ValueDeserializer reader(state_.vm, data, size, this);
-    reader_ = &reader;
     if (!reader.ReadHeader(ctx).FromMaybe(false)) return {};
     for (Id i = 0; i < buffers.size(); ++i) {
       auto target = ArrayBuffer::New(state_.vm, buffers[i]->GetBackingStore());
       reader.TransferArrayBuffer(i, target);
     }
-    return reader.ReadValue(ctx);
+    reader_ = &reader;  // ReadHostObject runs synchronously inside ReadValue.
+    auto result = reader.ReadValue(ctx);
+    reader_ = nullptr;
+    return result;
   }
 
  private:
   void ThrowDataCloneError(Local<String> message) override {
     String::Utf8Value reason(state_.vm, message);
-    CloneError(state_, *reason ? *reason : "Value could not be cloned");
+    Step(state_, CloneStage::Failed, 0, *reason ? std::string_view(*reason, reason.length())
+                                               : std::string_view{});
   }
 
   Maybe<bool> WriteHostObject(Isolate*, Local<Object> source) override {
@@ -101,7 +97,7 @@ class Message final : public ValueSerializer::Delegate, public ValueDeserializer
     // after subsequent getters have run or the original wrapper has died.
     objects_.emplace_back();
     if (!bindings_clone_object(state_.session, state_.Unwrap(source), &objects_.back())) {
-      CloneError(state_, "Native object could not be cloned");
+      Step(state_, CloneStage::Failed, 0, "Native object could not be cloned");
       return Nothing<bool>();
     }
     writer_.WriteUint32(static_cast<Id>(objects_.size() - 1));
@@ -111,7 +107,7 @@ class Message final : public ValueSerializer::Delegate, public ValueDeserializer
   MaybeLocal<Object> ReadHostObject(Isolate* vm) override {
     Id index;
     if (!reader_->ReadUint32(&index) || index >= objects_.size() || !objects_[index].handle) {
-      CloneError(state_, "Invalid native object reference");
+      Step(state_, CloneStage::Failed, 0, "Invalid native object reference");
       return {};
     }
     auto& object = objects_[index];
@@ -119,11 +115,12 @@ class Message final : public ValueSerializer::Delegate, public ValueDeserializer
   }
 
   Maybe<Id> GetSharedArrayBufferId(Isolate*, Local<SharedArrayBuffer>) override {
-    CloneError(state_, "SharedArrayBuffer requires cross-origin isolation");
+    Step(state_, CloneStage::Shared);
     return Nothing<Id>();
   }
 
   Maybe<Id> GetWasmModuleTransferId(Isolate*, Local<WasmModuleObject> module) override {
+    if (!Step(state_, CloneStage::Wasm)) return Nothing<Id>();
     modules_.push_back(module->GetCompiledModule());
     return Just(static_cast<Id>(modules_.size() - 1));
   }
@@ -141,10 +138,10 @@ class Message final : public ValueSerializer::Delegate, public ValueDeserializer
 };
 }  // namespace
 
-void StructuredClone(State& state, const Info& info) {
+void StructuredClone(State& state, const Info& info, const LocalVector<Value>& transfer) {
   auto* vm = state.vm;
   LocalVector<ArrayBuffer> buffers(vm);
-  if (!Transfers(state, info[1], buffers) || !Validate(state, buffers)) return;
+  if (!transfer.empty() && !Prepare(state, transfer, buffers)) return;
   Local<Value> copy;
   Message message(state);
   if (!message.Copy(vm->GetCurrentContext(), info[0], buffers).ToLocal(&copy)) return;

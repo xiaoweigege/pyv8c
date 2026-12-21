@@ -47,7 +47,7 @@ void State::InvokeOverride(Id slot, const Override& entry, const Info& info) {
     value = v8::Exception::Error(result);
   else if (!v8::JSON::Parse(ctx, result).ToLocal(&value))
     return;
-  if (view.slots[slot].route == Route::PromiseStub) return ReturnPromise(info, value, status != 0);
+  if (view.slots[slot].returns_promise) return ReturnPromise(info, value, status != 0);
   if (status)
     vm->ThrowException(value);
   else

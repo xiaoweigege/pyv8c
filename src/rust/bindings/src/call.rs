@@ -42,9 +42,10 @@ struct Reply {
 const _: () = assert!(
     size_of::<View>() == 64
         && std::mem::offset_of!(View, parameters) == 48
-        && size_of::<Interface>() == 48
+        && size_of::<Interface>() == 56
         && size_of::<Member>() == 36
-        && size_of::<Slot>() == 28
+        && size_of::<Slot>() == 32
+        && std::mem::offset_of!(Slot, input) == 30
         && size_of::<Arg>() == 16
         && size_of::<Reply>() == 40
 );
@@ -86,7 +87,6 @@ pub(crate) struct Session {
     pub(crate) objects: HashMap<u64, Object>,
     pub(crate) timelines: HashMap<u32, crate::timing::Timeline>,
     pub(crate) effects: crate::events::Effects,
-    pub(crate) data: crate::data::State,
     pub(crate) services: crate::service::Services,
     pub(crate) trace: crate::trace::State,
     fields: Vec<Field>,
@@ -115,11 +115,14 @@ impl Plan {
         };
         format!("{owner}.{}.{action}", self.name(slot.member))
     }
-    pub(crate) fn name(&self, offset: u32) -> &str {
-        CStr::from_bytes_until_nul(&self.strings[offset as usize..])
-            .unwrap()
+    pub(crate) fn try_name(&self, offset: u32) -> Option<&str> {
+        CStr::from_bytes_until_nul(self.strings.get(offset as usize..)?)
+            .ok()?
             .to_str()
-            .unwrap()
+            .ok()
+    }
+    pub(crate) fn name(&self, offset: u32) -> &str {
+        self.try_name(offset).expect("invalid linked string offset")
     }
 }
 impl Session {
@@ -202,7 +205,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 8,
+            version: 9,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,
@@ -219,7 +222,6 @@ unsafe extern "C" fn bindings_open(
             plan: p,
             objects: HashMap::new(),
             effects: Default::default(),
-            data: Default::default(),
             timelines: Default::default(),
             trace: Default::default(),
             fields: Vec::new(),
@@ -279,7 +281,7 @@ extern "C" fn bindings_stub(
     let Some(slot) = plan.slots.get(index as usize) else {
         return false;
     };
-    if !matches!(slot.kind, plan::PLACEHOLDER | plan::PROMISE_PLACEHOLDER) {
+    if slot.kind != plan::PLACEHOLDER {
         return false;
     }
     *handle = if plan.actions[index as usize] == Action::Construct {
@@ -367,7 +369,6 @@ unsafe extern "C" fn bindings_release(s: *mut Session, id: u64) {
         s.objects.remove(&id);
         s.services.release(id);
         s.effects.release(id);
-        s.data.cancel(id);
     }
 }
 #[unsafe(no_mangle)]

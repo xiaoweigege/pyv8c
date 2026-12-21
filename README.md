@@ -1,5 +1,7 @@
 # pyv8c
 
+> 开发前必读：[AGENTS.md](AGENTS.md) · [架构边界](docs/ARCHITECTURE.md#不能越过的边界) · [开发规范](docs/DEVELOPMENT.md)。已有引擎能力足够时，新增普通 Web API **只改 Rust**。
+
 pyv8c 在 Windows x64 上通过 Python 驱动 V8。Rust 持有绑定计划、浏览器对象和导航状态，C++ 负责 V8 接入。公开 API 提供同步和异步两种调用方式。
 
 ```python

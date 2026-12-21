@@ -1,0 +1,119 @@
+//! Link callback shapes and ordered option fields once per IDL plan. JS
+//! references remain with the engine; only the converted values cross back.
+use super::{Action, Builder, Result, Slot};
+use crate::data::Input::{self, *};
+
+#[derive(Default, Clone, Copy)]
+#[repr(u16)]
+pub(crate) enum EffectInput {
+    #[default]
+    Empty,
+    TextOptions,
+    CallbackOptions,
+    Wrapped,
+    Function,
+    Timer,
+    TimerId,
+    RealmFunction,
+    NodeOptions,
+    Flag,
+}
+
+const FALSE: Input = Optional(&Boolean, Some("false"));
+const OPTIONAL_FLAG: Input = Optional(&Boolean, None);
+const EVENT: [(&str, Input); 3] = [
+    ("bubbles", FALSE),
+    ("cancelable", FALSE),
+    ("composed", FALSE),
+];
+
+impl Builder<'_> {
+    pub(super) fn effect_parameters(
+        &mut self,
+        slot: &mut Slot,
+        owner: &str,
+        key: &str,
+        action: Action,
+    ) -> Result<bool> {
+        use Action::*;
+        use EffectInput::*;
+        let mut fields = Vec::new();
+        let (input, required) = match (owner, key, action) {
+            ("EventTarget", "constructor", Construct) => (Empty, 0),
+            ("EventTarget", "addEventListener", Method) => {
+                fields = self.fields(
+                    "AddEventListenerOptions",
+                    &[
+                        ("capture", FALSE),
+                        ("once", FALSE),
+                        ("passive", OPTIONAL_FLAG),
+                        ("signal", Optional(&Native("AbortSignal"), None)),
+                    ],
+                )?;
+                (CallbackOptions, 2)
+            }
+            ("EventTarget", "removeEventListener", Method) => {
+                fields = self.fields("EventListenerOptions", &[("capture", FALSE)])?;
+                (CallbackOptions, 2)
+            }
+            ("EventTarget", "dispatchEvent", Method) => (Wrapped, 1),
+            ("Event", "constructor", Construct) => {
+                fields = self.fields("EventInit", &EVENT)?;
+                (TextOptions, 1)
+            }
+            ("CustomEvent", "constructor", Construct) => {
+                fields = self.fields(
+                    "CustomEventInit",
+                    &[
+                        EVENT[0],
+                        EVENT[1],
+                        EVENT[2],
+                        ("detail", Optional(&AnyNull, Some("null"))),
+                    ],
+                )?;
+                (TextOptions, 1)
+            }
+            ("Event", "cancelBubble" | "returnValue", Set) => (Flag, 0),
+            (
+                "Event",
+                "type" | "bubbles" | "cancelable" | "composed" | "target" | "currentTarget"
+                | "eventPhase" | "isTrusted" | "defaultPrevented" | "cancelBubble" | "returnValue"
+                | "srcElement",
+                Get,
+            )
+            | ("CustomEvent", "detail", Get)
+            | (
+                "Event",
+                "preventDefault" | "stopPropagation" | "stopImmediatePropagation" | "composedPath",
+                Method,
+            )
+            | ("MutationObserver", "disconnect" | "takeRecords", Method) => (Empty, 0),
+            ("MutationObserver", "constructor", Construct) => (RealmFunction, 1),
+            ("MutationObserver", "observe", Method) => {
+                fields = self.fields(
+                    "MutationObserverInit",
+                    &[
+                        ("attributeFilter", Optional(&Sequence(&Text), None)),
+                        ("attributeOldValue", OPTIONAL_FLAG),
+                        ("attributes", OPTIONAL_FLAG),
+                        ("characterData", OPTIONAL_FLAG),
+                        ("characterDataOldValue", OPTIONAL_FLAG),
+                        ("childList", FALSE),
+                        ("subtree", FALSE),
+                    ],
+                )?;
+                (NodeOptions, 1)
+            }
+            ("Window", "setTimeout" | "setInterval", Method) => (Timer, 1),
+            ("Window", "clearTimeout" | "clearInterval", Method) => (TimerId, 0),
+            ("Window", "queueMicrotask", Method) => (Function, 1),
+            _ => return Ok(false),
+        };
+        slot.input = input;
+        slot.required = required;
+        slot.first = self.plan.parameters.len().try_into()?;
+        slot.count = fields.len().try_into()?;
+        self.plan.parameters.extend(fields);
+        Ok(true)
+    }
+}

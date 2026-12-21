@@ -1,19 +1,43 @@
 use super::result::Read;
-use super::{Action, Arg, Input, Return, Session};
+use super::{Action, Arg, Input, Inputs, Return, Session};
 use pyv8c_web::binary::{Blob, BlobBuilder, File};
 
-pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Input> {
+pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs> {
+    use Input::*;
+    const BITS: Input = Sequence(&Union(&[Buffer, View, Native("Blob"), Text]));
+    const ENDINGS: (&str, Input) = (
+        "endings",
+        Optional(
+            &Enum("EndingType", &["transparent", "native"]),
+            Some(r#""transparent""#),
+        ),
+    );
+    const CONTENT: (&str, Input) = ("type", Optional(&Text, Some(r#""""#)));
     Some(match (owner, key, action) {
-        ("Blob", "constructor", Action::Construct) => Input::Blob,
-        ("File", "constructor", Action::Construct) => Input::File,
-        ("Blob", "slice", Action::Method) => Input::Slice,
+        ("Blob", "constructor", Action::Construct) => &[
+            Optional(&BITS, None),
+            Dictionary("BlobPropertyBag", &[ENDINGS, CONTENT]),
+        ],
+        ("File", "constructor", Action::Construct) => &[
+            BITS,
+            Text,
+            Dictionary(
+                "FilePropertyBag",
+                &[ENDINGS, CONTENT, ("lastModified", Optional(&Integer, None))],
+            ),
+        ],
+        ("Blob", "slice", Action::Method) => &[
+            Optional(&ClampedInteger, Some("0")),
+            Optional(&ClampedInteger, Some("0x7FFFFFFFFFFFFFFF")),
+            CONTENT.1,
+        ],
         ("Blob", "size" | "type", Action::Get)
         | ("Blob", "text" | "arrayBuffer" | "bytes", Action::Method)
         | (
             "File",
             "name" | "lastModified" | "lastModifiedDate" | "webkitRelativePath",
             Action::Get,
-        ) => Input::Empty,
+        ) => &[],
         _ => return None,
     })
 }
@@ -27,22 +51,21 @@ fn optional_number(arg: &Arg<'_>) -> Option<Option<f64>> {
 }
 
 fn construct(session: &Session, owner: &str, args: &[Arg<'_>]) -> Option<Return> {
-    let [
-        parts @ ..,
-        name,
-        Arg::Boolean(native),
-        Arg::Text(mime),
-        modified,
-    ] = args
-    else {
+    let [Arg::Group(n), rest @ ..] = args else {
         return None;
     };
-    let mut builder = BlobBuilder::new(*native);
-    let file = match (owner, name) {
-        ("File", Arg::Text(name)) => Some(File::new(name, optional_number(modified)?)),
-        ("Blob", Arg::Missing) => None,
+    let (parts, options) = rest.split_at_checked(*n)?;
+    let (file, options) = match (owner, options) {
+        ("File", [Arg::Text(name), opts @ .., modified]) => {
+            (Some(File::new(name, optional_number(modified)?)), opts)
+        }
+        ("Blob", opts) => (None, opts),
         _ => return None,
     };
+    let [Arg::Enum(ending), Arg::Text(mime)] = options else {
+        return None;
+    };
+    let mut builder = BlobBuilder::new(*ending == 1);
     for part in parts {
         match part {
             Arg::Text(text) => builder.push_text(text),

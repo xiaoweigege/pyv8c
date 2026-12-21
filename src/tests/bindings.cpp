@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
         CSS.supports('display', 'grid') === undefined;
     })())JS");
     TestTimers(agent, bindings, a);
-    TestEffects(a);
+    TestEffects(bindings, a);
     TestDetachedPromise(agent,bindings,b);
     TestGc(a,bindings,engine.isolate());
     TestProbes(engine, agent, bytes);

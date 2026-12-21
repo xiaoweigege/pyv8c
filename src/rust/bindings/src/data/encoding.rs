@@ -1,16 +1,30 @@
-use super::{Action, Arg, Input, Return, Session};
+use super::{Action, Arg, Input, Inputs, Return, Session};
 use pyv8c_web::encoding::{self, TextDecoder};
 
-pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Input> {
+pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs> {
+    use Input::*;
+    const FLAG: Input = Optional(&Boolean, Some("false"));
     Some(match (owner, key, action) {
-        ("Window", "atob" | "btoa", Action::Method) => Input::Text,
-        ("TextDecoder", "constructor", Action::Construct) => Input::Decoder,
-        ("TextDecoder", "decode", Action::Method) => Input::Decode,
-        ("TextEncoder", "encode", Action::Method) => Input::OptionalText,
-        ("TextEncoder", "encodeInto", Action::Method) => Input::EncodeInto,
+        ("Window", "atob" | "btoa", Action::Method) => &[Text],
+        ("TextDecoder", "constructor", Action::Construct) => &[
+            Optional(&Text, Some(r#""utf-8""#)),
+            Dictionary(
+                "TextDecoderOptions",
+                &[("fatal", FLAG), ("ignoreBOM", FLAG)],
+            ),
+        ],
+        ("TextDecoder", "decode", Action::Method) => &[
+            Optional(&Span, None),
+            Dictionary("TextDecodeOptions", &[("stream", FLAG)]),
+        ],
+        ("TextEncoder", "encode", Action::Method) => &[Optional(&Text, Some(r#""""#))],
+        ("TextEncoder", "encodeInto", Action::Method) => &[
+            Text,
+            WriteBack("TextEncoderEncodeIntoResult", ["read", "written"]),
+        ],
         ("TextEncoder", "constructor", Action::Construct)
         | ("TextEncoder", "encoding", Action::Get)
-        | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM", Action::Get) => Input::Empty,
+        | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM", Action::Get) => &[],
         _ => return None,
     })
 }
@@ -59,7 +73,12 @@ pub(super) fn execute(
                 ("encoding", []) => Return::Text(decoder.name().encode_utf16().collect()),
                 ("fatal", []) => Return::Boolean(decoder.fatal),
                 ("ignoreBOM", []) => Return::Boolean(decoder.ignore_bom),
-                ("decode", [Arg::Bytes(bytes), Arg::Boolean(stream)]) => {
+                ("decode", [input, Arg::Boolean(stream)]) => {
+                    let bytes = match input {
+                        Arg::Missing => &[][..],
+                        Arg::Bytes(bytes) => *bytes,
+                        _ => return None,
+                    };
                     match decoder.decode(bytes, *stream) {
                         Some(text) => Return::Text(text),
                         None => Return::TypeError("The encoded data was not valid."),

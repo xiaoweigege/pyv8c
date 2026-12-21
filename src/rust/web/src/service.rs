@@ -44,6 +44,7 @@ pub enum Argument {
     Null,
     Text(String),
     Bool(bool),
+    BoolField(bool),
     Node(NodeId),
     Index(u32),
 }

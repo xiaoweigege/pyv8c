@@ -129,14 +129,25 @@ enum Pass {
 
 pub struct Dispatch {
     path: Vec<u64>,
+    source: Source,
     index: usize,
     pass: Pass,
     after: u64,
     limit: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Source {
+    Script,
+    Host,
+}
+
 pub enum Step {
-    Invoke { callback: u64, release: bool },
+    Invoke {
+        callback: u64,
+        release: bool,
+        checkpoint: bool,
+    },
     Advance,
     Done,
 }
@@ -148,7 +159,7 @@ impl Dispatch {
         mut path: Vec<u64>,
         event: &mut Object,
         node: bool,
-        trusted: bool,
+        source: Source,
         window_document: Option<u64>,
     ) -> Option<Self> {
         let target = *path.first()?;
@@ -162,6 +173,7 @@ impl Dispatch {
         if node && load && window_document.is_some() {
             path.pop();
         }
+        let trusted = matches!(source, Source::Host);
         event.target = if trusted && !node && load {
             window_document.unwrap_or(target)
         } else {
@@ -170,6 +182,7 @@ impl Dispatch {
         event.current_target = target;
         event.trusted = trusted;
         Some(Self {
+            source,
             index: path.len() - 1,
             path,
             pass: if node {
@@ -230,6 +243,9 @@ impl Dispatch {
             }
             return Some(Step::Invoke {
                 callback: entry.callback,
+                // Script dispatchEvent retains its caller's JS stack. Only
+                // a host invocation can return to an empty stack here.
+                checkpoint: matches!(self.source, Source::Host),
                 release: entry.once
                     && !target
                         .listeners

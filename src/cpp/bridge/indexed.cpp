@@ -5,6 +5,9 @@ namespace pyv8c::bridge {
 namespace {
 using namespace v8;
 using Probe = TraceProperty;
+using Policy = PropertyPolicy;
+static_assert(static_cast<int>(ReadOnly) == Policy::ReadOnly && static_cast<int>(DontEnum) == Policy::DontEnum &&
+              static_cast<int>(DontDelete) == Policy::DontDelete);
 
 State* Owner(Local<Object> holder, Local<Context>& ctx) {
   if (!holder->GetCreationContext().ToLocal(&ctx) ||
@@ -15,10 +18,11 @@ State* Owner(Local<Object> holder, Local<Context>& ctx) {
   return static_cast<State*>(data.As<External>()->Value(kExternalPointerTypeTagDefault));
 }
 
-Local<Object> Descriptor(Isolate* vm, Local<Value> value, bool enumerable) {
+Local<Object> Descriptor(Isolate* vm, Local<Value> value, Id flags) {
   Local<Name> names[] = {String::NewFromUtf8Literal(vm, "value"), String::NewFromUtf8Literal(vm, "writable"),
                          String::NewFromUtf8Literal(vm, "enumerable"), String::NewFromUtf8Literal(vm, "configurable")};
-  Local<Value> values[] = {value, False(vm), Boolean::New(vm, enumerable), True(vm)};
+  Local<Value> values[] = {value, Boolean::New(vm, !(flags & Policy::ReadOnly)),
+                           Boolean::New(vm, !(flags & Policy::DontEnum)), Boolean::New(vm, !(flags & Policy::DontDelete))};
   return Object::New(vm, Null(vm), names, values, std::size(names));
 }
 
@@ -39,24 +43,20 @@ struct Handlers {
     }
   }
 
-  template <Probe::Kind kind>
-  static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id mode, Key key,
+  static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id flags, Key key,
                      ServiceReply* reply) {
-    if (mode < (named ? 2u : 1u)) return false;
+    if (!flags) return false;
     const auto id = state.Unwrap(holder);
     if (!id) return false;
     if constexpr (named) {
-      if (holder->HasRealNamedProperty(ctx, key).FromMaybe(true)) return false;
-      // Legacy query/delete/define can see supported names hidden by a prototype.
-      if ((mode != 3 || kind == Probe::Get || kind == Probe::Descriptor || kind == Probe::Set) &&
+      if ((flags & Policy::CheckOwn) && holder->HasRealNamedProperty(ctx, key).FromMaybe(true)) return false;
+      if ((flags & Policy::CheckPrototype) &&
           holder->GetRealNamedPropertyAttributesInPrototypeChain(ctx, key).IsJust())
         return false;
       String::Value name(state.vm, key);
       return *name && bindings_named(state.session, id, *name, name.length(), reply);
     } else {
-      // Indexed assignment and definition are intercepted even out of range.
-      if constexpr (kind == Probe::Set || kind == Probe::Define) return true;
-      return bindings_index(state.session, id, key, reply);
+      return (flags & Policy::AllKeys) || bindings_index(state.session, id, key, reply);
     }
   }
 
@@ -69,17 +69,18 @@ struct Handlers {
     auto* state = Owner(holder, ctx);
     if (!state) return Intercepted::kNo;
     const auto brand = info.Data().template As<Uint32>()->Value();
-    const auto mode = state->view.interfaces[brand].indexed;
+    const auto& row = state->view.interfaces[brand];
+    const Id flags = (named ? row.named : row.indexed).actions[kind];
     constexpr bool read = kind == Probe::Get || kind == Probe::Descriptor;
     ServiceReply reply{};
-    bool handled = Lookup<kind>(*state, ctx, holder, mode, key, read ? &reply : nullptr);
+    bool handled = Lookup(*state, ctx, holder, flags, key, read ? &reply : nullptr);
     if constexpr (read) {
       handled = handled && reply.kind == ServiceReply::Object;
       if (handled) {
         auto value = state->WrapService(ctx, holder, reply);
         if (value.IsEmpty()) return Intercepted::kYes;
         if constexpr (kind == Probe::Descriptor) {
-          info.GetReturnValue().Set(Descriptor(vm, value, !named));
+          info.GetReturnValue().Set(Descriptor(vm, value, flags));
           preview = True(vm);
         } else {
           info.GetReturnValue().Set(value);
@@ -88,7 +89,7 @@ struct Handlers {
       }
     } else if constexpr (kind == Probe::Has) {
       if (handled) {
-        info.GetReturnValue().Set(static_cast<Id>(named ? ReadOnly | DontEnum : ReadOnly));
+        info.GetReturnValue().Set(flags & (Policy::ReadOnly | Policy::DontEnum | Policy::DontDelete));
         preview = True(vm);
       }
     }
@@ -97,12 +98,10 @@ struct Handlers {
       state->ProbeProperty(ctx, holder, brand, kind, AsString(ctx, key), preview, handled);
     if (!handled) return Intercepted::kNo;
     if constexpr (kind == Probe::Set || kind == Probe::Define || kind == Probe::Delete) {
-      // The platform objects reject strict writes. In non-throwing calls V8
-      // reports intercepted writes as successful without changing the slot.
-      if (info.ShouldThrowOnError()) {
+      if ((flags & Policy::ThrowStrict) && info.ShouldThrowOnError()) {
         vm->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(vm, "Read-only collection property")));
       } else {
-        info.GetReturnValue().Set(kind != Probe::Delete);
+        info.GetReturnValue().Set((flags & Policy::SilentSuccess) != 0);
       }
     }
     return Intercepted::kYes;
@@ -164,14 +163,14 @@ struct Handlers {
 void State::AttachProperties(v8::Local<v8::ObjectTemplate> instance, Id brand) {
   using N = Handlers<v8::Local<v8::Name>>;
   using I = Handlers<uint32_t>;
-  const auto mode = view.interfaces[brand].indexed;
+  const auto& row = view.interfaces[brand];
   const bool trace = trace_probes && trace_probes[brand];
   auto data = v8::Integer::NewFromUnsigned(vm, brand);
-  if (mode >= 2 || trace)
+  if (row.named || trace)
     instance->SetHandler(v8::NamedPropertyHandlerConfiguration(
-        N::Get, N::Set, N::Has, N::Delete, mode >= 2 ? N::Keys : nullptr, N::Define, N::Describe, data,
+        N::Get, N::Set, N::Has, N::Delete, row.named ? N::Keys : nullptr, N::Define, N::Describe, data,
         v8::PropertyHandlerFlags::kOnlyInterceptStrings));
   instance->SetHandler(v8::IndexedPropertyHandlerConfiguration(
-      I::Get, I::Set, I::Has, I::Delete, mode ? I::Keys : nullptr, I::Define, I::Describe, data));
+      I::Get, I::Set, I::Has, I::Delete, row.indexed ? I::Keys : nullptr, I::Define, I::Describe, data));
 }
 }  // namespace pyv8c::bridge

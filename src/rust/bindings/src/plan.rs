@@ -1,6 +1,9 @@
 //! Only Rust owns call targets. Names identify capabilities while linking;
 //! a V8 callback uses just a slot in this particular immutable plan.
 pub(crate) mod coverage;
+mod data;
+mod effects;
+pub(super) use effects::EffectInput;
 mod parameters;
 use super::{Arg, Interface, Member, Plan, Slot};
 use anyhow::{Context, Result, bail, ensure};
@@ -16,19 +19,18 @@ use std::collections::{HashMap, HashSet};
 const ABSENT: u32 = u32::MAX;
 pub(crate) const PLACEHOLDER: u32 = 0;
 const ILLEGAL_CONSTRUCTOR: u32 = 1;
-pub(crate) const PROMISE_PLACEHOLDER: u32 = 2;
-const GLOBAL_THIS: u32 = 3;
-const NATIVE: u32 = 4;
-const DICTIONARY: u32 = 5;
-const CALLBACK: u32 = 6;
-pub(crate) const SERVICE: u32 = 7;
-pub(crate) const DATA: u32 = 8;
+const GLOBAL_THIS: u32 = 2;
+const NATIVE: u32 = 3;
+const DICTIONARY: u32 = 4;
+pub(super) const CALLBACK: u32 = 5;
+pub(crate) const SERVICE: u32 = 6;
+pub(crate) const DATA: u32 = 7;
 
 pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static str> {
     Ok(match slot.kind {
+        PLACEHOLDER if slot.returns_promise != 0 => "unimplemented_promise",
         PLACEHOLDER => "unimplemented",
         ILLEGAL_CONSTRUCTOR => "illegal_constructor",
-        PROMISE_PLACEHOLDER => "unimplemented_promise",
         GLOBAL_THIS => "global_reference",
         NATIVE => "rust_value",
         DICTIONARY => "rust_dictionary",
@@ -148,6 +150,48 @@ struct Builder<'a> {
     capabilities: HashMap<(&'static str, &'static str, Action), Capability>,
 }
 
+/// Indexed and named hooks share the operation order of TraceProperty::Kind.
+/// The immutable row fully specifies shadowing, out-of-range interception,
+/// property attributes and the result of rejected writes. Zero falls through.
+#[repr(transparent)]
+#[derive(Default)]
+pub(super) struct PropertyPolicy([u8; 6]);
+
+impl PropertyPolicy {
+    fn collection(named: bool, hidden_names: bool) -> Self {
+        const READ_ONLY: u8 = 1;
+        const DONT_ENUM: u8 = 2;
+        // Attribute bit 4 (DontDelete) stays clear: the property is configurable.
+        const CHECK_OWN: u8 = 8;
+        const CHECK_PROTOTYPE: u8 = 16;
+        const ALL_KEYS: u8 = 32;
+        const THROW_STRICT: u8 = 64;
+        const SILENT_SUCCESS: u8 = 128;
+        let query = if named {
+            READ_ONLY | DONT_ENUM | CHECK_OWN
+        } else {
+            READ_ONLY
+        };
+        let visible = if named {
+            query | CHECK_PROTOTYPE
+        } else {
+            query
+        };
+        // Chrome 145 can query, define and delete supported names that a
+        // prototype shadows. Ordinary reads and writes still see the prototype.
+        let supported = if hidden_names { query } else { visible };
+        let write = THROW_STRICT | SILENT_SUCCESS | if named { 0 } else { ALL_KEYS };
+        Self([
+            supported,                // has
+            visible,                  // descriptor
+            visible,                  // get
+            visible | write,          // set
+            supported | write,        // define
+            supported | THROW_STRICT, // delete
+        ])
+    }
+}
+
 impl Builder<'_> {
     fn offset(&mut self, name: &str) -> Result<u32> {
         if let Some(offset) = self.names.get(name) {
@@ -180,13 +224,8 @@ impl Builder<'_> {
             Some("Error") if parent == ABSENT && definition.name == "DOMException" => 1,
             _ => bail!("unsupported intrinsic parent"),
         };
-        item.indexed = match definition.name.as_str() {
-            "NodeList" => 1,
-            "HTMLCollection" if self.plan.dom_rules.hidden_collection_names => 3,
-            "HTMLCollection" => 2,
-            _ => 0,
-        };
-        if item.indexed != 0 {
+        if matches!(definition.name.as_str(), "NodeList" | "HTMLCollection") {
+            let named = definition.name == "HTMLCollection";
             let has = |kind: &str| {
                 definition
                     .handlers
@@ -194,9 +233,14 @@ impl Builder<'_> {
                     .any(|h| h.kind == kind && h.site == Site::Instance)
             };
             ensure!(
-                has("indexed") && (item.indexed == 1 || has("named")),
+                has("indexed") && (!named || has("named")),
                 "missing collection handlers"
             );
+            item.indexed = PropertyPolicy::collection(false, false);
+            if named {
+                item.named =
+                    PropertyPolicy::collection(true, self.plan.dom_rules.hidden_collection_names);
+            }
         }
         item.shape = match definition.object.shape.as_str() {
             "constructor" => 0,
@@ -270,11 +314,7 @@ impl Builder<'_> {
             unscopable: u32::from(p.unscopable),
             ..Default::default()
         };
-        let fallback = if p.promise {
-            PROMISE_PLACEHOLDER
-        } else {
-            PLACEHOLDER
-        };
+
         match p.install {
             Install::Accessor => {
                 ensure!(
@@ -287,7 +327,7 @@ impl Builder<'_> {
                 {
                     GLOBAL_THIS
                 } else {
-                    fallback
+                    PLACEHOLDER
                 };
                 member.slot = self.slot(owner, declaration, row.key, Action::Get, target)?;
                 if p.setter == Some(true) {
@@ -306,7 +346,7 @@ impl Builder<'_> {
                 } else {
                     Action::Method
                 };
-                member.slot = self.slot(owner, declaration, row.key, action, fallback)?;
+                member.slot = self.slot(owner, declaration, row.key, action, PLACEHOLDER)?;
             }
             Install::ArrayIntrinsic | Install::Alias | Install::ObjectIntrinsic => {
                 let method = p
@@ -340,6 +380,10 @@ impl Builder<'_> {
             | Install::ToStringTag
             | Install::Undefined => {}
         }
+        // The IDL result contract is independent of native/placeholder/override dispatch.
+        if member.slot != ABSENT {
+            self.plan.slots[member.slot as usize].returns_promise = u16::from(p.promise);
+        }
         self.plan.members.push(member);
         Ok(())
     }
@@ -370,17 +414,11 @@ impl Builder<'_> {
         };
         slot.kind = match capability {
             Some(cap) => self.arguments(owner, declaration, cap)?,
-            None if action != Action::Static
-                && (action != Action::Set
-                    || owner.name == "Event" && matches!(name, "cancelBubble" | "returnValue"))
-                && crate::events::supports(&owner.name, name) =>
-            {
-                CALLBACK
-            }
             None => {
-                if let Some(input) = crate::data::signature(&owner.name, name, action) {
-                    slot.first = input as u32;
-                    slot.required = input.required();
+                if self.effect_parameters(&mut slot, &owner.name, name, action)? {
+                    CALLBACK
+                } else if let Some(input) = crate::data::signature(&owner.name, name, action) {
+                    self.data_parameters(&mut slot, owner, declaration, action, input)?;
                     DATA
                 } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
                     self.service_parameters(&mut slot, owner, declaration, action, params)?;

@@ -33,7 +33,13 @@ bool ServiceInputs::Read(State& state, const Info& info) {
       arg.size = static_cast<Id>(str.length());
       return true;
     };
-    switch (param.kind) {
+    auto* conversion = &param;
+    if (param.kind == Parameter::Union) {
+      // Service unions contain a primitive and a dictionary, in that order.
+      const auto* choices = state.view.parameters + param.reserved_field;
+      conversion = value->IsObject() || value->IsNull() ? choices + 1 : choices;
+    }
+    switch (conversion->kind) {
       case Parameter::Node:
       case Parameter::NodeOrText: {
         const auto handle = value->IsObject() ? state.Unwrap(value.As<v8::Object>()) : 0;
@@ -56,33 +62,37 @@ bool ServiceInputs::Read(State& state, const Info& info) {
         arg.payload = index.FromJust();
         break;
       }
-      case Parameter::InvertedBooleanOptions:
-      case Parameter::StringOptions: {
-        const bool dictionary = value->IsObject() || value->IsNull();
-        if (value->IsObject()) {
-          const auto options = value.As<v8::Object>();
-          if (param.reserved_field != absent) {
-            v8::Local<v8::Value> reserved;
-            if (!options->Get(ctx, state.Text(param.reserved_field)).ToLocal(&reserved))
-              return false;
-            if (!reserved->IsNullOrUndefined()) {
-              TypeError(vm, "Unsupported dictionary field");
+      case Parameter::Dictionary: {
+        if (!value->IsObject() && !value->IsNullOrUndefined()) {
+          TypeError(vm, "Expected a dictionary");
+          return false;
+        }
+        const auto options = value;
+        const auto* fields = state.view.parameters + conversion->reserved_field;
+        for (Id j = 0; j < (conversion->flags >> 16); ++j) {
+          const auto& field = fields[j];
+          value = v8::Undefined(vm);
+          if (options->IsObject() && !options.As<v8::Object>()->Get(ctx, state.Text(field.name)).ToLocal(&value))
+            return false;
+          if (value->IsNull() && (field.flags & (Parameter::Nullable | Parameter::SkipNull))) continue;
+          if (field.kind == Parameter::Boolean) {
+            arg.tag = ServiceInput::BooleanField;
+            arg.payload = value->BooleanValue(vm);
+          } else if (value->IsUndefined() && (field.flags & Parameter::Optional)) {
+            continue;
+          } else if (field.kind == Parameter::Text) {
+            if (!set_string()) return false;
+            arg.tag = ServiceInput::TextField;
+          } else if (field.kind == Parameter::Native) {
+            const auto handle = value->IsObject() ? state.Unwrap(value.As<v8::Object>()) : 0;
+            if (!handle || !bindings_is_native(state.session, handle, field.reserved_field)) {
+              TypeError(vm, "Invalid dictionary member type");
               return false;
             }
+          } else {
+            throw std::logic_error("Invalid service dictionary conversion");
           }
-          if (!options->Get(ctx, state.Text(param.name)).ToLocal(&value)) return false;
         }
-        if (param.kind == Parameter::InvertedBooleanOptions) {
-          arg.tag = ServiceInput::Boolean;
-          arg.payload = value->BooleanValue(vm) != dictionary;
-          break;
-        }
-        if (value->IsNullOrUndefined()) break;
-        if (!dictionary) {
-          if (value->ToString(ctx).IsEmpty()) return false;
-          break;
-        }
-        if (!set_string()) return false;
         break;
       }
       case Parameter::NullToEmpty:
@@ -91,19 +101,12 @@ bool ServiceInputs::Read(State& state, const Info& info) {
       case Parameter::Text:
         if (!set_string()) return false;
         break;
-      case Parameter::BooleanField:
-        if (!value->IsNullOrUndefined()) {
-          if (!value->IsObject()) {
-            TypeError(vm, "Expected a dictionary");
-            return false;
-          }
-          if (!value.As<v8::Object>()->Get(ctx, state.Text(param.name)).ToLocal(&value)) return false;
-        }
-        [[fallthrough]];
       case Parameter::Boolean:
         arg.tag = ServiceInput::Boolean;
         arg.payload = value->BooleanValue(vm);
         break;
+      default:
+        throw std::logic_error("Invalid service conversion");
     }
   }
   return true;

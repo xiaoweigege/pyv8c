@@ -1,6 +1,4 @@
 #include "bridge/observers.h"
-#include "bridge/data.h"
-#include <cstring>
 #include <stdexcept>
 
 namespace pyv8c::bridge {
@@ -16,117 +14,95 @@ Local<Private> TargetsKey(Isolate* vm) {
 Local<Private> CallbackKey(Isolate* vm) {
   return Private::ForApi(vm, NameOf(vm, "pyv8c.observerCallback"));
 }
-bool Invalid(Isolate* vm, const char* message) {
-  vm->ThrowException(Exception::TypeError(NameOf(vm, message)));
-  return false;
-}
-
-// Consume an IDL sequence once, including non-array iterables. Length-prefix
-// each DOMString so neither an empty filter nor embedded NULs lose information.
-bool ReadFilter(Local<Context> ctx, Local<Value> value, std::vector<std::uint16_t>& text) {
-  auto* vm = Isolate::GetCurrent();
-  return Each(ctx, value, [&](Local<Value> element) {
-    Local<String> name;
-    if (!element->ToString(ctx).ToLocal(&name)) return false;
-    auto length = static_cast<Id>(name->Length());
-    text.push_back(static_cast<std::uint16_t>(length));
-    text.push_back(static_cast<std::uint16_t>(length >> 16));
-    auto start = text.size();
-    text.resize(start + length);
-    if (length) name->Write(vm, 0, length, text.data() + start);
-    return true;
-  });
-}
-
-Local<Set> Records(Local<Object> observer) {
+// V8 owns the strong references only. The order and lifetime of the record
+// queue come exclusively from the ID slices supplied by Rust.
+Local<Set> Pins(Local<Object> observer) {
   return observer->GetInternalField(1).As<Value>().As<Set>();
 }
 
-Local<Array> Take(Local<Object> observer) {
-  auto queue = Records(observer);
-  auto records = queue->AsArray();
-  queue->Clear();
-  return records;
+Local<Array> Materialize(State& state, Local<Object> observer, const Effect& action) {
+  LocalVector<Value> records(state.vm);
+  records.reserve(action.length);
+  for (auto id : std::span(static_cast<const std::uint64_t*>(action.data), action.length)) {
+    auto wrapper = state.Lookup(id);
+    if (wrapper.IsEmpty()) throw std::logic_error("Missing record handle");
+    records.push_back(wrapper);
+  }
+  Pins(observer)->Clear();
+  return Array::New(state.vm, records.data(), records.size());
 }
 
-void Disconnect(State& state, Local<Context> ctx, Local<Object> observer, bool retire) {
-  std::size_t count = 0;
-  auto* ids = bindings_observer_disconnect(state.session, state.Unwrap(observer), retire, &count);
-  Records(observer)->Clear();
-  auto key = TargetsKey(state.vm);
-  for (auto id : std::span(ids, count)) {
-    auto target = state.Lookup(id);
+void Unpin(State& state, Local<Context> ctx, const Effect& action) {
+  for (const auto& release : std::span(static_cast<const ObserverRelease*>(action.data), action.length)) {
+    auto observer = state.Lookup(release.observer);
+    if (observer.IsEmpty()) continue;
+    if (release.kind == ObserverRelease::Records) {
+      Pins(observer)->Clear();
+      continue;
+    }
+    if (release.kind == ObserverRelease::Callback) {
+      observer->DeletePrivate(ctx, CallbackKey(state.vm)).FromMaybe(false);
+      continue;
+    }
+    auto target = state.Lookup(release.target);
     Local<Value> registrations;
-    if (target.IsEmpty() || !target->GetPrivate(ctx, key).ToLocal(&registrations)) continue;
-    if (registrations->IsSet() && registrations.As<Set>()->Delete(ctx, observer).IsNothing()) return;
+    if (target.IsEmpty() || !target->GetPrivate(ctx, TargetsKey(state.vm)).ToLocal(&registrations)) continue;
+    if (registrations->IsSet()) registrations.As<Set>()->Delete(ctx, observer).FromMaybe(false);
   }
-  if (retire) observer->DeletePrivate(ctx, CallbackKey(state.vm)).FromMaybe(false);
 }
 
 // The Rust batch is only borrowed until the next call. Root its wrappers
 // locally before entering a listener, which can disconnect another observer.
-LocalVector<Object> Batch(State& state, Local<Context> ctx, bool all) {
-  std::size_t count = 0;
-  auto* ids = bindings_observer_batch(state.session, state.RealmId(ctx), all, &count);
+LocalVector<Object> Batch(State& state, Local<Context> ctx) {
+  Effect action{};
   LocalVector<Object> batch(state.vm);
-  for (auto id : std::span(ids, count)) {
+  if (!bindings_observer_batch(state.session, state.RealmId(ctx), &action))
+    throw std::logic_error("Failed to begin notification");
+  batch.reserve(action.length);
+  for (auto id : std::span(static_cast<const std::uint64_t*>(action.data), action.length)) {
     if (auto observer = state.Lookup(id); !observer.IsEmpty()) batch.push_back(observer);
   }
   return batch;
 }
 
-void Notify(const Info& info) {
+void Notify(const Info& info) try {
   auto* vm = info.GetIsolate();
   auto ctx = vm->GetCurrentContext();
   auto& state = *static_cast<State*>(ctx->GetEmbedderData(State::kState).As<External>()->Value(
       kExternalPointerTypeTagDefault));
   if (ctx->GetEmbedderData(state.ObserverKey()) != info.Data()) return;
-  auto batch = Batch(state, ctx, false);
+  auto batch = Batch(state, ctx);
   ctx->SetEmbedderData(state.ObserverKey(), Undefined(vm));
   info.Data().As<Set>()->Clear();
   for (auto observer : batch) {
+    if (vm->IsExecutionTerminating()) return;
     HandleScope handles(vm);
-    bindings_observer_delivering(state.session, state.Unwrap(observer));
-    if (!Records(observer)->Size()) continue;
+    Effect action{};
+    if (!bindings_observer_deliver(state.session, state.Unwrap(observer), &action))
+      throw std::logic_error("Failed to deliver notification");
+    if (action.kind != Effect::Invoke) continue;
+    auto records = Materialize(state, observer, action);
     Local<Value> callback;
     if (!observer->GetPrivate(ctx, CallbackKey(vm)).ToLocal(&callback) || !callback->IsFunction()) return;
-    Local<Value> args[]{Take(observer), observer};
+    Local<Value> args[]{records, observer};
     TryCatch errors(vm);
     errors.SetVerbose(true);
     Local<Value> ignored;
-    if (!callback.As<Function>()->Call(ctx, observer, 2, args).ToLocal(&ignored) &&
-        (errors.HasTerminated() || vm->IsExecutionTerminating())) return;
-  }
-}
-}  // namespace
-
-bool ReadObserver(State& state, const Info& info, const EffectSpec& spec, EffectArgs& args,
-                  std::vector<std::uint16_t>& text) {
-  auto* vm = state.vm;
-  auto ctx = vm->GetCurrentContext();
-  if (spec.input == ShapeIn::Observer) {
-    args.argument = state.RealmId(ctx);
-    return info[0]->IsFunction() || Invalid(vm, "Expected a MutationCallback");
-  }
-  if (info[0]->IsObject()) args.argument = state.Unwrap(info[0].As<Object>());
-  if (!args.argument || !bindings_is_node(state.session, args.argument))
-    return Invalid(vm, "Expected a Node");
-  if (info[1]->IsNullOrUndefined()) return true;
-  if (!info[1]->IsObject()) return Invalid(vm, "Expected a dictionary");
-  Id mask = 1;
-  for (const char* field = spec.options; *field; field += std::strlen(field) + 1, mask <<= 1) {
-    Local<Value> value;
-    if (!info[1].As<Object>()->Get(ctx, NameOf(vm, field)).ToLocal(&value)) return false;
-    if (value->IsUndefined()) continue;
-    args.present |= mask;
-    if (mask == 1) {
-      if (!ReadFilter(ctx, value, text)) return false;
-    } else if (value->BooleanValue(vm)) {
-      args.bits |= mask;
+    if (!callback.As<Function>()->Call(ctx, observer, 2, args).ToLocal(&ignored) && errors.HasTerminated()) {
+      errors.ReThrow();
+      return;
     }
   }
-  return true;
+} catch (...) {
+  auto* vm = info.GetIsolate();
+  if (vm->IsExecutionTerminating()) return;
+  auto ctx = vm->GetCurrentContext();
+  auto& state = *static_cast<State*>(ctx->GetEmbedderData(State::kState).As<External>()->Value(
+      kExternalPointerTypeTagDefault));
+  ResetObservers(state, ctx, false);
+  vm->ThrowException(Exception::Error(NameOf(vm, "Native notification failed")));
 }
+}  // namespace
 
 void ApplyObserver(State& state, const Info& info, const Effect& action) {
   auto* vm = state.vm;
@@ -153,9 +129,9 @@ void ApplyObserver(State& state, const Info& info, const Effect& action) {
       return;
     }
     case Effect::Disconnect:
-      return Disconnect(state, ctx, observer, false);
+      return Unpin(state, ctx, action);
     case Effect::Take:
-      return info.GetReturnValue().Set(Take(observer));
+      return info.GetReturnValue().Set(Materialize(state, observer, action));
     default:
       throw std::logic_error("Unexpected observer action");
   }
@@ -167,7 +143,7 @@ bool QueueObservation(State& state, Local<Object> observer, const ObjectLink& li
   Context::Scope scope(ctx);
   if (link.anchor) {
     auto record = state.Lookup(link.anchor);
-    if (record.IsEmpty() || Records(observer)->Add(ctx, record).IsEmpty()) return false;
+    if (record.IsEmpty() || Pins(observer)->Add(ctx, record).IsEmpty()) return false;
   }
   auto* vm = state.vm;
   auto key = state.ObserverKey();
@@ -184,18 +160,10 @@ bool QueueObservation(State& state, Local<Object> observer, const ObjectLink& li
 
 void ResetObservers(State& state, Local<Context> ctx, bool retiring) noexcept {
   Context::Scope scope(ctx);
+  Effect action{};
+  if (bindings_observer_reset(state.session, state.RealmId(ctx), retiring, &action)) Unpin(state, ctx, action);
   auto pending = ctx->GetEmbedderData(state.ObserverKey());
   if (pending->IsSet()) pending.As<Set>()->Clear();
   ctx->SetEmbedderData(state.ObserverKey(), Undefined(state.vm));
-  for (auto observer : Batch(state, ctx, true)) {
-    if (retiring) {
-      Disconnect(state, ctx, observer, true);
-    } else {
-      // A terminated checkpoint discards unrun functions, including the
-      // rest of a batch already taken from Rust. Keep active registrations.
-      Records(observer)->Clear();
-      bindings_observer_delivering(state.session, state.Unwrap(observer));
-    }
-  }
 }
 }  // namespace pyv8c::bridge

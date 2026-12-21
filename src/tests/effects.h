@@ -2,7 +2,7 @@
 #include "bridge/bindings.h"
 #include <stdexcept>
 
-inline void TestEffects(pyv8c::Realm& realm) {
+inline void TestEffects(pyv8c::Bindings& bindings, pyv8c::Realm& realm) {
   auto expect = [&](std::string_view script, std::string_view expected) {
     const auto result = realm.Evaluate(script);
     if (result.status != pyv8c::Result::Ok || result.text != expected)
@@ -54,6 +54,10 @@ inline void TestEffects(pyv8c::Realm& realm) {
     new Blob(['hello','!']).text().then(s => globalThis.promiseResult = s);
     return promiseResult;
   })())JS", "waiting");
+  expect("promiseResult", "waiting");
+  if (bindings.TaskWait(realm) != 0 || bindings.RunTask(realm).status != pyv8c::Result::Ok ||
+      bindings.TaskWait(realm) != UINT64_MAX)
+    throw std::runtime_error("read must consume exactly one owner task");
   expect("promiseResult", "hello!");
   expect(R"JS((() => {
     const target = new EventTarget(), log = [];
@@ -91,6 +95,9 @@ inline void TestDetachedPromise(pyv8c::Agent& agent, pyv8c::Bindings& bindings, 
       throw std::runtime_error("unable to register cross-Realm observers");
   }
   agent.queue()->PerformCheckpoint(vm);
+  if (bindings.TaskWait(survivor) != 0 || bindings.RunTask(survivor).status != pyv8c::Result::Ok ||
+      bindings.TaskWait(survivor) != UINT64_MAX)
+    throw std::runtime_error("unexpected surviving tasks");
   const auto result = survivor.Evaluate("delete globalThis.pendingText; delivered.join()");
   if (result.status != pyv8c::Result::Ok || result.text != "active")
     throw std::runtime_error("late promise delivery after detach: " + result.text);
@@ -115,8 +122,8 @@ inline void TestTimers(pyv8c::Agent& agent, pyv8c::Bindings& bindings, pyv8c::Re
     v8::Local<v8::Script> script;
     v8::Local<v8::Value> obj;
     if (!v8::Script::Compile(ctx, code).ToLocal(&script) || !script->Run(ctx).ToLocal(&obj) ||
-        !obj->IsObject() || bindings.TimerWait(old) == UINT64_MAX ||
-        bindings.TimerWait(survivor) != UINT64_MAX)
+        !obj->IsObject() || bindings.TaskWait(old) == UINT64_MAX ||
+        bindings.TaskWait(survivor) != UINT64_MAX)
       throw std::runtime_error("timer ownership crossed Realms");
     argument.Reset(vm, obj.As<v8::Object>());
     argument.SetWeak();
@@ -173,10 +180,10 @@ inline void TestGc(pyv8c::Realm& realm, pyv8c::Bindings& bindings, v8::Isolate* 
       for (let i = 0; i < 100000; ++i) {}
     }, 0)
   )JS");
-  if (armed.status != pyv8c::Result::Ok || bindings.RunTimer(realm).status != pyv8c::Result::Terminated)
+  if (armed.status != pyv8c::Result::Ok || bindings.RunTask(realm).status != pyv8c::Result::Terminated)
     throw std::runtime_error("interval termination was swallowed");
   vm->CancelTerminateExecution();
-  if (bindings.TimerWait(realm) != UINT64_MAX)
+  if (bindings.TaskWait(realm) != UINT64_MAX)
     throw std::runtime_error("terminated interval was rearmed");
   auto recovered = realm.Evaluate(R"JS(
     followingCalls === 0 && interruptedEvent.currentTarget === null &&

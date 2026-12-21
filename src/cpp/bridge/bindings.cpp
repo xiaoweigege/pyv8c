@@ -44,6 +44,7 @@ State& Current(v8::Local<v8::Context> ctx) {
 void ResetDelivery(v8::Local<v8::Context> ctx) noexcept {
   auto& state = Current(ctx);
   bindings_cancel_reads(state.session, state.RealmId(ctx));
+  ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
   ResetObservers(state, ctx, false);
 }
 
@@ -52,13 +53,14 @@ void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
   ResetObservers(state, ctx, true);
   bindings_close_timeline(state.session, state.RealmId(ctx));
   ctx->SetEmbedderData(state.TimerKey(), v8::Undefined(state.vm));
+  ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
 }
 
 State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 8 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 9 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
@@ -155,13 +157,12 @@ void State::Invoke(Id index, const Info& info) try {
       return Service(index, info);
     case Route::Illegal:
       return type_error("Illegal constructor");
-    case Route::PromiseStub:
     case Route::Stub: {
       std::uint64_t handle = 0;
       if (!bindings_stub(session, index, Unwrap(receiver), receiver == ctx->Global(), &handle))
         return type_error("Illegal invocation");
       if (handle) return Bind(receiver, handle, slot.owner);
-      if (slot.route == Route::PromiseStub) return ReturnPromise(info, v8::Undefined(vm), false);
+      if (slot.returns_promise) return ReturnPromise(info, v8::Undefined(vm), false);
       // The default V8 return value is undefined, including for no-op setters.
       return;
     }

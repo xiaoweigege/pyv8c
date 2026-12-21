@@ -92,8 +92,13 @@ def sources():
     legacy = re.compile(
         r"(?:\.\./)+(?:src|src_old|legacy|crates)/|\bv8_host_support\b|\bBindingOp\b|\bAdapterKind\b"
     )
-    geometry = re.compile(
-        r"\b(?:DOMRect(?:ReadOnly|Init)?|DOMPoint(?:ReadOnly|Init)?|fromRect|fromPoint)\b"
+    # Known Rust-only domains provide concrete canaries, not a proof of
+    # ownership. A change introducing new adapter vocabulary still needs review.
+    rust_only = re.compile(
+        r"\b(?:DOMRect(?:ReadOnly|Init)?|DOMPoint(?:ReadOnly|Init)?|fromRect|fromPoint|"
+        r"DataShape|PromiseStub|URLSearchParams|TextDecoder|TextEncoder|BlobPropertyBag|"
+        r"FilePropertyBag|ImportNodeOptions|ElementCreationOptions|customElementRegistry|"
+        r"encodeInto|ignoreBOM|selfOnly|attributeFilter|attributeOldValue|CustomOptions|EffectSpec)\b"
     )
     count = 0
     for folder in ("abi", "cpp", "rust", "cmake", "pyv8c"):
@@ -104,7 +109,7 @@ def sources():
                 raise ValueError(f"source path escapes workspace: {path}")
             check_file(path, legacy)
             if folder in {"abi", "cpp"}:
-                check_file(path, geometry)
+                check_file(path, rust_only)
             count += 1
     check_file(ROOT / "CMakeLists.txt", legacy)
     return count + 1

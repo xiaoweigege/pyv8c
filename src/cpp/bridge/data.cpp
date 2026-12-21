@@ -19,13 +19,16 @@ Local<Value> Strings(Isolate* vm, const DataReply& out) {
   return Array::New(vm, values.data(), values.size());
 }
 
-Local<Object> EncodeResult(Isolate* vm, Local<Uint8Array> target, const DataReply& out) {
+Local<Object> WriteResult(State& state, const DataResult& out) {
+  auto* vm = state.vm;
+  auto target = out.destination;
+  if (target.IsEmpty() || !out.fields) throw std::logic_error("Missing write-back target");
   if (out.size > target->ByteLength()) throw std::logic_error("Encoding exceeded destination");
   if (out.size) {
     auto* start = static_cast<std::uint8_t*>(target->Buffer()->Data()) + target->ByteOffset();
     std::memcpy(start, out.data, out.size);
   }
-  Local<Name> keys[]{String::NewFromUtf8Literal(vm, "read"), String::NewFromUtf8Literal(vm, "written")};
+  Local<Name> keys[]{state.Text(out.fields[0].name), state.Text(out.fields[1].name)};
   Local<Value> values[]{Number::New(vm, out.number), Number::New(vm, static_cast<double>(out.size))};
   return Object::New(vm, Object::New(vm)->GetPrototype(), keys, values, 2);
 }
@@ -59,10 +62,11 @@ void ExecuteData(State& state, Id index, const Info& info) {
     vm->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(vm, "Missing argument")));
     return;
   }
-  const auto shape = static_cast<DataShape>(slot.first);
-  if (shape == DataShape::Clone) return StructuredClone(state, info);
   DataResult out;
-  if (!ReadData(state, shape, index, info, out)) return;
+  LocalVector<Value> transfer(vm);
+  if (!ReadData(state, index, info, out, transfer)) return;
+  if (slot.count && state.view.parameters[slot.first].kind == Parameter::Serialize)
+    return StructuredClone(state, info, transfer);
   auto result = info.GetReturnValue();
   switch (out.kind) {
     case DataReply::Undefined: return;
@@ -74,7 +78,7 @@ void ExecuteData(State& state, Id index, const Info& info) {
       if (Date::New(ctx, out.number).ToLocal(&date)) result.Set(date);
       return;
     }
-    case DataReply::Encoded: return result.Set(EncodeResult(vm, info[1].As<Uint8Array>(), out));
+    case DataReply::Encoded: return result.Set(WriteResult(state, out));
     case DataReply::Text:
     case DataReply::Buffer:
     case DataReply::Bytes:

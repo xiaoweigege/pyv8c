@@ -35,97 +35,206 @@ bool Iterate(Local<Context> ctx, Local<Value> value, Local<Value> method, const 
   }
 }
 
-// JS conversions may recursively invoke another binding. Store only owned
-// strings and rooted wrappers until the last user getter has run.
+// JS conversions can recursively invoke a binding. Only the immutable plan is
+// borrowed here. Keep input objects alive across iteration and acquire byte
+// spans after the last possible getter, never during user code.
 class Arguments {
  public:
-  explicit Arguments(State& state) : state_(state), vm_(state.vm), ctx_(vm_->GetCurrentContext()) {}
-  bool Read(DataShape, const Info&);
+  Arguments(State& state, DataResult& out)
+      : state_(state), out_(out), vm_(state.vm), ctx_(vm_->GetCurrentContext()) {}
+  bool Read(std::span<const Parameter> params, const Info& info, LocalVector<Value>& transfer);
   std::vector<DataArg> args;
 
  private:
+  using P = Parameter;
   State& state_;
+  DataResult& out_;
   Isolate* vm_;
   Local<Context> ctx_;
+  Local<Array> roots_;
   std::vector<std::vector<std::uint16_t>> strings_;
 
-  bool Text(Local<Value> input, const char* fallback = nullptr) {
+  std::span<const P> Children(const P& p) const {
+    return {state_.view.parameters + p.reserved_field, p.flags >> 16};
+  }
+  bool Root(Local<Value> value) {
+    return roots_->CreateDataProperty(ctx_, roots_->Length(), value).FromMaybe(false);
+  }
+  bool Text(Local<Value> input) {
     Local<String> s;
-    if (fallback && input->IsUndefined()) s = Key(vm_, fallback);
-    else if (!input->ToString(ctx_).ToLocal(&s)) return false;
+    if (!input->ToString(ctx_).ToLocal(&s)) return false;
     const auto n = static_cast<Id>(s->Length());
     auto& text = strings_.emplace_back(n);
     if (n) s->Write(vm_, 0, n, text.data());
     args.push_back({DataArg::Text, n, 0, text.data()});
     return true;
   }
-  void Number(double n) { args.push_back({DataArg::Number, 0, std::bit_cast<std::uint64_t>(n), nullptr}); }
-  bool OptionalNumber(Local<Value> input) {
-    if (input->IsUndefined()) {
-      args.emplace_back();
-      return true;
-    }
-    double n;
-    if (!input->NumberValue(ctx_).To(&n)) return false;
-    Number(n);
-    return true;
+  void Push(DataArg::Tag type, std::uint64_t payload = 0) {
+    args.push_back({type, 0, payload, nullptr});
   }
-  bool Option(Local<Value> options, const char* key, Local<Value>& result) {
-    if (options->IsNullOrUndefined()) {
-      result = Undefined(vm_);
-      return true;
-    }
-    if (!options->IsObject()) return Invalid(vm_, "Expected a dictionary");
-    return options.As<Object>()->Get(ctx_, Key(vm_, key)).ToLocal(&result);
-  }
-  bool Flag(Local<Value> options, const char* name) {
-    Local<Value> value;
-    if (!Option(options, name, value)) return false;
-    args.push_back({DataArg::Boolean, 0, value->BooleanValue(vm_), nullptr});
-    return true;
-  }
-  bool Params(Local<Value>);
-  bool Parts(const Info&, bool);
+  bool Sequence(const P&, Local<Value>, Local<Value> method = {});
+  bool Record(const P&, Local<Object>);
+  bool Choice(const P&, Local<Value>);
+  bool Convert(const P&, Local<Value>);
   bool Buffer(Local<Value>, DataArg&);
 };
 
-bool Arguments::Params(Local<Value> value) {
-  if (value->IsUndefined()) return true;
-  if (!value->IsObject()) return Text(value);
-  auto object = value.As<Object>();
-  Local<Value> iterator;
-  if (!object->Get(ctx_, Symbol::GetIterator(vm_)).ToLocal(&iterator)) return false;
-  args.push_back({DataArg::Pairs, 0, 0, nullptr});
-  if (!iterator->IsNullOrUndefined()) {
-    return Iterate(ctx_, value, iterator, [&](Local<Value> pair) {
-      auto start = args.size();
-      if (!Each(ctx_, pair, [&](Local<Value> item) { return Text(item); })) return false;
-      return args.size() - start == 2 || Invalid(vm_, "Expected a name-value pair");
-    });
-  }
+bool Arguments::Sequence(const P& p, Local<Value> value, Local<Value> method) {
+  auto index = args.size();
+  Push(DataArg::Group);
+  if (value->IsUndefined() && (p.flags & P::Optional)) return true;
+  const auto& item = Children(p).front();
+  auto consume = [&](Local<Value> element) { return Convert(item, element); };
+  const bool ok = method.IsEmpty() ? Each(ctx_, value, consume)
+                                   : Iterate(ctx_, value, method, consume);
+  args[index].payload = args.size() - index - 1;
+  return ok;
+}
+
+bool Arguments::Record(const P& p, Local<Object> object) {
+  auto fields = Children(p);
+  auto start = args.size();
+  Push(DataArg::Group);
   Local<Array> keys;
   if (!object->GetOwnPropertyNames(ctx_, ALL_PROPERTIES, KeyConversionMode::kConvertToString).ToLocal(&keys))
     return false;
   for (Id i = 0; i < keys->Length(); ++i) {
     HandleScope scope(vm_);
-    // A previous getter can delete a later key or change its enumerability.
+    // Earlier getters may delete later properties or change enumerability.
     Local<Value> key, descriptor, enumerable, item;
     if (!keys->Get(ctx_, i).ToLocal(&key) ||
         !object->GetOwnPropertyDescriptor(ctx_, key.As<Name>()).ToLocal(&descriptor)) return false;
     if (descriptor->IsUndefined()) continue;
     if (!descriptor.As<Object>()->Get(ctx_, Key(vm_, "enumerable")).ToLocal(&enumerable)) return false;
     if (!enumerable->BooleanValue(vm_)) continue;
-    if (!Text(key) || !object->Get(ctx_, key).ToLocal(&item) || !Text(item)) return false;
+    auto entry = args.size();
+    Push(DataArg::Group);
+    if (!Convert(fields[0], key) || !object->Get(ctx_, key).ToLocal(&item) || !Convert(fields[1], item))
+      return false;
+    args[entry].payload = args.size() - entry - 1;
   }
+  args[start].payload = args.size() - start - 1;
   return true;
 }
 
+bool Arguments::Choice(const P& p, Local<Value> value) {
+  const P* fallback = nullptr;
+  for (auto& arm : Children(p)) {
+    if (arm.kind == P::Text) fallback = &arm;
+    if (!value->IsObject()) continue;
+    auto object = value.As<Object>();
+    switch (arm.kind) {
+      case P::Native: {
+        auto id = state_.Unwrap(object);
+        if (id && bindings_is_native(state_.session, id, arm.reserved_field)) {
+          Push(DataArg::Handle, id);
+          return Root(object);
+        }
+        break;
+      }
+      case P::Sequence: {
+        Local<Value> iterator;
+        if (!object->Get(ctx_, Symbol::GetIterator(vm_)).ToLocal(&iterator)) return false;
+        if (!iterator->IsNullOrUndefined()) return Sequence(arm, value, iterator);
+        break;
+      }
+      case P::Record: return Record(arm, object);
+      case P::ArrayBuffer: if (value->IsArrayBuffer()) return Convert(arm, value); break;
+      case P::View: if (value->IsArrayBufferView()) return Convert(arm, value); break;
+      default: break;
+    }
+  }
+  if (fallback) return Convert(*fallback, value);
+  if (value->IsUndefined() && (p.flags & P::Optional)) {
+    Push(DataArg::Missing);
+    return true;
+  }
+  return Invalid(vm_, "Value does not match a supported union member");
+}
+
+bool Arguments::Convert(const P& p, Local<Value> value) {
+  switch (p.kind) {
+    case P::Dictionary: {
+      if (!value->IsNullOrUndefined() && !value->IsObject()) return Invalid(vm_, "Expected a dictionary");
+      for (auto& field : Children(p)) {
+        Local<Value> item = Undefined(vm_);
+        if (value->IsObject() && !value.As<Object>()->Get(ctx_, state_.Text(field.name)).ToLocal(&item)) return false;
+        if (!Convert(field, item)) return false;
+      }
+      return true;
+    }
+    case P::Enumeration: {
+      Local<String> name;
+      if (!value->IsUndefined() && !value->ToString(ctx_).ToLocal(&name)) return false;
+      Id index = 0;
+      for (auto& option : Children(p)) {
+        if (name.IsEmpty() ? (option.flags & P::Optional) != 0 : name->StringEquals(state_.Text(option.name))) {
+          Push(DataArg::Enum, index);
+          return true;
+        }
+        ++index;
+      }
+      return Invalid(vm_, "Invalid enumeration value");
+    }
+    case P::Sequence: return Sequence(p, value);
+    case P::Union: return Choice(p, value);
+    case P::Record:
+      return value->IsObject() ? Record(p, value.As<Object>()) : Invalid(vm_, "Expected a record");
+    case P::Number:
+    case P::Text: {
+      if (value->IsUndefined()) {
+        if (p.reserved_field != absent) value = state_.Text(p.reserved_field);
+        else if (p.flags & P::Optional) {
+          Push(DataArg::Missing);
+          return true;
+        }
+      }
+      if (p.kind == P::Text) return Text(value);
+      double n;
+      if (!value->NumberValue(ctx_).To(&n)) return false;
+      Push(DataArg::Number, std::bit_cast<std::uint64_t>(n));
+      return true;
+    }
+    case P::Boolean: Push(DataArg::Boolean, value->BooleanValue(vm_)); return true;
+    case P::ArrayBuffer:
+    case P::View: {
+      if (p.kind == P::View ? !value->IsArrayBufferView() : !value->IsArrayBuffer())
+        return Invalid(vm_, "Expected a buffer source");
+      auto buffer = p.kind == P::View ? value.As<ArrayBufferView>()->Buffer() : value.As<ArrayBuffer>();
+      if (buffer->IsSharedArrayBuffer() || (!(p.flags & P::Resizable) && buffer->IsResizableByUserJavaScript()))
+        return Invalid(vm_, "Unsupported buffer source");
+      Push(DataArg::Bytes, roots_->Length());
+      return Root(value);
+    }
+    case P::Native: {
+      auto id = value->IsObject() ? state_.Unwrap(value.As<Object>()) : 0;
+      if (!id || !bindings_is_native(state_.session, id, p.reserved_field))
+        return Invalid(vm_, "Expected a native object");
+      Push(DataArg::Handle, id);
+      return Root(value);
+    }
+    case P::WriteBack: {
+      if (!value->IsUint8Array()) return Invalid(vm_, "Expected a Uint8Array");
+      auto target = value.As<Uint8Array>();
+      if (target->Buffer()->IsSharedArrayBuffer() || target->Buffer()->IsResizableByUserJavaScript())
+        return Invalid(vm_, "Expected a fixed length Uint8Array");
+      out_.destination = target;
+      out_.fields = Children(p).data();
+      Push(DataArg::Number, std::bit_cast<std::uint64_t>(static_cast<double>(target->Length())));
+      return true;
+    }
+    case P::Callable: return value->IsFunction() || Invalid(vm_, "Expected a function");
+    case P::Serialize: return true;  // The engine consumes the original JS graph.
+    case P::Object:
+      if (!value->IsObject()) return Invalid(vm_, "Expected an object");
+      return Root(value);
+    default: return Invalid(vm_, "Invalid argument conversion");
+  }
+}
+
 bool Arguments::Buffer(Local<Value> input, DataArg& out) {
-  if (!input->IsArrayBuffer() && !input->IsArrayBufferView()) return Invalid(vm_, "Expected a BufferSource");
   const bool view = input->IsArrayBufferView();
   auto buffer = view ? input.As<ArrayBufferView>()->Buffer() : input.As<ArrayBuffer>();
-  if (buffer->IsSharedArrayBuffer() || buffer->IsResizableByUserJavaScript())
-    return Invalid(vm_, "Expected a fixed length ArrayBuffer");
   const auto offset = view ? input.As<ArrayBufferView>()->ByteOffset() : 0;
   const auto n = view ? input.As<ArrayBufferView>()->ByteLength() : buffer->ByteLength();
   if (n > std::numeric_limits<Id>::max() || offset > buffer->ByteLength() || n > buffer->ByteLength() - offset)
@@ -135,88 +244,28 @@ bool Arguments::Buffer(Local<Value> input, DataArg& out) {
   return true;
 }
 
-bool Arguments::Parts(const Info& info, bool file) {
-  auto parts = Array::New(vm_);
-  if (file || !info[0]->IsUndefined()) {
-    if (!Each(ctx_, info[0], [&](Local<Value> value) {
-          if (!value->IsObject()) return Text(value);
-          const auto id = state_.Unwrap(value.As<Object>());
-          if (id && bindings_is_blob(state_.session, id)) {
-            args.push_back({DataArg::Handle, 0, id, nullptr});
-          } else if (value->IsArrayBuffer() || value->IsArrayBufferView()) {
-            args.push_back({DataArg::Bytes, 0, 0, nullptr});
-          } else {
-            return Text(value);
-          }
-          return parts->CreateDataProperty(ctx_, parts->Length(), value).FromMaybe(false);
-        })) return false;
+bool Arguments::Read(std::span<const P> params, const Info& info, LocalVector<Value>& transfer) {
+  for (Id i = 0; i < params.size(); ++i) {
+    auto& p = params[i];
+    // The root array must live outside the nested HandleScopes of JS iterators.
+    if (roots_.IsEmpty() && (p.flags >> 16 || p.kind == P::Native || p.kind == P::View || p.kind == P::ArrayBuffer))
+      roots_ = Array::New(vm_);
+    if (!Convert(p, info[i])) return false;
   }
-  // File and Blob dictionaries follow inherited Web IDL declaration order.
-  if (file) {
-    if (!Text(info[1])) return false;
-  } else {
-    args.emplace_back();
+  if (!params.empty() && params.front().kind == P::Serialize) {
+    for (Id i = 0; i < roots_->Length(); ++i) {
+      Local<Value> value;
+      if (!roots_->Get(ctx_, i).ToLocal(&value)) return false;
+      transfer.push_back(value);
+    }
+    return true;
   }
-  auto options = info[file ? 2 : 1];
-  Local<Value> value;
-  if (!Option(options, "endings", value)) return false;
-  bool native = false;
-  if (!value->IsUndefined()) {
-    Local<String> name;
-    if (!value->ToString(ctx_).ToLocal(&name)) return false;
-    native = name->StringEquals(Key(vm_, "native"));
-    if (!native && !name->StringEquals(Key(vm_, "transparent"))) return Invalid(vm_, "Invalid endings");
-  }
-  args.push_back({DataArg::Boolean, 0, native, nullptr});
-  if (!Option(options, "type", value) || !Text(value, "")) return false;
-  if (file) {
-    if (!Option(options, "lastModified", value) || !OptionalNumber(value)) return false;
-  } else {
-    args.emplace_back();
-  }
-  Id next = 0;
   for (auto& arg : args) {
-    if (arg.tag == DataArg::Handle) ++next;
     if (arg.tag != DataArg::Bytes) continue;
-    if (!parts->Get(ctx_, next++).ToLocal(&value) || !Buffer(value, arg)) return false;
+    Local<Value> value;
+    if (!roots_->Get(ctx_, static_cast<Id>(arg.payload)).ToLocal(&value) || !Buffer(value, arg)) return false;
   }
   return true;
-}
-
-bool Arguments::Read(DataShape shape, const Info& info) {
-  switch (shape) {
-    case DataShape::Empty: return true;
-    case DataShape::Wrapped: {
-      auto id = info[0]->IsObject() ? state_.Unwrap(info[0].As<Object>()) : 0;
-      if (!id) return Invalid(vm_, "Expected a native object");
-      args.push_back({DataArg::Handle, 0, id, nullptr});
-      return true;
-    }
-    case DataShape::Text: return Text(info[0]);
-    case DataShape::OptionalText: return Text(info[0], "");
-    case DataShape::TwoTexts: return Text(info[0]) && Text(info[1]);
-    case DataShape::OptionalSecond: return Text(info[0]) && (info[1]->IsUndefined() || Text(info[1]));
-    case DataShape::Params: return Params(info[0]);
-    case DataShape::ForEach: return info[0]->IsFunction() || Invalid(vm_, "Expected a function");
-    case DataShape::Blob:
-    case DataShape::File: return Parts(info, shape == DataShape::File);
-    case DataShape::Slice: return OptionalNumber(info[0]) && OptionalNumber(info[1]) && Text(info[2], "");
-    case DataShape::Decoder:
-      return Text(info[0], "utf-8") && Flag(info[1], "fatal") && Flag(info[1], "ignoreBOM");
-    case DataShape::Decode:
-      args.push_back({DataArg::Bytes, 0, 0, nullptr});
-      if (!info[0]->IsUndefined() && !info[0]->IsArrayBuffer() && !info[0]->IsArrayBufferView())
-        return Invalid(vm_, "Expected a BufferSource");
-      return Flag(info[1], "stream") && (info[0]->IsUndefined() || Buffer(info[0], args[0]));
-    case DataShape::EncodeInto:
-      if (!Text(info[0])) return false;
-      if (!info[1]->IsUint8Array()) return Invalid(vm_, "Expected a Uint8Array");
-      if (info[1].As<Uint8Array>()->Buffer()->IsResizableByUserJavaScript())
-        return Invalid(vm_, "Expected a fixed length Uint8Array");
-      Number(static_cast<double>(info[1].As<Uint8Array>()->Length()));
-      return true;
-    default: return false;
-  }
 }
 }  // namespace
 
@@ -228,9 +277,12 @@ bool Each(Local<Context> ctx, Local<Value> iterable, const Consume& consume) {
          Iterate(ctx, iterable, method, consume);
 }
 
-bool ReadData(State& state, DataShape shape, Id slot, const Info& info, DataReply& out) {
-  Arguments inputs(state);
-  if (!inputs.Read(shape, info)) return false;
+bool ReadData(State& state, Id slot, const Info& info, DataResult& out, LocalVector<Value>& transfer) {
+  Arguments inputs(state, out);
+  auto& row = state.view.slots[slot];
+  auto params = std::span(state.view.parameters + row.first, row.count);
+  if (!inputs.Read(params, info, transfer)) return false;
+  if (!params.empty() && params.front().kind == Parameter::Serialize) return true;
   auto realm = state.RealmId(state.vm->GetCurrentContext());
   return bindings_data(state.session, slot, realm, state.Unwrap(info.This()), inputs.args.data(),
                        inputs.args.size(), &out) || Invalid(state.vm, "Invalid data arguments");

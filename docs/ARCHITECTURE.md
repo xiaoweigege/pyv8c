@@ -1,5 +1,7 @@
 # 当前架构
 
+> **开发红线**：[AGENTS.md](../AGENTS.md) · [不能越过的边界](#不能越过的边界)。已有转换、结果和引擎能力足够时，普通 Web API 只改 Rust。
+
 pyv8c 是 Rust 主导的浏览器运行时。Python 提供公开 API、IDL/Environment 选择和明确登记的扩展点；C++ 为 V8 提供引擎适配、模板安装、JS 值转换和回调执行。普通 Web API 的默认调用路径不经过 Python，也不为每个方法增加 C++ 分支或公开 ABI opcode。
 
 ## 总体数据流
@@ -33,10 +35,10 @@ flowchart LR
 
 普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
 
-## 定时器与时间
+## 页面任务与时间
 
-- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。无定时器时阻塞收信，宿主操作和关闭可立即唤醒。定时器和宿主命令持续就绪时交替执行。
-- [V8 适配器](../src/cpp/bridge/timers.cpp)只在当前 Context 保存回调及参数。一次取出一个到期任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
+- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)在到期定时器和可交付的读取之间轮转，读取就绪时等待时间为零。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
+- [V8 适配器](../src/cpp/bridge/tasks.cpp)只在当前 Context 保存回调、参数和 resolver。一次取出一个就绪任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
 - [时间基准](../src/rust/web/src/timing.rs)使用单调时钟。导航请求在途时旧文档仍可运行，提交后新文档的 `performance.now()` 包含从发起导航到提交的时间。不同文档的 `performance` 对象和 timer ID 空间相互独立。
 
 ## 职责与代码位置
@@ -72,21 +74,21 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 ## DOM 事件与变更通知
 
-- [Rust 事件派发](../src/rust/web/src/events.rs)复用 EventTarget。派发开始时冻结节点到根的路径，按捕获、目标和冒泡推进。监听器中移动节点只改变下一次派发的路径。[V8 适配器](../src/cpp/bridge/effects.cpp)在当前调用内保活路径上的包装器，按 Rust 返回的步骤执行监听器。
-- [树变更入口](../src/rust/web/src/tree/records.rs)在存在观察注册时记录变更前的祖先、兄弟和旧值。[Rust 观察者](../src/rust/web/src/observers.rs)按选项筛选和去重，在每个 Realm 的首个待通知项上请求一个微任务。[V8 适配器](../src/cpp/bridge/observers.cpp)将它放入与 Promise、`queueMicrotask` 相同的队列。通知开始时确定本批观察者，轮到某个观察者才取走其记录，允许回调中继续修改 DOM 或断开其他观察者。
+- [Rust 事件派发](../src/rust/web/src/events.rs)复用 EventTarget。派发开始时冻结节点到根的路径，按捕获、目标和冒泡推进。监听器中移动节点只改变下一次派发的路径。[V8 适配器](../src/cpp/bridge/effects.cpp)在当前调用内保活路径上的包装器，按 Rust 返回的步骤执行监听器。宿主顶层派发允许在监听器返回后执行微任务检查点；同步 dispatchEvent 保留外层 JS 栈，终止中跳过检查点。
+- [树变更入口](../src/rust/web/src/tree/records.rs)在存在观察注册时记录变更前的祖先、兄弟和旧值。[Rust 观察者](../src/rust/web/src/observers.rs)按选项筛选和去重，持有各观察者有序的记录 ID 队列，决定取走、清空和解绑动作，在每个 Realm 的首个待通知项上请求一个微任务。C++ 中的集合只保活包装器，不决定交付顺序。[V8 适配器](../src/cpp/bridge/observers.cpp)将它放入与 Promise、`queueMicrotask` 相同的队列。通知开始时确定本批观察者，轮到某个观察者才取走其记录，允许回调中继续修改 DOM 或断开其他观察者。
 - [包装器关系](../src/rust/bindings/src/service/observer.rs)让静态列表保留已移除的节点。被观察目标持有观察者，注册本身不让观察者反向保活目标。宿主中止 JS 后清空未交付批次及临时注册，保留正常注册。文档退役时断开观察并释放回调。
 
 ## 数据对象与结构化克隆
 
 - [链接器](../src/rust/bindings/src/plan.rs)将数据对象的签名写入绑定计划。[输入适配](../src/cpp/bridge/data_inputs.cpp)读取字典、可迭代对象和字节视图，处理执行用户 getter 时的重入。进入 [Rust 数据绑定](../src/rust/bindings/src/data.rs)时，JS 转换已完成。普通属性无需按成员在 C++ 登记。
 - [URL 和参数列表](../src/rust/web/src/values.rs)按身份双向更新。V8 让 URL 保留同一个参数列表，单独保留列表不会反向保活 URL。迭代和 `forEach` 共用 Rust 游标，每一步读取最新条目。
-- [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。文档退役清除本 Realm 的登记与待交付读取。当前还没有页面 Fetch 对 Blob URL 的消费路径。
-- [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。序列化可能调用 getter，因此在序列化后再次验证传输列表。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
+- [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。当前还没有页面 Fetch 对 Blob URL 的消费路径。
+- [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。[Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先按类型和重复身份检查列表，序列化运行 getter 后再判断分离和可转移状态。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
 
 ## 不能越过的边界
 
 - 普通 Web API 的业务分支和状态放在 Rust；C++ 不维护第二份 DOM、网络、文档或生命周期状态。
-- C++ adapter 只用于 V8 专有能力，例如 JS 身份、包装器、访问器/拦截器、回调和 Promise resolver。不能因方法名称而新增专用 C++ 路由。
+- C++ adapter 只用于 V8 专有能力，例如 JS 身份、包装器、访问器/拦截器、回调和 Promise resolver。不能因方法名称而新增专用 C++ 路由，或以专用枚举替代方法名。参数默认值、字典字段、返回契约和版本差异进入 Rust 计划。
 - Python 回调只能由用户显式注册。默认 API 调用不能先转 Python 再转 Rust。
 - 跨线程不传 V8 Handle、Context、Python 对象或活的 DOM wrapper；以数据、ID 和 ticket 交接，并在 owner 校验代次/关闭状态。
 - 不把 IDL 暴露数当作行为实现数；真实行为与占位状态以[覆盖文档](WEB-API-BRIDGE-COVERAGE.md)和测试证据为准。

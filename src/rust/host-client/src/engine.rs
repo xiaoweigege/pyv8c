@@ -40,8 +40,8 @@ unsafe extern "C" {
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
-    fn nr_engine_timer_wait(page: *mut c_void) -> u64;
-    fn nr_engine_timer_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
+    fn nr_engine_task_wait(page: *mut c_void) -> u64;
+    fn nr_engine_task_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
     fn nr_engine_reset(page: *mut c_void);
     #[cfg(feature = "navigation")]
@@ -85,7 +85,7 @@ pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size
     }
 }
 
-pub(crate) enum TimerError {
+pub(crate) enum TaskError {
     Terminated,
     Failed(String),
 }
@@ -140,19 +140,19 @@ impl Session {
             nr_engine_trace(p, command.as_ptr(), command.len(), sink, data)
         })
     }
-    pub fn timer_wait(&self) -> Option<Duration> {
-        match unsafe { nr_engine_timer_wait(self.0.as_ptr()) } {
+    pub fn task_wait(&self) -> Option<Duration> {
+        match unsafe { nr_engine_task_wait(self.0.as_ptr()) } {
             u64::MAX => None,
             nanos => Some(Duration::from_nanos(nanos)),
         }
     }
-    pub fn run_timer(&self) -> Result<(), TimerError> {
+    pub fn run_task(&self) -> Result<(), TaskError> {
         let (status, text) =
-            self.invoke(|p, sink, data| unsafe { nr_engine_timer_run(p, sink, data) });
+            self.invoke(|p, sink, data| unsafe { nr_engine_task_run(p, sink, data) });
         match status {
             0 => Ok(()),
-            2 => Err(TimerError::Terminated),
-            _ => Err(TimerError::Failed(text)),
+            2 => Err(TaskError::Terminated),
+            _ => Err(TaskError::Failed(text)),
         }
     }
     pub fn reset(&self) {

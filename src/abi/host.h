@@ -29,8 +29,8 @@ __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* so
                                                   const char* filename, std::size_t filename_len,
                                                   Sink sink, void* data) noexcept;
 // Owner only. UINT64_MAX means no deadline. Run at most one due task.
-__declspec(dllexport) std::uint64_t nr_engine_timer_wait(EngineSession*) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_timer_run(EngineSession*, Sink, void*) noexcept;
+__declspec(dllexport) std::uint64_t nr_engine_task_wait(EngineSession*) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_task_run(EngineSession*, Sink, void*) noexcept;
 __declspec(dllexport) void nr_engine_interrupt(EngineSession*) noexcept;
 __declspec(dllexport) void nr_engine_reset(EngineSession*) noexcept;
 __declspec(dllexport) void nr_engine_destroy(EngineSession*) noexcept;

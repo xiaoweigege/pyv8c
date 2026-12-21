@@ -1,6 +1,8 @@
+mod callbacks;
 #[cfg(feature = "navigation")]
 mod navigation;
 mod operation;
+use callbacks::CallbackId;
 use operation::{Kind, Pending};
 
 use pyo3::{
@@ -46,13 +48,12 @@ type Input = (String, String, String, Option<String>, Option<Py<PyAny>>);
 fn process_override((interface, member, kind, fixed, callback): Input) -> PyResult<Override> {
     match (fixed, callback) {
         (Some(json), None) => Ok(Override::fixed(interface, member, kind, json)?),
-        (None, Some(callback)) => Ok(Override::callback(interface, member, kind, move |args| {
-            Python::try_attach(|py| -> PyResult<String> {
-                callback.call1(py, (args,))?.extract(py)
-            })
-            .ok_or_else(|| "Python interpreter is closing".to_string())?
-            .map_err(|e| e.to_string())
-        })?),
+        (None, Some(callback)) => {
+            let id = CallbackId::register(callback)?;
+            Ok(Override::callback(interface, member, kind, move |args| {
+                id.invoke(|callback| callback.call1((args,))?.extract())
+            })?)
+        }
         _ => Err(NativeError::new_err(
             "Expected either a value or a callback",
         )),

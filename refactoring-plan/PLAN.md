@@ -12,6 +12,7 @@
 | W3 | 事件循环和时间。复用 owner 唤醒和 V8 微任务队列，补齐定时器、单调时钟、嵌套与文档取消 | 已完成 |
 | W4 | 事件与观察。复用 EventTarget，沿动态树捕获与冒泡，实现 Event、CustomEvent、MutationObserver 和微任务顺序 | 已完成 |
 | W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 已完成 |
+| A1–A8 | W6 前核查 [架构红线](../AGENTS.md)，收敛参数计划、任务、克隆、观察者与跨线程回调 | 已完成 |
 | W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 待实施 |
 | W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 待实施 |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 待实施 |
@@ -66,7 +67,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 
 - [Rust 定时器](../src/rust/web/src/timers.rs)按 Realm 隔离。到期时间相同按入队顺序执行，两种定时器共享正整数 ID 和取消入口。第七次嵌套起最少 4 ms，重复任务按原节拍跳过错过的周期。长回调最多留下一个待执行的过期任务。
 - [页面 owner](../src/rust/host-client/src/owner.rs)等待原消息通道和最近截止时间，宿主任务与已到期定时器交替获得执行机会。每次只执行一个回调，独立票据复用平台 watchdog，预算 30 秒。普通回调异常记录到 stderr，未取消的 interval 继续运行。V8 终止时撤销当前 interval，跳过尚未开始的检查点。关闭中断活跃 JS 并解除等待。
-- [V8 回调](../src/cpp/bridge/timers.cpp)在所属 Context 中保存，支持函数、附加参数和字符串。Promise 与 queueMicrotask 排空后再结束当前嵌套层。新文档提交时释放旧定时器，提交前取消或请求失败保留原页面。保留旧 Context 时也解除回调引用。
+- [V8 回调](../src/cpp/bridge/tasks.cpp)在所属 Context 中保存，支持函数、附加参数和字符串。Promise 与 queueMicrotask 排空后再结束当前嵌套层。新文档提交时释放旧定时器，提交前取消或请求失败保留原页面。保留旧 Context 时也解除回调引用。
 - [Performance](../src/rust/web/src/timing.rs)提供同一 Window 的稳定对象、`now()` 和 `timeOrigin`。普通上下文采用 100 微秒量化，导航从提交给调度器时计时，包含网络等待。未实现后台节流、渲染帧、Performance Timeline 或跨源隔离的高精度策略。
 
 ### W3 验收
@@ -86,7 +87,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 
 - [事件派发](../src/rust/web/src/events.rs)复用 EventTarget。Rust 按派发开始时的树冻结路径，依次执行捕获、目标和可选的冒泡。捕获期间移动节点，本次仍沿原路径冒泡，下次才走新路径。支持 Event、CustomEvent、监听器增删与嵌套派发、取消和停止传播。
 - [树变更](../src/rust/web/src/tree/records.rs)按需记录子列表、属性和字符数据。[观察者](../src/rust/web/src/observers.rs)按过滤条件、旧值选项和子树关系合并通知，移出的子树在交付前仍可被观察。`takeRecords()` 同步取走记录，`disconnect()` 丢弃待取记录并解除注册。静态节点列表在移动后保留原节点身份。
-- [V8 桥接](../src/cpp/bridge/observers.cpp)按 Realm 把通知投入现有微任务队列。宿主终止 JS 时，V8 可能丢弃尚未执行的通知。owner 恢复时同步清理未交付批次与临时注册，保留已发生的 DOM 修改和正常注册，下一次修改可以重新排队。导航提交和关闭则断开旧文档观察并解除回调引用。内部绑定计划升至 v7，Engine ABI 仍为 NR6，Host SDK 仍为 16。
+- [V8 桥接](../src/cpp/bridge/observers.cpp)按 Realm 把通知投入现有微任务队列。宿主终止 JS 时，V8 可能丢弃尚未执行的通知。owner 恢复时同步清理未交付批次与临时注册，保留已发生的 DOM 修改和正常注册，下一次修改可以重新排队。导航提交和关闭则断开旧文档观察并解除回调引用。
 - 范围为普通 light DOM 和已接入的树变更入口。未覆盖 Shadow DOM 重定向与穿透、完整 UI 事件族、命名空间属性或同一 Agent 跨 Realm 的全局通知顺序。
 
 ### W4 验收
@@ -108,7 +109,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 - [Blob/File](../src/rust/web/src/binary.rs)支持混合字节视图、文本、已有 Blob、类型与时间信息、切片和 Promise 读取。字典按 Web IDL 顺序转换，非法 endings 立即中断。Blob URL 由创建文档登记，撤销和退役释放引用。W6 接入实际网络消费。
 - [编解码](../src/rust/web/src/encoding.rs)使用 `encoding_rs` 和 `base64`，支持 TextEncoder、encodeInto、流式 TextDecoder、fatal、BOM、atob 和 btoa。
 - [结构化克隆](../src/cpp/bridge/clone.cpp)复用 V8 序列化，保留循环、重复引用、Map、Date 和共享视图。Rust 负责 Blob、File、DOMException、DOMPoint 和 DOMRect（含只读类型）快照。重复、已分离或非法 transfer 失败不分离其他缓冲区。序列化后复核 getter 引起的嵌套分离，不重复读取属性。
-- [数据绑定](../src/rust/bindings/src/data.rs)替换事件通道中的字符串构造原型。内部绑定计划 v8，Engine ABI 为 NR6，Host SDK 为 16。两版各有 56 个原占位动作获得实现，11 个已有动作改道。未实现 Streams、跨文档 Blob URL 共享、跨源隔离共享缓冲区或 MessagePort 转移。详见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md)。
+- [数据绑定](../src/rust/bindings/src/data.rs)替换事件通道中的字符串构造原型。两版各有 56 个原占位动作获得实现，11 个已有动作改道。未实现 Streams、跨文档 Blob URL 共享、跨源隔离共享缓冲区或 MessagePort 转移。详见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md)。
 
 ### W5 验收
 
@@ -122,6 +123,35 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 |---|---:|---:|---:|---:|---:|
 | 3.15 | 9.24 | 693.31 | 162.08 | 19.85 | 1283.26 / 50.39 |
 | 3.15t | 9.37 | 693.72 | 163.27 | 19.57 | 1478.61 / 170.33 |
+
+## A1–A8 已完成 · W1–W5 架构边界整改
+
+基线为本地提交 `bad7dba`。后续开发先读仓库根目录的 [AGENTS.md](../AGENTS.md)。已有引擎能力足够时，普通成员只改 Rust；新增 V8 能力要说明所有权、调用和释放路径。[布局审计](../tools/check_layout.py)拦截已知违规模式，不能代替行为对照和代码审查。
+
+| 项目 | 完成内容与验证重点 |
+|---|---|
+| A1 固定差异 | [同页对照](../tools/compare_chrome.py)确认整改前两版 Chrome 的反射均无差异，但 Host 在第二个 DOMContentLoaded 监听器之后才运行第一个监听器的微任务，Blob 读取又早于已排队的微任务。补入行为、异常优先级与版本差异回归。 |
+| A2 参数计划 | [数据输入](../src/rust/bindings/src/plan/data.rs)和[事件选项](../src/rust/bindings/src/plan/effects.rs)在 Rust 链接签名、字典、联合、序列和默认值。V8 按计划读取，保留迭代器异常顺序，避免跨 getter 持有失效的缓冲区。按版本验证 TextDecoder 对可调整缓冲区的处理。 |
+| A3 任务与 Promise | [Rust 时间线](../src/rust/bindings/src/timing.rs)登记 Blob/File 读取票据，与定时器共用 [owner 唤醒](../src/rust/host-client/src/owner.rs)，一次交付一个任务。[V8](../src/cpp/bridge/tasks.cpp)保活回调与 resolver。验证微任务先于读取、取消、退役和显式覆盖的 Promise 返回契约。 |
+| A4 结构化克隆 | [Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先检查类型和重复身份，序列化后再判断分离状态。[V8](../src/cpp/bridge/clone.cpp)只读一次 getter，接收结果就绪后才提交分离。失败不回滚 getter 自身的副作用。 |
+| A5 观察者 | [Rust 观察者](../src/rust/web/src/observers.rs)管理记录队列、通知批次和临时注册。验证回调中取走其他观察者的记录、移除、重新注册和终止恢复。 |
+| A6 事件检查点 | [Rust 派发](../src/rust/web/src/events.rs)区分宿主与脚本来源。顶层宿主回调之间运行检查点，同步嵌套派发保留外层 JS 栈。普通异常报告后继续，终止时停止执行。 |
+| A7 接收者、集合与回调 | [链接器](../src/rust/bindings/src/plan.rs)决定 DOM 字典、索引和具名属性策略，按 145、154 分别验证 importNode。[PyO3 注册表](../src/rust/pyv8c/src/callbacks.rs)让跨线程闭包仅持回调 ID，调用与释放 Python 对象时不持有注册表锁。 |
+| A8 联合验收 | [内部 ABI](../docs/ABI.md)更新至 Engine NR7、Binding Plan 9，公开 Host SDK 保持 16。与 W5 的[操作清单](../docs/WEB-API-BRIDGE-COVERAGE.md)逐项核对，145 的 13,477 项和 154 的 13,886 项均无路由分类变化。 |
+
+### A1–A8 验收
+
+- 复用 `build/runtime-ninja`。Rust 15 项、原生 3 项、SDK 2 项通过。移除依赖旧私有读取表的单测，改由[原生](../src/tests/bindings.cpp)和[宿主](../src/tests/wheel.py)覆盖任务交付、退役与释放。单份 wheel 在 3.15、3.15t 各通过 17 项 pytest，均加载同一份 `_pyv8c.pyd`。格式、Clippy、Ruff、布局与 PyO3 审计通过。
+- 本机 Chrome 145.0.7632.162、154.0.8030.0 × 两种解释器 × Trace 关闭 / bindings / deep，12 组反射和行为对照通过。另 8 组参数与回调边界对照通过，包括监听器和观察者抛错各报告一次。
+- 两种解释器各预热后跑 5 轮，每轮导航 10 次。每次创建 1 MiB File、Blob URL 和克隆，在读取交付前取消或关闭。未观察到迟到回调，每轮关闭后均回到预热后的 20 个线程、128 个句柄。预热到末轮私有内存分别为 37.28 → 38.88 MiB、83.66 → 84.23 MiB。
+- [整页基准](../tools/bench_navigation.py)：单进程、1 个 Browser、4 个 Profile、64 页，预热 2 次，正式 5 轮每轮每页 4 次导航。首轮 3.15t 运行中内存从 1288.78 增至 1534.67 MiB。为复查该波动，按新、旧、旧、新交替复测，8 个进程各校验 4,224 个请求和页面结果。下表为整改前 → 后，每组两个独立进程的均值。P95 按进程分别计算，运行中内存取每个进程的轮末中位数再平均，并非峰值。
+
+| Python | 建页 ms/页 | 页/s | CPU ms/页 | P95 ms | 运行中 MiB | 关闭后 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 3.15 | 9.28 → 9.45 | 706.48 → 714.60 | 19.35 → 19.18 | 158.18 → 159.70 | 1164.14 → 1207.77 | 50.38 → 50.89 |
+| 3.15t | 9.41 → 9.19 | 687.89 → 699.14 | 19.89 → 19.74 | 173.13 → 167.85 | 1378.99 → 1246.55 | 167.12 → 162.26 |
+
+吞吐差异均小于 2%。首轮 3.15t 的内存增幅未稳定复现，3.15 运行中内存均值高 43.63 MiB。样本不足以断言稳定的性能或内存收益。下一阶段 W6 接入网络与主动取消；目前监听器选项的 `signal` 只读取和校验类型，尚不支持按 AbortSignal 自动解绑。
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

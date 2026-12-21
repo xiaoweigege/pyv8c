@@ -112,6 +112,8 @@ mod tag {
     pub const BOOLEAN: u32 = 3;
     pub const NODE: u32 = 4;
     pub const INDEX: u32 = 5;
+    pub const BOOLEAN_FIELD: u32 = 6;
+    pub const TEXT_FIELD: u32 = 7;
 }
 impl Services {
     fn arguments(&self, params: &[Parameter], inputs: &[Input]) -> Option<Vec<Argument>> {
@@ -131,7 +133,12 @@ impl Services {
         Some(match input.tag {
             tag::MISSING if param.optional() => Argument::Missing,
             tag::NULL if param.nullable() => Argument::Null,
-            tag::TEXT if matches!(param.kind, Text | NodeOrText | NullToEmpty | StringOptions) => {
+            // Legacy string creation options run ToString, but only a dictionary
+            // field can request a customized built-in element.
+            tag::TEXT if param.kind == Union => Argument::Missing,
+            tag::TEXT | tag::TEXT_FIELD
+                if matches!(param.kind, Text | NodeOrText | NullToEmpty | Union) =>
+            {
                 Argument::Text(if input.len == 0 {
                     String::new()
                 } else {
@@ -143,11 +150,11 @@ impl Services {
                     })
                 })
             }
-            tag::BOOLEAN
-                if matches!(param.kind, Boolean | BooleanField | InvertedBooleanOptions) =>
-            {
+            tag::BOOLEAN if matches!(param.kind, Boolean | Union) => {
                 Argument::Bool(input.payload != 0)
             }
+            tag::BOOLEAN_FIELD if param.kind == Dictionary => Argument::Bool(input.payload != 0),
+            tag::BOOLEAN_FIELD if param.kind == Union => Argument::BoolField(input.payload != 0),
             tag::NODE if matches!(param.kind, Node | NodeOrText) => {
                 Argument::Node(*self.graph.nodes.get(&input.payload)?)
             }

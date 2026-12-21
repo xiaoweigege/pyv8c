@@ -2,53 +2,54 @@
 //! snapshot only after all JS getters have finished. No JS or V8 handles here.
 mod binary;
 mod encoding;
-mod result;
+pub(crate) mod result;
+mod transfer;
 mod url;
 
 use crate::call::Session;
 use crate::reply;
 use pyv8c_web::{Action, Object, binary::Blob, exception::DomException};
 use result::{DataReply, Return};
-use std::{
-    collections::HashMap,
-    ffi::{CStr, c_char, c_void},
-    slice,
-};
+use std::{ffi::c_void, slice};
 
+// Trusted signatures describe domain inputs, not V8 argument positions.
+// A ZIP can expose a member but cannot select arbitrary adapters or defaults.
 #[derive(Clone, Copy)]
-#[repr(u32)]
 pub(crate) enum Input {
-    Empty,
     Text,
-    TwoTexts,
-    OptionalSecond,
-    Params,
-    ForEach,
-    OptionalText,
-    Blob,
-    File,
-    Slice,
-    Decoder,
-    Decode,
-    EncodeInto,
-    Clone,
-    Wrapped,
-}
-impl Input {
-    pub(crate) fn required(self) -> u32 {
-        match self {
-            Self::Text | Self::OptionalSecond | Self::ForEach | Self::Clone | Self::Wrapped => 1,
-            Self::TwoTexts | Self::File | Self::EncodeInto => 2,
-            _ => 0,
-        }
-    }
+    Boolean,
+    Integer,
+    ClampedInteger,
+    Optional(&'static Input, Option<&'static str>),
+    Dictionary(&'static str, &'static [(&'static str, Input)]),
+    Enum(&'static str, &'static [&'static str]),
+    Sequence(&'static Input),
+    StringRecord,
+    Union(&'static [Input]),
+    Native(&'static str),
+    Buffer,
+    View,
+    Span,
+    WriteBack(&'static str, [&'static str; 2]),
+    Callable,
+    Serialize,
+    Object,
+    AnyNull,
 }
 
-pub(crate) fn signature(owner: &str, key: &str, action: Action) -> Option<Input> {
+pub(crate) type Inputs = &'static [Input];
+pub(crate) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs> {
+    use Input::*;
     match owner {
         "URL" | "URLSearchParams" => url::signature(owner, key, action),
         "Blob" | "File" => binary::signature(owner, key, action),
-        "Window" if key == "structuredClone" && action == Action::Method => Some(Input::Clone),
+        "Window" if key == "structuredClone" && action == Action::Method => Some(&[
+            Serialize,
+            Dictionary(
+                "StructuredSerializeOptions",
+                &[("transfer", Optional(&Sequence(&Object), Some("[]")))],
+            ),
+        ]),
         _ => encoding::signature(owner, key, action),
     }
 }
@@ -60,7 +61,8 @@ enum Arg<'a> {
     Handle(u64),
     Number(f64),
     Boolean(bool),
-    Pairs,
+    Group(usize),
+    Enum(u64),
 }
 #[repr(C)]
 struct DataArg {
@@ -98,25 +100,10 @@ impl DataArg {
             3 => Arg::Handle(self.payload),
             4 => Arg::Number(f64::from_bits(self.payload)),
             5 => Arg::Boolean(self.payload != 0),
-            6 => Arg::Pairs,
+            6 => Arg::Group(self.payload.try_into().ok()?),
+            7 => Arg::Enum(self.payload),
             _ => return None,
         })
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct State {
-    pending: HashMap<u64, (u32, result::Read)>,
-}
-impl State {
-    pub(crate) fn retire(&mut self, realm: u32) {
-        self.pending.retain(|_, (owner, _)| *owner != realm);
-    }
-    fn take(&mut self, ticket: u64) -> Option<result::Read> {
-        self.pending.remove(&ticket).map(|(_, read)| read)
-    }
-    pub(crate) fn cancel(&mut self, id: u64) {
-        self.pending.remove(&id);
     }
 }
 
@@ -164,23 +151,6 @@ unsafe extern "C" fn bindings_data(
     })
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn bindings_cancel_reads(session: &mut Session, realm: u32) {
-    session.data.retire(realm);
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_complete(
-    session: *mut Session,
-    ticket: u64,
-    out: *mut DataReply,
-) -> bool {
-    reply(out, || {
-        let session = unsafe { session.as_mut() }?;
-        Some(session.data.take(ticket)?.complete())
-    })
-}
-
 fn publish(session: &mut Session, value: Object) -> Option<DataObject> {
     let brand = *session.plan.classes.get(value.interface())?;
     Some(DataObject {
@@ -190,8 +160,12 @@ fn publish(session: &mut Session, value: Object) -> Option<DataObject> {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bindings_is_blob(session: &Session, handle: u64) -> bool {
-    session.objects.get(&handle).and_then(Blob::get).is_some()
+extern "C" fn bindings_is_native(session: &Session, handle: u64, interface_name: u32) -> bool {
+    session
+        .objects
+        .get(&handle)
+        .zip(session.plan.try_name(interface_name))
+        .is_some_and(|(o, name)| o.supports(name))
 }
 
 #[unsafe(no_mangle)]
@@ -205,38 +179,4 @@ unsafe extern "C" fn bindings_clone_object(
         let object = session.objects.get(&source)?.structured_clone()?;
         publish(session, object)
     })
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_data_exception(
-    session: *mut Session,
-    name: *const c_char,
-    message: *const c_char,
-) -> DataObject {
-    let mut result = DataObject::default();
-    reply(&mut result, || {
-        let session = unsafe { session.as_mut() }?;
-        let text = |s: *const c_char| {
-            (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned())
-        };
-        let object = DomException::new(text(message)?, text(name)?).into_object();
-        publish(session, object)
-    });
-    result
-}
-
-#[test]
-fn canceled_and_already_consumed_tickets_are_not_reusable() {
-    use result::Read;
-    let mut state = State::default();
-    let blob = pyv8c_web::binary::BlobBuilder::new(false).finish(&[], None);
-    state.pending.insert(1, (7, Read::Text(blob.clone())));
-    state.pending.insert(2, (7, Read::Buffer(blob.clone())));
-    state.pending.insert(3, (8, Read::Bytes(blob)));
-    state.cancel(1);
-    assert!(state.take(1).is_none());
-    state.retire(7);
-    assert!(state.take(2).is_none());
-    assert!(matches!(state.take(3), Some(Read::Bytes(_))));
-    assert!(state.take(3).is_none());
 }

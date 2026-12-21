@@ -24,7 +24,8 @@ struct Interface {
     shape: u32,
     deferred: u32,
     error_prototype: u32,
-    indexed: u32,
+    indexed: plan::PropertyPolicy,
+    named: plan::PropertyPolicy,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -49,6 +50,8 @@ struct Slot {
     count: u32,
     required: u32,
     cache: u32,
+    returns_promise: u16,
+    input: plan::EffectInput,
 }
 #[repr(C)]
 #[derive(Default)]

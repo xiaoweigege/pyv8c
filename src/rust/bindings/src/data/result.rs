@@ -24,7 +24,7 @@ pub(super) enum Return {
     Deferred(Read),
 }
 
-pub(super) enum Read {
+pub(crate) enum Read {
     Text(Blob),
     Buffer(Blob),
     Bytes(Blob),
@@ -56,7 +56,7 @@ enum Kind {
 }
 #[repr(C)]
 #[derive(Default)]
-pub(super) struct DataReply {
+pub(crate) struct DataReply {
     kind: Kind,
     brand: u32,
     handle: u64,
@@ -79,6 +79,15 @@ enum Storage {
     },
 }
 impl DataReply {
+    pub(super) fn exception(object: super::DataObject) -> Self {
+        Self {
+            kind: Kind::Throw,
+            handle: object.handle,
+            brand: object.brand,
+            ..Default::default()
+        }
+    }
+
     fn payload(kind: Kind, storage: Storage) -> Self {
         let (data, size) = match &storage {
             Storage::Text(t) => (t.as_ptr().cast(), t.len()),
@@ -96,7 +105,7 @@ impl DataReply {
     }
 }
 impl Read {
-    pub(super) fn complete(self) -> DataReply {
+    pub(crate) fn complete(self) -> DataReply {
         match self {
             Self::Text(b) => DataReply::payload(Kind::Text, Storage::Text(b.text())),
             Self::Buffer(b) => DataReply::payload(Kind::Buffer, Storage::Blob(b)),
@@ -163,9 +172,7 @@ impl Return {
                     session,
                     DomException::new(message.into(), name.into()).into_object(),
                 )?;
-                out.handle = err.handle;
-                out.brand = err.brand;
-                Kind::Throw
+                return Some(DataReply::exception(err));
             }
             Self::TypeError(reason) | Self::RangeError(reason) => {
                 out.data = reason.as_ptr().cast();
@@ -189,8 +196,12 @@ impl Return {
                 Kind::ForEach
             }
             Self::Deferred(read) => {
-                out.handle = session.allocate_id();
-                session.data.pending.insert(out.handle, (realm, read));
+                // A retained method of a retired Realm has no task destination.
+                let ticket = session.allocate_id();
+                if let Some(timeline) = session.timelines.get_mut(&realm) {
+                    timeline.reads.push_back((ticket, read));
+                    out.handle = ticket;
+                }
                 Kind::Deferred
             }
         };

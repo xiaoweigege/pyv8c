@@ -1,19 +1,18 @@
 //! URL ↔ searchParams associations are local to the bindings session. V8
 //! retains the [SameObject] list; holding only the list does not root the URL.
-use super::{Action, Arg, Input, Return, Session};
+use super::{Action, Arg, Input, Inputs, Return, Session};
 use pyv8c_web::values::{Address, Mode, Params, cursor};
 
-pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Input> {
+pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs> {
     use Action::*;
+    use Input::*;
     Some(match (owner, key, action) {
-        ("URL", "createObjectURL", Static) => Input::Wrapped,
-        ("URL", "revokeObjectURL", Static) => Input::Text,
+        ("URL", "createObjectURL", Static) => &[Native("Blob")],
+        ("URL", "revokeObjectURL", Static) => &[Text],
         ("URL", "constructor", Construct) | ("URL", "parse" | "canParse", Static) => {
-            Input::OptionalSecond
+            &[Text, Optional(&Text, None)]
         }
-        ("URL", "origin" | "searchParams", Get) | ("URL", "toJSON" | "toString", Method) => {
-            Input::Empty
-        }
+        ("URL", "origin" | "searchParams", Get) | ("URL", "toJSON" | "toString", Method) => &[],
         (
             "URL",
             "href" | "protocol" | "username" | "password" | "host" | "hostname" | "port"
@@ -21,20 +20,21 @@ pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Input>
             Get | Set,
         ) => {
             if action == Set {
-                Input::Text
+                &[Text]
             } else {
-                Input::Empty
+                &[]
             }
         }
-        ("URLSearchParams", "constructor", Construct) => Input::Params,
-        ("URLSearchParams", "append" | "set", Method) => Input::TwoTexts,
-        ("URLSearchParams", "delete" | "has", Method) => Input::OptionalSecond,
-        ("URLSearchParams", "get" | "getAll", Method) => Input::Text,
+        ("URLSearchParams", "constructor", Construct) => &[Optional(
+            &Union(&[Sequence(&Sequence(&Text)), StringRecord, Text]),
+            Some(r#""""#),
+        )],
+        ("URLSearchParams", "append" | "set", Method) => &[Text, Text],
+        ("URLSearchParams", "delete" | "has", Method) => &[Text, Optional(&Text, None)],
+        ("URLSearchParams", "get" | "getAll", Method) => &[Text],
         ("URLSearchParams", "size", Get)
-        | ("URLSearchParams", "sort" | "toString" | "keys" | "entries" | "values", Method) => {
-            Input::Empty
-        }
-        ("URLSearchParams", "forEach", Method) => Input::ForEach,
+        | ("URLSearchParams", "sort" | "toString" | "keys" | "entries" | "values", Method) => &[],
+        ("URLSearchParams", "forEach", Method) => &[Callable],
         _ => return None,
     })
 }
@@ -128,29 +128,31 @@ fn address(
     Some(Return::Text(url.read(key)?))
 }
 
-fn init(args: &[Arg<'_>]) -> Option<Params> {
-    Some(match args {
-        [] => Params::from_query(""),
+// Only after Web IDL conversion of the entire nested sequence does the URL
+// algorithm check pair lengths. A later getter/iterator exception wins.
+fn init(args: &[Arg<'_>]) -> Option<Return> {
+    let params = match args {
         [Arg::Text(raw)] => Params::from_query(&String::from_utf16_lossy(raw)),
-        [Arg::Pairs, items @ ..] => {
-            let (pairs, tail) = items.as_chunks::<2>();
-            if !tail.is_empty() {
-                return None;
+        [Arg::Group(n), items @ ..] if *n == items.len() => {
+            let mut items = items;
+            let mut pairs = Vec::with_capacity(items.len() / 3);
+            while !items.is_empty() {
+                let [Arg::Group(2), name, value, rest @ ..] = items else {
+                    return Some(Return::TypeError("Expected a name-value pair"));
+                };
+                pairs.push((text(name)?, text(value)?));
+                items = rest;
             }
-            Params::from_pairs(
-                pairs
-                    .iter()
-                    .map(|[k, v]| Some((text(k)?, text(v)?)))
-                    .collect::<Option<_>>()?,
-            )
+            Params::from_pairs(pairs)
         }
         _ => return None,
-    })
+    };
+    Some(Return::Bind(params.object()))
 }
 
 fn params(session: &mut Session, key: &str, receiver: u64, args: &[Arg<'_>]) -> Option<Return> {
     if key == "constructor" {
-        return Some(Return::Bind(init(args)?.object()));
+        return init(args);
     }
     let list = Params::from_object(session.objects.get_mut(&receiver)?)?;
     let name = || text(args.first()?);

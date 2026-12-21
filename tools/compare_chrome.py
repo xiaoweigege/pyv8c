@@ -17,7 +17,14 @@ HTML = b"""<!doctype html><html><head><title> N4 &amp; test </title></head>
 <body><div id="fixture" data-count="2">one<span>two</span></div>
 <script>
   globalThis.sequence = ['inline:' + document.readyState];
-  document.addEventListener('DOMContentLoaded', () => sequence.push('dom:' + document.readyState));
+  for (const type of ['DOMContentLoaded', 'sync']) {
+    document.addEventListener(type, () => {
+      sequence.push(type + ':' + document.readyState);
+      Promise.resolve().then(() => sequence.push(type + ':micro'));
+    });
+    document.addEventListener(type, () => sequence.push(type + ':second'));
+  }
+  document.dispatchEvent(new Event('sync'));
   window.addEventListener('load', event => {
     globalThis.loadTargets = [event.target === document, event.currentTarget === window];
     sequence.push('load:' + document.readyState);
@@ -154,12 +161,23 @@ PROBE_DISPATCH = """(() => {
     leaf.addEventListener(method, () => stopped.push('unreachable'));
     leaf.dispatchEvent(new Event(method, {bubbles:true}));
   }
-  const detail = {}, custom = new CustomEvent('detail', {detail, bubbles:true});
+  const options = [], detail = {};
+  const custom = new CustomEvent('detail', {
+    get detail() { options.push('detail'); return detail; },
+    get composed() { options.push('composed'); },
+    get bubbles() { options.push('bubbles'); return true; },
+  });
+  try {
+    root.addEventListener('test', () => {}, {
+      get signal() { options.push('signal'); return {}; },
+      get passive() { options.push('passive'); return false; },
+    });
+  } catch (e) { options.push(e.name); }
   const identity = [custom instanceof Event, custom.detail === detail];
   root.addEventListener('detail', e => identity.push(e === custom, e.detail === detail));
   leaf.dispatchEvent(custom);
   root.remove();
-  return JSON.stringify({order, paths, first, second, after, stopped, identity});
+  return JSON.stringify({order, paths, first, second, after, stopped, identity, options});
 })()"""
 
 
@@ -210,6 +228,18 @@ PROBE_MUTATIONS = """(() => {
   leaf.setAttribute('ignored', 'discard');
   drain.disconnect();
   state.pending = drain.takeRecords().length;
+  // A previous callback can drain a later observer in the same batch.
+  const taken = state.reentrant = [], box = document.createElement('p');
+  const first = new MutationObserver(() => {
+    first.disconnect();
+    taken.push(...second.takeRecords().map(r => r.attributeName));
+    box.setAttribute('z', '1');
+  });
+  const second = new MutationObserver(rs => taken.push(rs.map(r => r.attributeName)));
+  first.observe(box, {attributes:true});
+  second.observe(box, {attributes:true});
+  box.setAttribute('x', '1');
+  box.setAttribute('y', '2');
   Promise.resolve().then(() => state.order.push('after'));
   queueMicrotask(() => state.order.push('queued'));
   state.order.push('sync');
@@ -278,9 +308,25 @@ PROBE_DATA = r"""(() => {
     error(() => structuredClone({}, {transfer:[keep, buffer]})),
     error(() => structuredClone({file, bad:document}, {transfer:[keep]})), keep.byteLength];
 
-  // Compare the values in request order; task latency and completion order can differ.
+  const changes = [], rab = new ArrayBuffer(3, {maxByteLength:8});
+  const other = document.implementation.createHTMLDocument();
+  data.conversions = [
+    error(() => new URLSearchParams([['short'], {[Symbol.iterator]() { throw new RangeError(); }}])),
+    error(() => new TextDecoder().decode(rab, {get stream(){changes.push('stream'); return false;}})),
+    error(() => new Blob([rab], {get type(){changes.push('type'); return '';}})), changes,
+    error(() => document.createElement('div', {is:null})),
+    error(() => document.createElement('div', 'x')),
+    other.importNode(document.body, null).childNodes.length,
+    error(() => other.importNode(document.body, {customElementRegistry:null,
+      get selfOnly(){changes.push('selfOnly'); return false;}})),
+    error(() => structuredClone({get value(){throw new RangeError();}}, {transfer:[buffer]}))
+  ];
+  // Check a task boundary without prescribing an order between independent reads.
+  const order = data.readOrder = [];
+  const readText = copy.blob.text().then(text => {order.push('read'); return text;});
+  Promise.resolve().then(() => order.push(1)).then(() => order.push(2)).then(() => order.push(3));
   globalThis.w5Data = null;
-  Promise.all([copy.blob.text(), copy.file.arrayBuffer(), blob.bytes()]).then(([text, ab, bytes]) => {
+  Promise.all([readText, copy.file.arrayBuffer(), blob.bytes()]).then(([text, ab, bytes]) => {
     data.blob = [text, ab instanceof ArrayBuffer, [...new Uint8Array(ab)], bytes instanceof Uint8Array, [...bytes]];
     globalThis.w5Data = data;
   }).catch(e => { globalThis.w5Data = {error:e.name}; });

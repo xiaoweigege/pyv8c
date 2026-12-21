@@ -1,7 +1,7 @@
 //! Effect adapters own no V8 values: callbacks and wrapper associations stay in V8.
 use pyv8c_web::{
     Action,
-    events::{Dispatch, Step},
+    events::{Dispatch, Source, Step},
 };
 use std::collections::HashMap;
 
@@ -17,43 +17,6 @@ impl Effects {
     }
 }
 
-pub(crate) fn supports(interface: &str, key: &str) -> bool {
-    matches!(
-        (interface, key),
-        (
-            "EventTarget",
-            "constructor" | "addEventListener" | "removeEventListener" | "dispatchEvent"
-        ) | (
-            "Event",
-            "constructor"
-                | "type"
-                | "bubbles"
-                | "cancelable"
-                | "composed"
-                | "target"
-                | "currentTarget"
-                | "eventPhase"
-                | "isTrusted"
-                | "defaultPrevented"
-                | "cancelBubble"
-                | "preventDefault"
-                | "stopPropagation"
-                | "stopImmediatePropagation"
-                | "returnValue"
-                | "srcElement"
-                | "composedPath"
-        ) | ("CustomEvent", "constructor" | "detail")
-            | (
-                "MutationObserver",
-                "constructor" | "observe" | "disconnect" | "takeRecords"
-            )
-            | (
-                "Window",
-                "queueMicrotask" | "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval"
-            )
-    )
-}
-
 use crate::{call::Session, reply};
 use pyv8c_web::events::{self, Listener};
 use std::{
@@ -61,28 +24,6 @@ use std::{
     slice,
 };
 
-#[repr(u32)]
-#[derive(Clone, Copy)]
-enum Input {
-    Empty = 1,
-    TextOptions,
-    CallbackOptions,
-    Wrapped,
-    Function,
-    Timer,
-    TimerId,
-    CustomOptions,
-    Observer,
-    Watch,
-    Boolean,
-}
-
-#[repr(C)]
-struct Spec {
-    input: Input,
-    required: u32,
-    options: *const u8,
-}
 #[repr(C)]
 struct Args {
     receiver: u64,
@@ -122,13 +63,13 @@ pub(crate) enum Kind {
 #[derive(Default)]
 pub(crate) struct Output {
     kind: Kind,
-    release: u32,
+    release: bool,
+    checkpoint: bool,
     value: u64,
-    text: *const u16,
+    data: *const std::ffi::c_void,
     length: usize,
 }
-const _: () =
-    assert!(size_of::<Spec>() == 16 && size_of::<Args>() == 48 && size_of::<Output>() == 32);
+const _: () = assert!(size_of::<Args>() == 48 && size_of::<Output>() == 32);
 
 impl Output {
     pub(crate) fn new(kind: Kind, value: u64) -> Self {
@@ -141,71 +82,24 @@ impl Output {
     fn boolean(value: bool) -> Self {
         Self::new(Kind::Boolean, value.into())
     }
-}
-
-fn operation(session: &Session, slot: u32) -> Option<(&str, &str)> {
-    let slot = session.plan.slots.get(slot as usize)?;
-    let owner = session.plan.interfaces.get(slot.owner as usize)?;
-    let interface = session.name(owner.name);
-    let key = session.name(slot.member);
-    supports(interface, key).then_some((interface, key))
-}
-
-fn spec(session: &Session, slot: u32, id: u64, global: bool) -> Option<Spec> {
-    use Input::*;
-    let (owner, key) = operation(session, slot)?;
-    if key != "constructor"
-        && !(global && owner == "Window")
-        && !session
-            .objects
-            .get(&id)
-            .is_some_and(|obj| obj.supports(owner))
-    {
-        return None;
+    pub(crate) fn slice<T>(kind: Kind, values: &[T]) -> Self {
+        Self {
+            kind,
+            data: values.as_ptr().cast(),
+            length: values.len(),
+            ..Default::default()
+        }
     }
-    let (input, required, options) = match (owner, key) {
-        ("Event", "constructor") => (TextOptions, 1, &b"bubbles\0cancelable\0composed\0\0"[..]),
-        ("CustomEvent", "constructor") => {
-            (CustomOptions, 1, &b"bubbles\0cancelable\0composed\0\0"[..])
-        }
-        ("MutationObserver", "constructor") => (Observer, 1, &b"\0"[..]),
-        ("MutationObserver", "observe") => (Watch, 1, &b"attributeFilter\0attributeOldValue\0attributes\0characterData\0characterDataOldValue\0childList\0subtree\0\0"[..]),
-        ("Event", "cancelBubble" | "returnValue")
-            if session.plan.actions[slot as usize] == Action::Set =>
-        {
-            (Boolean, 0, &b"\0"[..])
-        }
-        (_, "addEventListener") => (CallbackOptions, 2, &b"capture\0once\0passive\0\0"[..]),
-        (_, "removeEventListener") => (CallbackOptions, 2, &b"capture\0\0"[..]),
-        (_, "dispatchEvent") => (Wrapped, 1, &b"\0"[..]),
-        ("Window", "setTimeout" | "setInterval") => (Timer, 1, &b"\0"[..]),
-        ("Window", "clearTimeout" | "clearInterval") => (TimerId, 0, &b"\0"[..]),
-        (_, "queueMicrotask") => (Function, 1, &b"\0"[..]),
-        _ => (Empty, 0, &b"\0"[..]),
-    };
-    Some(Spec {
-        input,
-        required,
-        options: options.as_ptr(),
-    })
 }
 
 fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<Output> {
     let plan = session.plan.clone();
     let index = plan.slots.get(slot as usize)?;
-    let owner = std::ffi::CStr::from_bytes_until_nul(
-        &plan.strings[plan.interfaces.get(index.owner as usize)?.name as usize..],
-    )
-    .ok()?
-    .to_str()
-    .ok()?;
-    let key = std::ffi::CStr::from_bytes_until_nul(&plan.strings[index.member as usize..])
-        .ok()?
-        .to_str()
-        .ok()?;
-    if !supports(owner, key) {
+    if index.kind != crate::plan::CALLBACK {
         return None;
     }
+    let owner = plan.name(plan.interfaces.get(index.owner as usize)?.name);
+    let key = plan.name(index.member);
     if owner == "MutationObserver" {
         return super::service::observer::operation(
             session,
@@ -301,7 +195,7 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
                 ..Default::default()
             });
         };
-        return dispatch(session, receiver, args.argument, false);
+        return dispatch(session, receiver, args.argument, Source::Script);
     }
     let event = session.objects.get_mut(&receiver)?;
     if plan.actions[slot as usize] == Action::Set {
@@ -316,12 +210,7 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
     let state = events::state(event)?;
     Some(match key {
         "detail" => Output::new(Kind::Detail, 0),
-        "type" => Output {
-            kind: Kind::Text,
-            text: state.kind.as_ptr(),
-            length: state.kind.len(),
-            ..Default::default()
-        },
+        "type" => Output::slice(Kind::Text, &state.kind),
         "target" | "srcElement" => Output::new(Kind::Reference, state.target),
         "currentTarget" => Output::new(Kind::Reference, state.current_target),
         "composedPath" => Output::new(Kind::Sequence, receiver),
@@ -345,7 +234,7 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
     })
 }
 
-fn dispatch(session: &mut Session, receiver: u64, event: u64, trusted: bool) -> Option<Output> {
+fn dispatch(session: &mut Session, receiver: u64, event: u64, source: Source) -> Option<Output> {
     let path = session.event_path(receiver)?;
     let window_document = session.window_document(*path.last()?);
     let is_node = session.is_node(receiver);
@@ -353,7 +242,7 @@ fn dispatch(session: &mut Session, receiver: u64, event: u64, trusted: bool) -> 
         path,
         session.objects.get_mut(&event)?,
         is_node,
-        trusted,
+        source,
         window_document,
     )?;
     session.effects.dispatches.insert(event, dispatch);
@@ -395,11 +284,16 @@ fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> 
             let current = dispatch.path()[index];
             let [target, event] = session.objects.get_disjoint_mut([&current, &argument]);
             match dispatch.next(target?, event?)? {
-                Step::Invoke { callback, release } => {
+                Step::Invoke {
+                    callback,
+                    release,
+                    checkpoint,
+                } => {
                     return Some(Output {
                         kind: Kind::Invoke,
                         value: callback,
-                        release: release.into(),
+                        release,
+                        checkpoint,
                         length: index,
                         ..Default::default()
                     });
@@ -436,7 +330,7 @@ unsafe extern "C" fn bindings_lifecycle(
             false,
         );
         let id = session.insert(event);
-        let Some(mut result) = dispatch(session, target, id, true) else {
+        let Some(mut result) = dispatch(session, target, id, Source::Host) else {
             session.objects.remove(&id);
             return None;
         };
@@ -453,18 +347,6 @@ unsafe extern "C" fn bindings_global(session: *mut Session) -> u64 {
     .unwrap_or(0)
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_effect_spec(
-    session: *const Session,
-    slot: u32,
-    receiver: u64,
-    global: bool,
-    out: *mut Spec,
-) -> bool {
-    reply(out, || {
-        spec(unsafe { session.as_ref() }?, slot, receiver, global)
-    })
-}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_effect(
     session: *mut Session,

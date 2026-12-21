@@ -1,5 +1,4 @@
 #include "bridge/collections.h"
-#include "bridge/data.h"
 #include <stdexcept>
 
 namespace pyv8c::bridge {
@@ -78,25 +77,6 @@ Local<Object> Prototype(Local<Context> ctx, Local<String> tag) {
   return proto;
 }
 
-void Settle(const Info& info) {
-  auto* vm = info.GetIsolate();
-  auto ctx = vm->GetCurrentContext();
-  auto data = info.Data().As<Object>();
-  auto& state = Current(ctx);
-  const auto ticket = state.Unwrap(data);
-  auto resolver = data->GetInternalField(1).As<Value>().As<Promise::Resolver>();
-  DataResult output;
-  // A discarded checkpoint or retired Realm may have canceled the read.
-  if (!bindings_complete(state.session, ticket, &output)) return;
-  auto result = DataValue(vm, output);
-  if (result.IsEmpty()) {
-    if (vm->IsExecutionTerminating()) return;
-    auto error = Exception::RangeError(String::NewFromUtf8Literal(vm, "Result is too large"));
-    if (resolver->Reject(ctx, error).IsNothing()) return;
-    return;
-  }
-  if (resolver->Resolve(ctx, result).IsNothing()) return;
-}
 }  // namespace
 
 void ReturnIterator(State& state, const Info& info, const DataReply& output) {
@@ -140,31 +120,4 @@ void ForEach(State& state, const Info& info, std::uint64_t cursor) {
   }
 }
 
-void ReturnPromise(State& state, const Info& info, std::uint64_t ticket) {
-  auto* vm = state.vm;
-  auto ctx = vm->GetCurrentContext();
-  Local<Promise::Resolver> resolver;
-  if (!Promise::Resolver::New(ctx).ToLocal(&resolver)) {
-    bindings_release(state.session, ticket);
-    return;
-  }
-  // The queue owns the resolver. If termination discards the job, the weak
-  // wrapper's normal release callback retires the Rust ticket as well.
-  auto type = ObjectTemplate::New(vm);
-  type->SetInternalFieldCount(2);
-  Local<Object> data;
-  if (!type->NewInstance(ctx).ToLocal(&data)) {
-    bindings_release(state.session, ticket);
-    return;
-  }
-  state.Bind(data, ticket);
-  data->SetInternalField(1, resolver);
-  Local<Function> task;
-  if (!Function::New(ctx, Settle, data, 0, ConstructorBehavior::kThrow).ToLocal(&task)) {
-    bindings_release(state.session, ticket);
-    return;
-  }
-  ctx->GetMicrotaskQueue()->EnqueueMicrotask(vm, task);
-  info.GetReturnValue().Set(resolver->GetPromise());
-}
 }  // namespace pyv8c::bridge

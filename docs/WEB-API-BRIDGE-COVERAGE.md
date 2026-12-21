@@ -32,6 +32,14 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 | 145.0.7632.162 | 896 | 200 | 34 | 67 | 8071 | 405 |
 | 154.0.8030.0 | 917 | 200 | 34 | 67 | 8402 | 405 |
 
+### A1–A8 边界复核
+
+两版均与 W5 的逐操作报告一致（145：13,477 项，154：13,886 项，分类变化均为 0）。本批修正现有行为和状态归属，不增加覆盖数。
+
+- [Rust 输入计划](../src/rust/bindings/src/plan/data.rs)决定参数组合、字典读取顺序、默认值和版本差异。[回调选项](../src/rust/bindings/src/plan/effects.rs)复用同一参数表。监听器的 signal 字段只做读取和类型检查，AbortSignal 主动解绑留给 W6。
+- [Rust 时间线](../src/rust/bindings/src/timing.rs)调度 Blob/File 读取，V8 只持有 resolver。Promise 占位、原生实现及显式覆盖遵循同一返回契约。结构化克隆策略和 MutationObserver 的记录队列均由 Rust 管理。
+- [同页测试](../tools/compare_chrome.py)检查脚本同步派发与宿主派发的微任务顺序、观察者重入、参数转换顺序、传输失败和不同版本的 importNode 与可调整缓冲区。验收数据见[计划](../refactoring-plan/PLAN.md)。
+
 ### W5 数据对象
 
 与 W4 逐个动作比对，两版均有 54 个普通占位、2 个 Promise 占位转入 `rust_data`。另有 11 个原 `rust_effect` 动作迁入同一通道，不计作新增能力。其余动作分类不变。`structuredClone` 的对象图处理依赖 V8，路由分类反映绑定入口。
