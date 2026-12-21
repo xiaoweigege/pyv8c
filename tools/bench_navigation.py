@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 root = Path.cwd()
@@ -16,7 +17,7 @@ idl = root / "idls/154.0.8030.0.zip"
 clock = time.perf_counter
 
 
-async def worker(port):
+async def worker(port, *, options=None, observe=None):
     from pyv8c import _pyv8c
     from pyv8c.async_api import Browser
 
@@ -46,7 +47,7 @@ async def worker(port):
         sha=hashlib.sha256(Path(_pyv8c.__file__).read_bytes()).hexdigest(),
         before=mem(),
     )
-    async with Browser(idl_path=str(idl)) as browser:
+    async with Browser(idl_path=str(idl), **(options or {})) as browser:
         profiles = [await browser.new_profile() for _ in range(4)]
         start = clock()
         pages = [await profiles[i % 4].new_page() for i in range(64)]
@@ -88,6 +89,8 @@ async def worker(port):
                     resources=resources(),
                 )
             )
+        if observe is not None:
+            data.update(await observe(pages))
     data["closed"] = mem()
     data["on_close"] = resources()
     await asyncio.sleep(0.25)
@@ -100,9 +103,8 @@ async def worker(port):
     print(json.dumps(data))
 
 
-async def main():
-    out.mkdir(parents=True, exist_ok=True)
-    samples = {}
+@asynccontextmanager
+async def fixture():
     seen = Counter()
 
     async def serve(reader, writer):
@@ -138,6 +140,39 @@ async def main():
 
     expected = Counter(f"/{i}/{name}" for i in range(1408) for name in ("page", "a.js", "b.js"))
     async with await asyncio.start_server(serve, "127.0.0.1", 0, backlog=256) as server:
+
+        async def run(abi, exe, script, *args):
+            seen.clear()
+            proc = await asyncio.create_subprocess_exec(
+                str(exe),
+                "-I",
+                script,
+                str(server.sockets[0].getsockname()[1]),
+                *args,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                raw, _ = await asyncio.wait_for(proc.communicate(), 180)
+            except TimeoutError:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=True)
+                raise
+            assert proc.returncode == 0 and seen == expected, (
+                proc.returncode,
+                len(seen),
+                seen.total(),
+            )
+            row = json.loads(raw)
+            assert row["gil"] == (abi == "315")
+            row.update(requests=seen.total(), abi=abi)
+            return row
+
+        yield run
+
+
+async def main():
+    out.mkdir(parents=True, exist_ok=True)
+    samples = {}
+    async with fixture() as run:
         for abi in ("315", "315t"):
             for idx, kind in enumerate(("old", "new", "new", "old")):
                 exe = (
@@ -149,28 +184,9 @@ async def main():
                     )
                     / "Scripts/python.exe"
                 )
-                seen.clear()
-                proc = await asyncio.create_subprocess_exec(
-                    str(exe),
-                    "-I",
-                    __file__,
-                    str(server.sockets[0].getsockname()[1]),
-                    stdout=subprocess.PIPE,
-                )
-                try:
-                    raw, _ = await asyncio.wait_for(proc.communicate(), 180)
-                except TimeoutError:
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=True)
-                    raise
-                assert proc.returncode == 0 and seen == expected, (
-                    proc.returncode,
-                    len(seen),
-                    seen.total(),
-                )
-                row = json.loads(raw)
-                assert row["gil"] == (abi == "315")
+                row = await run(abi, exe, __file__)
                 samples.setdefault(abi + kind, []).append(row)
-                row.update(requests=seen.total(), abi=abi, kind=kind)
+                row["kind"] = kind
                 (out / f"{abi}-{idx}-{kind}.json").write_bytes(json.dumps(row).encode())
                 print(
                     abi,
@@ -192,4 +208,5 @@ async def main():
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
 
 
-asyncio.run(main() if len(sys.argv) == 1 else worker(sys.argv[1]))
+if __name__ == "__main__":
+    asyncio.run(main() if len(sys.argv) == 1 else worker(sys.argv[1]))

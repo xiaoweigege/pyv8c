@@ -26,10 +26,19 @@ unsafe extern "C" {
         page: *mut c_void,
         source: *const u8,
         len: usize,
+        filename: *const u8,
+        filename_len: usize,
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
     fn nr_engine_diagnostics(page: *mut c_void, reset: bool, sink: Sink, data: *mut c_void) -> i32;
+    fn nr_engine_trace(
+        page: *mut c_void,
+        command: *const u8,
+        len: usize,
+        sink: Sink,
+        data: *mut c_void,
+    ) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
     fn nr_engine_reset(page: *mut c_void);
     #[cfg(feature = "navigation")]
@@ -37,6 +46,8 @@ unsafe extern "C" {
         page: *mut c_void,
         source: *const u8,
         len: usize,
+        filename: *const u8,
+        filename_len: usize,
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
@@ -115,6 +126,11 @@ impl Session {
     pub fn diagnostics(&self, reset: bool) -> Result<String, String> {
         self.call(|p, sink, data| unsafe { nr_engine_diagnostics(p, reset, sink, data) })
     }
+    pub fn trace(&self, command: &str) -> Result<String, String> {
+        self.call(|p, sink, data| unsafe {
+            nr_engine_trace(p, command.as_ptr(), command.len(), sink, data)
+        })
+    }
     pub fn reset(&self) {
         unsafe { nr_engine_reset(self.0.as_ptr()) }
     }
@@ -135,14 +151,30 @@ impl Session {
         })
     }
     #[cfg(feature = "navigation")]
-    pub fn execute(&self, source: &str) -> Result<String, String> {
+    pub fn execute(&self, source: &str, filename: &str) -> Result<String, String> {
         self.call(|p, sink, data| unsafe {
-            nr_engine_script(p, source.as_ptr(), source.len(), sink, data)
+            nr_engine_script(
+                p,
+                source.as_ptr(),
+                source.len(),
+                filename.as_ptr(),
+                filename.len(),
+                sink,
+                data,
+            )
         })
     }
-    pub fn evaluate(&self, source: &str) -> Result<String, String> {
+    pub fn evaluate(&self, source: &str, filename: &str) -> Result<String, String> {
         self.call(|p, sink, data| unsafe {
-            nr_engine_eval(p, source.as_ptr(), source.len(), sink, data)
+            nr_engine_eval(
+                p,
+                source.as_ptr(),
+                source.len(),
+                filename.as_ptr(),
+                filename.len(),
+                sink,
+                data,
+            )
         })
     }
     fn call(

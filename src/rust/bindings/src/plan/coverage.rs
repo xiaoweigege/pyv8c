@@ -4,21 +4,6 @@ use super::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::CStr};
 
-fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static str> {
-    Ok(match slot.kind {
-        PLACEHOLDER => "unimplemented",
-        ILLEGAL_CONSTRUCTOR => "illegal_constructor",
-        REJECT_PROMISE => "unimplemented_promise",
-        GLOBAL_THIS => "global_reference",
-        NATIVE => "rust_value",
-        DICTIONARY => "rust_dictionary",
-        CALLBACK => "rust_effect",
-        SERVICE if crate::environment::supports(interface, key) => "environment",
-        SERVICE => "rust_service",
-        other => bail!("unknown route {other}"),
-    })
-}
-
 /// Counts callable actions separately from non-callable reflection records.
 pub fn coverage(package: &IdlPackage) -> Result<Value> {
     let plan = link(package)?;

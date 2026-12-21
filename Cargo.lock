@@ -1032,6 +1032,7 @@ dependencies = [
  "anyhow",
  "pyv8c-idl",
  "pyv8c-web",
+ "serde",
  "serde_json",
  "sha2",
 ]

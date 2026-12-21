@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import weakref
+from contextlib import ExitStack
 from os import PathLike
 from pathlib import Path
 from typing import Self, Unpack
@@ -12,6 +13,18 @@ from typing import Self, Unpack
 from . import _pyv8c
 from .network import Hook, Request, RequestOptions, Response, _bind
 from .operation import OperationHandle
+from .trace import (
+    TraceBatch,
+    TraceConfig,
+    TraceEvent,
+    TraceGroup,
+    TraceReport,
+    _drain,
+    _report,
+    _report_command,
+    _resolve,
+    _toggle,
+)
 from .web_api_overrides import WebAPIOverrides
 
 __all__ = [
@@ -22,6 +35,11 @@ __all__ = [
     "Request",
     "Response",
     "WebAPIOverrides",
+    "TraceBatch",
+    "TraceConfig",
+    "TraceEvent",
+    "TraceGroup",
+    "TraceReport",
 ]
 _browsers: weakref.WeakSet[Browser] = weakref.WeakSet()
 _lock = threading.RLock()
@@ -33,11 +51,11 @@ def _closed(owner: str) -> _pyv8c.NativeError:
     return error
 
 
-def _close_all(items):
+def _close_all(items, callbacks: ExitStack):
     failure = None
     for item in items:
         try:
-            item.close()
+            item._close(callbacks)
         except _pyv8c.NativeError as error:
             failure = failure or error
     if failure is not None:
@@ -45,8 +63,8 @@ def _close_all(items):
 
 
 def _shutdown() -> None:
-    with _lock:
-        _close_all(list(_browsers))
+    with ExitStack() as callbacks, _lock:
+        _close_all(list(_browsers), callbacks)
         _pyv8c.shutdown()
 
 
@@ -63,8 +81,15 @@ def _input(value: Input) -> str | None:
 
 
 class Browser:
-    def __init__(self, *, idl_path: str | PathLike[str] | None = None, environment: Input = None):
+    def __init__(
+        self,
+        *,
+        idl_path: str | PathLike[str] | None = None,
+        environment: Input = None,
+        trace: bool | TraceConfig = False,
+    ):
         _pyv8c.guard()
+        self._trace = _resolve(trace)
         default = Path(__file__).parent / "idl" / "idl.zip"
         raw = (default if idl_path is None else Path(idl_path)).read_bytes()
         self._idl = _pyv8c.FrozenIdl(raw)
@@ -98,28 +123,35 @@ class Browser:
         environment: Input = None,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
+        trace: bool | TraceConfig | None = None,
     ) -> Profile:
         _pyv8c.guard()
         with self._lock:
             if self._closed:
                 raise _closed("Browser")
-            profile = Profile(self, environment, loader=loader, interceptor=interceptor)
+            profile = Profile(
+                self, environment, loader=loader, interceptor=interceptor, trace=trace
+            )
             self._profiles.add(profile)
             return profile
 
-    def new_page(self) -> Page:
+    def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
         _pyv8c.guard()
         with self._lock:
             if self._default is None or self._default._closed:
                 self._default = self.new_profile()
             profile = self._default
-        return profile.new_page()
+        return profile.new_page(trace=trace)
 
     def close(self) -> None:
         _pyv8c.guard()
+        with ExitStack() as callbacks:
+            self._close(callbacks)
+
+    def _close(self, callbacks: ExitStack) -> None:
         with self._lock:
             self._closed = True
-            _close_all(list(self._profiles))
+            _close_all(list(self._profiles), callbacks)
             self._default = None
 
 
@@ -131,8 +163,10 @@ class Profile:
         *,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
+        trace: bool | TraceConfig | None = None,
     ):
         self.browser = browser
+        self._trace = _resolve(trace, browser._trace)
         self._environment = (
             browser._environment
             if environment is None
@@ -177,12 +211,12 @@ class Profile:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def new_page(self) -> Page:
+    def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
         _pyv8c.guard()
         with self._lock:
             if self._closed:
                 raise _closed("Profile")
-            page = Page(self)
+            page = Page(self, trace=trace)
             self._pages.add(page)
             return page
 
@@ -195,13 +229,17 @@ class Profile:
 
     def close(self) -> None:
         _pyv8c.guard()
+        with ExitStack() as callbacks:
+            self._close(callbacks)
+
+    def _close(self, callbacks: ExitStack) -> None:
         with self._lock:
             self._closed = True
             pages = list(self._pages)
             for page in pages:
                 page._page.request_close()
             try:
-                _close_all(pages)
+                _close_all(pages, callbacks)
             finally:
                 if self._network is not None:
                     self._network.close()
@@ -211,13 +249,39 @@ class Profile:
 
 
 class Page:
-    def __init__(self, profile: Profile):
+    def __init__(self, profile: Profile, *, trace: bool | TraceConfig | None = None):
         self.profile = profile
+        self._trace = _resolve(trace, profile._trace)
+        self._trace_used = self._trace is not None
         self._page = _pyv8c.NativePage(
             profile.browser._idl,
             profile._environment.json,
             profile.web_api_overrides._snapshot(),
+            self._trace._command() if self._trace is not None else None,
         )
+
+    @property
+    def trace(self) -> bool:
+        return json.loads(self._page.trace('{"op":"enabled"}'))
+
+    @trace.setter
+    def trace(self, enabled: bool) -> None:
+        self.set_trace(enabled)
+
+    def set_trace(self, enabled: bool) -> None:
+        self._trace_used = True
+        self._page.trace(_toggle(enabled))
+
+    def trace_report(self, *, limit: int | None = 50) -> TraceReport:
+        """Summarize buffered events without consuming them or calling the observer."""
+        return _report(self._page.trace(_report_command(limit)))
+
+    def read_trace(self) -> TraceBatch:
+        """Drain captured events and deliver callbacks on this thread."""
+        return _drain(self._page.trace('{"op":"drain"}'), self._trace)
+
+    def flush_trace(self) -> TraceBatch:
+        return self.read_trace()
 
     def goto(self, url: str, timeout: float = 30) -> str:
         network = self._network()
@@ -235,11 +299,15 @@ class Page:
             raise _pyv8c.NativeError("Network support was not built into this wheel")
         return network
 
-    def evaluate(self, source: str, timeout: float | None = 30) -> str:
-        return self._page.evaluate(source, timeout)
+    def evaluate(
+        self, source: str, timeout: float | None = 30, *, filename: str | None = None
+    ) -> str:
+        return self._page.evaluate(source, timeout, filename)
 
-    def submit(self, source: str, timeout: float | None = 30) -> OperationHandle[str]:
-        return OperationHandle(self, self._page.submit(source, timeout))
+    def submit(
+        self, source: str, timeout: float | None = 30, *, filename: str | None = None
+    ) -> OperationHandle[str]:
+        return OperationHandle(self, self._page.submit(source, timeout, filename))
 
     def replace_document(self) -> int:
         self._network()
@@ -278,6 +346,15 @@ class Page:
         return OperationHandle(self, op, self._response)
 
     def close(self) -> None:
+        with ExitStack() as callbacks:
+            self._close(callbacks)
+
+    def _close(self, callbacks: ExitStack) -> None:
         self._page.close()
         with self.profile._lock:
             self.profile._pages.discard(self)
+        if self._trace_used:
+            raw = self._page.take_final_trace()
+            if raw and self._trace is not None and self._trace.callback is not None:
+                # Never run user code under a Profile or Browser lock.
+                callbacks.callback(_drain, raw, self._trace)

@@ -51,11 +51,11 @@ class Realm final {
   Realm(const Realm&) = delete;
   Realm& operator=(const Realm&) = delete;
   [[nodiscard]] v8::Local<v8::Context> context() const;
-  [[nodiscard]] Result Evaluate(std::string_view source);
-  [[nodiscard]] Result Execute(std::string_view source);
+  [[nodiscard]] Result Evaluate(std::string_view source, std::string_view filename = {});
+  [[nodiscard]] Result Execute(std::string_view source, std::string_view filename = {});
 
  private:
-  Result Run(std::string_view source, bool stringify);
+  Result Run(std::string_view source, std::string_view filename, bool stringify);
   Agent& agent_;
   v8::Global<v8::Context> context_;
 };

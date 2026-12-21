@@ -143,7 +143,7 @@ unsafe extern "C" fn nr_evaluate(
     submit(page, id, out, |p| {
         let end = (ns != 0).then(|| deadline(ns)).transpose()?;
         p.owner
-            .submit(unsafe { text(source) }?, end)
+            .submit(unsafe { text(source) }?, end, None)
             .map(Task::Text)
             .map_err(|e| status(&e))
     })

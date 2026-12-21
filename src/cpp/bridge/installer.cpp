@@ -1,5 +1,6 @@
 #include "bridge/state.h"
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <string_view>
 
@@ -56,6 +57,7 @@ struct Installation {
     if (row.parent != absent) fn->Inherit(state.templates[row.parent].Get(vm));
     auto instance = fn->InstanceTemplate();
     instance->SetInternalFieldCount(1);
+    if (state.trace_probes && state.trace_probes[i]) state.AttachProbes(instance, i);
     for (const auto& m : state.Members(row)) {
       if (m.site != Site::Instance) continue;
       auto key = Key(m.name);
@@ -206,8 +208,12 @@ struct Installation {
     ctx = Context::New(vm, nullptr, templates[view.window].Get(vm)->InstanceTemplate(), {}, {}, queue);
     if (ctx.IsEmpty()) return {};
     Context::Scope scope(ctx);
-    ctx->SetEmbedderData(State::kState, External::New(vm, &state, kExternalPointerTypeTagDefault));
-    ctx->SetEmbedderData(ConstructorKey(view.count - 1), Undefined(vm));
+    // State and templates survive navigation. These identifiers belong to the Context.
+    static std::atomic<Id> next_realm{1};
+    // Set the highest slot first to grow the embedder array only once.
+    ctx->SetEmbedderData(state.RealmKey() + 1, Integer::NewFromUnsigned(vm, state.generation + 1));
+    ctx->SetEmbedderData(state.RealmKey(), Integer::NewFromUnsigned(
+        vm, next_realm.fetch_add(1, std::memory_order_relaxed)));
     for (Id i = 0; i < view.count; ++i) {
       const auto& row = view.interfaces[i];
       if (!templates[i].IsEmpty())
@@ -230,6 +236,9 @@ struct Installation {
       }
       if (!ctx->Global()->DefineOwnProperty(ctx, name, object, flags).FromMaybe(false)) return {};
     }
+    // Publish only after bootstrap. Deep handlers must ignore installation itself.
+    ctx->SetEmbedderData(State::kState, External::New(vm, &state, kExternalPointerTypeTagDefault));
+    ++state.generation;
     return ctx;
   }
 };

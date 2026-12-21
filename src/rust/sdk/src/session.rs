@@ -241,8 +241,13 @@ unsafe extern "C" fn nr_page_create(
             .map_err(|_| INVALID)?;
         let settings = CString::new(env.json()).map_err(|_| INVALID)?;
         let owner = Arc::new(
-            Owner::start(browser.config.bytes.clone(), Some(settings), overrides)
-                .map_err(|_| INVALID)?,
+            Owner::start(
+                browser.config.bytes.clone(),
+                Some(settings),
+                overrides,
+                None,
+            )
+            .map_err(|_| INVALID)?,
         );
         target.pages.insert(id, owner.clone());
         *endpoint = Box::into_raw(Box::new(Page {

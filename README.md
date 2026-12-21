@@ -12,6 +12,8 @@ with Browser() as browser:
 
 异步入口为 `pyv8c.async_api.Browser`，使用 `async with` 和 `await page.evaluate(...)`。Browser 可用 `idl_path` 选择 Chromium 145 或 154 的运行包，默认 154；环境设置按 Browser 和 Profile 分层覆盖。
 
+可用 `Browser(trace=True)` 开启绑定跟踪，调用 `page.trace_report()` 汇总未实现成员、异常和调用来源，调用 `page.read_trace()` 取走原始事件。需要观测属性存在性、自有描述符或动态属性时，可在建页前选择 `TraceConfig(mode="deep")`。过滤、深度模式限制、文件输出和异步用法见[运行跟踪](docs/TRACE.md)。
+
 ## 构建和验收
 
 准备 MSVC x64、CMake、Ninja、Rust、V8 SDK 15.4.68、Python 3.15 和 3.15t、Maturin 与 uv。离线构建需要本地 Cargo 依赖缓存。在仓库根目录执行：

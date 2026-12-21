@@ -36,12 +36,13 @@ State::~State() {
   bindings_close(session);
 }
 
-void State::Bind(v8::Local<v8::Object> object, std::uint64_t id) {
+void State::Bind(v8::Local<v8::Object> object, std::uint64_t id, Id brand) {
   if (!id || !object->InternalFieldCount() || wrappers.contains(id))
     throw std::logic_error("invalid native wrapper");
   auto entry = std::make_unique<Wrapper>();
   entry->owner = this;
   entry->id = id;
+  entry->brand = brand;
   entry->handle.Reset(vm, object);
   object->SetInternalField(0, v8::BigInt::NewFromUnsigned(vm, id));
   auto* weak = entry.get();
@@ -79,22 +80,19 @@ v8::Local<v8::Object> State::Wrap(v8::Local<v8::Context> ctx, Id type, std::uint
     bindings_release(session, id);
     return {};
   }
-  Bind(object, id);
+  Bind(object, id, type);
   return object;
 }
 
 void State::Call(const Info& info) {
   auto* vm = info.GetIsolate();
   auto data = vm->GetCurrentContext()->GetEmbedderData(kState);
-  try {
-    auto* state = static_cast<State*>(data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
-    state->Invoke(info.Data().As<v8::Uint32>()->Value(), info);
-  } catch (...) {
-    if (!vm->IsExecutionTerminating())
-      vm->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8Literal(vm, "native binding failed")));
-  }
+  auto* state = static_cast<State*>(data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  const auto index = info.Data().As<v8::Uint32>()->Value();
+  if (state->trace_limit) return state->Observe(index, info);
+  state->Invoke(index, info);
 }
-void State::Invoke(Id index, const Info& info) {
+void State::Invoke(Id index, const Info& info) try {
   const auto& slot = view.slots[index];
   const auto& owner = view.interfaces[slot.owner];
   const auto ctx = vm->GetCurrentContext();
@@ -102,7 +100,7 @@ void State::Invoke(Id index, const Info& info) {
   const auto type_error = [&](const char* message) {
     vm->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8(vm, message).ToLocalChecked()));
   };
-  if (owner.slot == index && !info.IsConstructCall()) return type_error("Illegal constructor");
+  if (IllegalCall(index, info)) return type_error("Illegal constructor");
   if (!overrides.empty()) {
     auto entry = overrides.find(index);
     if (entry != overrides.end()) return InvokeOverride(index, entry->second, info);
@@ -173,7 +171,7 @@ void State::Invoke(Id index, const Info& info) {
     case Reply::Number:
       return info.GetReturnValue().Set(reply.number);
     case Reply::Object: {
-      if (info.IsConstructCall()) return Bind(receiver, reply.object);
+      if (info.IsConstructCall()) return Bind(receiver, reply.object, reply.interface_id);
       auto object = Wrap(ctx, reply.interface_id, reply.object);
       if (!object.IsEmpty()) info.GetReturnValue().Set(object);
       return;
@@ -189,6 +187,9 @@ void State::Invoke(Id index, const Info& info) {
       return info.GetReturnValue().Set(result);
     }
   }
+} catch (...) {
+  if (!vm->IsExecutionTerminating())
+    vm->ThrowException(v8::Exception::Error(v8::String::NewFromUtf8Literal(vm, "native binding failed")));
 }
 }  // namespace bridge
 }  // namespace pyv8c

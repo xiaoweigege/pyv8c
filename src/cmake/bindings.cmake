@@ -16,7 +16,7 @@ add_custom_command(OUTPUT "${rust_lib}"
     ../envs/145.0.7632.162.json ../envs/154.0.8030.0.json
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(bindings_archive DEPENDS "${rust_lib}")
-add_library(pyv8c_bindings STATIC cpp/bridge/bindings.cpp cpp/bridge/installer.cpp
+add_library(pyv8c_bindings STATIC cpp/bridge/bindings.cpp cpp/bridge/installer.cpp cpp/bridge/trace.cpp
   cpp/bridge/effects.cpp cpp/bridge/overrides.cpp cpp/bridge/collections.cpp cpp/bridge/service.cpp)
 add_dependencies(pyv8c_bindings bindings_archive)
 target_include_directories(pyv8c_bindings PRIVATE abi)

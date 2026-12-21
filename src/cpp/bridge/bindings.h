@@ -16,6 +16,8 @@ class Bindings final {
  public:
   Bindings(Engine&, std::span<const std::uint8_t> idl);
   std::string_view Diagnostics(bool reset);
+  using TraceSink = void (*)(void*, const char*, std::size_t);
+  bool Trace(std::string_view command, TraceSink, void*) noexcept;
   ~Bindings();
   Bindings(const Bindings&) = delete;
   Bindings& operator=(const Bindings&) = delete;

@@ -21,6 +21,21 @@ const DICTIONARY: u32 = 5;
 const CALLBACK: u32 = 6;
 pub(crate) const SERVICE: u32 = 7;
 
+pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static str> {
+    Ok(match slot.kind {
+        PLACEHOLDER => "unimplemented",
+        ILLEGAL_CONSTRUCTOR => "illegal_constructor",
+        REJECT_PROMISE => "unimplemented_promise",
+        GLOBAL_THIS => "global_reference",
+        NATIVE => "rust_value",
+        DICTIONARY => "rust_dictionary",
+        CALLBACK => "rust_effect",
+        SERVICE if crate::environment::supports(interface, key) => "environment",
+        SERVICE => "rust_service",
+        other => bail!("unknown route {other}"),
+    })
+}
+
 pub(super) fn link(package: &IdlPackage) -> Result<Plan> {
     let definitions = package.definitions()?;
     let exposure = package.exposure()?;

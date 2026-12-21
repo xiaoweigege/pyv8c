@@ -11,6 +11,41 @@ void Check(pyv8c::Realm& realm, std::string_view source, std::string_view expect
   if (result.status != pyv8c::Result::Ok || result.text != expected)
     throw std::runtime_error(std::string(source) + " -> " + result.text);
 }
+
+// Use V8's real-property query to prove an existence probe does not force the
+// deferred constructor. Reuse the same templates across two independent Realms.
+void TestProbes(pyv8c::Engine& engine, pyv8c::Agent& agent, const std::vector<uint8_t>& bytes) {
+  pyv8c::Bindings deep(engine, bytes);
+  constexpr auto config =
+      R"({"op":"configure","mode":"deep","enabled":true,"buffer_size":128,"max_string_length":80})";
+  if (!deep.Trace(config, [](void*, const char*, size_t) {}, nullptr))
+    throw std::runtime_error("deep trace configuration failed");
+  pyv8c::Realm a(agent, deep.installer()), b(agent, deep.installer());
+  auto* vm = engine.isolate();
+  v8::Isolate::Scope entered(vm);
+  v8::HandleScope handles(vm);
+  auto key = v8::String::NewFromUtf8Literal(vm, "DOMMatrix");
+  auto lazy = [&](pyv8c::Realm& realm) {
+    auto ctx = realm.context();
+    v8::Context::Scope scope(ctx);
+    return ctx->Global()->HasRealNamedCallbackProperty(ctx, key).FromJust();
+  };
+  Check(a, "'DOMMatrix' in window");
+  if (!lazy(a)) throw std::runtime_error("deep query eagerly resolved DOMMatrix");
+  Check(a, "typeof DOMMatrix === 'function'");
+  if (lazy(a) || !lazy(b)) throw std::runtime_error("lazy installation crossed Realms");
+  auto name = v8::String::NewFromUtf8Literal(vm, "shared");
+  Check(a, "globalThis.shared = new DOMRect(3); true");
+  {
+    v8::Context::Scope first(a.context());
+    auto rect = a.context()->Global()->Get(a.context(), name).ToLocalChecked();
+    v8::Context::Scope second(b.context());
+    b.context()->Global()->Set(b.context(), name, rect).Check();
+  }
+  Check(b, "shared.extra = 9; 'x' in shared && shared.x === 3 && !(shared instanceof DOMRect)");
+  Check(a, "Object.getOwnPropertyDescriptor(shared, 'extra').value === 9");
+  TestGc(a, vm);
+}
 }
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
@@ -64,6 +99,7 @@ int main(int argc, char** argv) {
     TestEffects(a);
     TestDetachedPromise(agent,bindings,b);
     TestGc(a,engine.isolate());
+    TestProbes(engine, agent, bytes);
     return 0;
   } catch(const std::exception& error) {
     std::cerr << error.what() << '\n'; return 1;

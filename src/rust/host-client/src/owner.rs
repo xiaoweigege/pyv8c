@@ -32,8 +32,9 @@ struct Job {
     deadline: Option<Instant>,
 }
 enum Work {
-    Script(String),
+    Script(String, Option<String>),
     Diagnostics(bool),
+    Trace(String),
     #[cfg(feature = "navigation")]
     Commit(Box<Document>, Cancel),
     #[cfg(feature = "navigation")]
@@ -74,6 +75,7 @@ pub(crate) struct State {
     active: Option<(u64, Interrupt)>,
     next: u64,
     jobs: HashMap<u64, Waiting>,
+    final_trace: Option<Result<String, String>>,
     #[cfg(feature = "navigation")]
     navigation: Option<(u64, Cancel)>,
     #[cfg(feature = "navigation")]
@@ -193,6 +195,7 @@ impl Owner {
         idl: Arc<[u8]>,
         environment: Option<CString>,
         overrides: Vec<Override>,
+        trace: Option<String>,
     ) -> Result<Self, String> {
         if in_callback() {
             return Err("Cannot start a page from an owner callback".into());
@@ -220,6 +223,15 @@ impl Owner {
                         return;
                     }
                 };
+                // Deep probes belong to the templates of the first Realm,
+                // even when collection starts disabled.
+                let mut trace_used = trace.is_some();
+                if let Some(command) = trace
+                    && let Err(error) = session.trace(&command)
+                {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
                 #[cfg(feature = "navigation")]
                 if let Err(error) = session
                     .commit(blank_snapshot())
@@ -232,7 +244,7 @@ impl Owner {
                     return;
                 }
                 for job in receive {
-                    {
+                    let trace_waiter = {
                         let mut state = shared.lock().unwrap();
                         if state.pending.is_none() {
                             break;
@@ -245,12 +257,24 @@ impl Owner {
                             State::abort(&shared, job.id, Error::Timeout);
                             continue;
                         }
-                        state.active = Some((job.id, session.interrupt()));
-                    }
+                        if matches!(&job.work, Work::Trace(_)) {
+                            // Drain consumes the batch. Claim its recipient before
+                            // releasing the lock so close cannot discard that result.
+                            // Queued commands remain cancellable until this point.
+                            state.jobs.remove(&job.id)
+                        } else {
+                            state.active = Some((job.id, session.interrupt()));
+                            None
+                        }
+                    };
                     let outcome =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
-                            Work::Script(source) => {
-                                session.evaluate(&source).map_err(Error::Failed)
+                            Work::Script(source, filename) => session
+                                .evaluate(&source, filename.as_deref().unwrap_or_default())
+                                .map_err(Error::Failed),
+                            Work::Trace(command) => {
+                                trace_used = true;
+                                session.trace(&command).map_err(Error::Failed)
                             }
                             Work::Diagnostics(reset) => {
                                 session.diagnostics(reset).map_err(Error::Failed)
@@ -277,15 +301,16 @@ impl Owner {
                                 Ok(generation.to_string())
                             }
                         }));
-                    let mut state = shared.lock().unwrap();
-                    state.active = None;
-                    session.reset();
-                    #[cfg(feature = "navigation")]
-                    if state.current(job.id) {
-                        state.navigation = None;
-                    }
-                    let waiting = state.jobs.remove(&job.id);
-                    drop(state);
+                    let waiting = trace_waiter.or_else(|| {
+                        let mut state = shared.lock().unwrap();
+                        state.active = None;
+                        session.reset();
+                        #[cfg(feature = "navigation")]
+                        if state.current(job.id) {
+                            state.navigation = None;
+                        }
+                        state.jobs.remove(&job.id)
+                    });
                     let Ok(result) = outcome else {
                         State::stop(&shared);
                         if let Some(waiting) = waiting {
@@ -305,6 +330,12 @@ impl Owner {
                         );
                     }
                 }
+                // Closing interrupts active JS first. Only the owner may drain
+                // the session, before its destruction and the stopped signal.
+                if trace_used {
+                    let tail = session.trace(r#"{"op":"finish"}"#);
+                    shared.lock().unwrap().final_trace = Some(tail);
+                }
             })
             .map_err(|e| e.to_string())?;
         let owner = Self {
@@ -316,11 +347,36 @@ impl Owner {
         result.recv().map_err(|e| e.to_string())??;
         Ok(owner)
     }
-    pub fn evaluate(&self, source: String, deadline: Option<Instant>) -> Reply {
-        self.call(Work::Script(source), deadline)
+    pub fn evaluate(
+        &self,
+        source: String,
+        deadline: Option<Instant>,
+        filename: Option<String>,
+    ) -> Reply {
+        self.call(Work::Script(source, filename), deadline)
     }
-    pub fn submit(&self, source: String, deadline: Option<Instant>) -> Result<Operation, Error> {
-        self.enqueue(Work::Script(source), deadline, true)
+    pub fn submit(
+        &self,
+        source: String,
+        deadline: Option<Instant>,
+        filename: Option<String>,
+    ) -> Result<Operation, Error> {
+        self.enqueue(Work::Script(source, filename), deadline, true)
+    }
+    pub fn trace(&self, command: String) -> Reply {
+        self.call(Work::Trace(command), None)
+    }
+    pub fn submit_trace(&self, command: String) -> Result<Operation, Error> {
+        self.enqueue(Work::Trace(command), None, false)
+    }
+    pub fn take_final_trace(&self) -> Result<String, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .final_trace
+            .take()
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
     pub fn diagnostics(&self, reset: bool) -> Reply {
         self.call(Work::Diagnostics(reset), None)

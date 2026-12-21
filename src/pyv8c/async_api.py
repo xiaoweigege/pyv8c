@@ -10,13 +10,47 @@ from typing import Any, Coroutine, Self, Unpack
 
 from . import _pyv8c, sync_api
 from .network import Hook, Request, RequestOptions, Response
+from .operation import OperationHandle
+from .trace import (
+    TraceBatch,
+    TraceConfig,
+    TraceEvent,
+    TraceGroup,
+    TraceReport,
+    _drain,
+    _report,
+    _report_command,
+    _toggle,
+)
 from .web_api_overrides import WebAPIOverrides
 
-__all__ = ["Browser", "Profile", "Page", "run", "Request", "Response", "WebAPIOverrides"]
+__all__ = [
+    "Browser",
+    "Profile",
+    "Page",
+    "run",
+    "Request",
+    "Response",
+    "WebAPIOverrides",
+    "TraceBatch",
+    "TraceConfig",
+    "TraceEvent",
+    "TraceGroup",
+    "TraceReport",
+]
 
 # Never schedule a close behind the default executor's jobs. Submitting before
 # returning the awaitable also makes cancellation of its first waiter harmless.
 _closers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pyv8c-close")
+
+# A cancelled waiter must not let an in-flight callback delivery be collected.
+_finishing_traces: set[asyncio.Task[TraceBatch]] = set()
+
+
+def _trace_finished(task: asyncio.Task[TraceBatch]) -> None:
+    _finishing_traces.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 async def _wait_closed(future):
@@ -62,9 +96,13 @@ async def _create(factory, **kwargs):
 
 class Browser(_Closable[sync_api.Browser]):
     def __init__(
-        self, *, idl_path: str | PathLike[str] | None = None, environment: sync_api.Input = None
+        self,
+        *,
+        idl_path: str | PathLike[str] | None = None,
+        environment: sync_api.Input = None,
+        trace: bool | TraceConfig = False,
     ):
-        super().__init__(sync_api.Browser(idl_path=idl_path, environment=environment))
+        super().__init__(sync_api.Browser(idl_path=idl_path, environment=environment, trace=trace))
         self._default: Profile | None = None
 
     @property
@@ -81,17 +119,19 @@ class Browser(_Closable[sync_api.Browser]):
         environment: sync_api.Input = None,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
+        trace: bool | TraceConfig | None = None,
     ) -> Profile:
         profile = await _create(
             self._native.new_profile,
             environment=environment,
             loader=loader,
             interceptor=interceptor,
+            trace=trace,
         )
         return Profile(self, profile)
 
-    async def new_page(self) -> Page:
-        page = await _create(self._native.new_page)
+    async def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
+        page = await _create(self._native.new_page, trace=trace)
         if self._default is None or self._default._native is not page.profile:
             self._default = Profile(self, page.profile)
         return Page(self._default, page)
@@ -110,8 +150,8 @@ class Profile(_Closable[sync_api.Profile]):
     def web_api_overrides(self) -> WebAPIOverrides:
         return self._native.web_api_overrides
 
-    async def new_page(self) -> Page:
-        return Page(self, await _create(self._native.new_page))
+    async def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
+        return Page(self, await _create(self._native.new_page, trace=trace))
 
 
 class Page(_Closable[sync_api.Page]):
@@ -119,9 +159,46 @@ class Page(_Closable[sync_api.Page]):
         super().__init__(page)
         self.profile = profile
 
-    async def evaluate(self, source: str, timeout: float | None = 30) -> str:
+    async def evaluate(
+        self, source: str, timeout: float | None = 30, *, filename: str | None = None
+    ) -> str:
         _pyv8c.guard()
-        return await self._native.submit(source, timeout)._owned_wait()
+        return await self._native.submit(source, timeout, filename=filename)._owned_wait()
+
+    def _submit_trace(self, command: str) -> OperationHandle[str]:
+        _pyv8c.guard()
+        self._native._trace_used = True
+        op = self._native._page.submit_trace(command)
+        return OperationHandle(self._native, op)
+
+    async def set_trace(self, enabled: bool) -> None:
+        await self._submit_trace(_toggle(enabled))._owned_wait()
+
+    async def trace_report(self, *, limit: int | None = 50) -> TraceReport:
+        """Summarize buffered events without consuming them or calling the observer."""
+        return _report(await self._submit_trace(_report_command(limit))._owned_wait())
+
+    async def read_trace(self) -> TraceBatch:
+        operation = self._submit_trace('{"op":"drain"}')
+        config = self._native._trace
+        if config is None or config.callback is None:
+            return _drain(await operation._owned_wait(), config)
+
+        # A drain consumes the native buffer. Finish delivering the consumed
+        # batch even if the caller stops waiting between submission and return.
+        async def deliver() -> TraceBatch:
+            return _drain(await operation.wait(), config)
+
+        task = asyncio.create_task(deliver())
+        _finishing_traces.add(task)
+        task.add_done_callback(_trace_finished)
+        # wait() leaves the task running on cancellation. Unlike shield(), it
+        # doesn't also report a later owner error to the loop on Python 3.15.
+        await asyncio.wait((task,))
+        return task.result()
+
+    async def flush_trace(self) -> TraceBatch:
+        return await self.read_trace()
 
     async def goto(self, url: str, timeout: float = 30) -> str:
         _pyv8c.guard()

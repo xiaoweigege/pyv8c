@@ -58,6 +58,38 @@ PROBE_PAGE = """(() => {
 })()"""
 
 
+# Run before reflection materializes every interface on Window.
+PROBE_DEEP = """(() => {
+  const desc = Object.getOwnPropertyDescriptor, proto = Object.getPrototypeOf;
+  const lazy = ['DOMMatrixReadOnly' in window, delete window.DOMMatrixReadOnly];
+  const ctor = desc(window, 'DOMMatrix'), parent = proto(ctor.value);
+  lazy.push(ctor.enumerable, ctor.writable, ctor.configurable, ctor.value === window.DOMMatrix,
+            parent.name, proto(ctor.value.prototype) === parent.prototype,
+            'DOMMatrixReadOnly' in window);
+  Object.defineProperty(window, 'DOMMatrixReadOnly', {...ctor, value: parent});
+
+  const rect = new DOMRect(1, 2, 3, 4), p = proto(rect);
+  const inherited = [p === DOMRect.prototype, proto(p) === DOMRectReadOnly.prototype,
+                     'x' in rect, Object.hasOwn(rect, 'x'), desc(p, 'x').get.call(rect)];
+  Object.defineProperty(rect, 'x', {value: 9, configurable: true});
+  inherited.push(rect.x, delete rect.x, rect.x, Reflect.set(rect, 'x', 5), rect.x);
+
+  let reads = 0;
+  function read() { ++reads; return this === rect; }
+  const dynamic = ['extra' in rect, Reflect.set(rect, 'extra', 7), rect.extra, desc(rect, 'extra')];
+  Object.defineProperty(rect, 'extra', {get: read, enumerable: false, configurable: true});
+  dynamic.push('extra' in rect, desc(rect, 'extra').get === read, reads, rect.extra, reads);
+  rect[17] = 'index';
+  const indexed = [17 in rect, rect[17], desc(rect, 17), Object.keys(rect), Reflect.ownKeys(rect),
+                   delete rect[17], 17 in rect];
+  dynamic.push(delete rect.extra, 'extra' in rect, reads);
+  Object.defineProperty(p, 'extra', {get: read, configurable: true});
+  inherited.push('extra' in rect, desc(rect, 'extra') === undefined, reads, rect.extra, reads,
+                 delete p.extra, 'extra' in rect);
+  return JSON.stringify({lazy, inherited, dynamic, indexed});
+})()"""
+
+
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -103,8 +135,9 @@ def fixture():
             runner.join()
 
 
-def probe(page, url, reflection):
+def probe(page, url, reflection, deep_fixture=False):
     page.goto(url)
+    extra = {"deep": json.loads(page.evaluate(PROBE_DEEP))} if deep_fixture else {}
     result = json.loads(page.evaluate(PROBE_PAGE))
     after = json.loads(page.evaluate("JSON.stringify(n4Events)"))
     deadline = monotonic() + 5
@@ -116,6 +149,7 @@ def probe(page, url, reflection):
             raise TimeoutError("Blob.text() did not resolve")
         sleep(0.01)
     return {
+        **extra,
         "page": result,
         "after": after,
         "text": text,
@@ -123,7 +157,7 @@ def probe(page, url, reflection):
     }
 
 
-def chrome(executable, version, reflection, url):
+def chrome(executable, version, reflection, url, deep_fixture=False):
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
@@ -132,17 +166,49 @@ def chrome(executable, version, reflection, url):
             if browser.version != version:
                 raise ValueError(f"expected {version}, got {browser.version}")
             page = browser.new_page()
-            return probe(page, url, reflection)
+            return probe(page, url, reflection, deep_fixture)
         finally:
             browser.close()
 
 
-def host(idl, url):
+def check_trace(page, mode, deep_fixture):
+    report = page.trace_report(limit=None)
+    batch = page.read_trace()
+    assert not batch.dropped and not report.dropped
+    assert report.total == len(batch.events) == sum(g.count for g in report.groups)
+    assert report.exceptions == sum(e.outcome == "throw" for e in batch.events)
+    assert report.unimplemented == sum(
+        e.route in ("unimplemented", "unimplemented_promise") for e in batch.events
+    )
+    assert report.group_count == len(report.groups)
+    assert any((g.sample.script or "").endswith("/dir/asset.js") for g in report.groups)
+    bindings = [e for e in batch.events if e.route != "property"]
+    assert {e.kind for e in bindings} >= {"construct", "method", "get"}
+    assert any((e.script or "").endswith("/dir/asset.js") for e in bindings)
+    probes = [e for e in batch.events if e.route == "property"]
+    assert report.probes == len(probes)
+    assert bool(probes) == (mode == "deep")
+    assert all(e.outcome == "probe" for e in probes)
+    if mode == "deep" and deep_fixture:
+        kinds = {e.kind for e in probes if e.interface == "DOMRect" and e.member == "extra"}
+        assert kinds >= {"has", "descriptor", "get", "set", "define", "delete"}, kinds
+
+
+def host(idl, url, trace_mode="off", fixture_name="basic"):
     from pyv8c import Browser
 
-    with Browser(idl_path=idl) as browser:
+    options = {}
+    if trace_mode != "off":
+        from pyv8c import TraceConfig
+
+        options["trace"] = TraceConfig(mode=trace_mode)
+    deep_fixture = fixture_name == "deep"
+    with Browser(idl_path=idl, **options) as browser:
         page = browser.new_profile().new_page()
-        print(json.dumps(probe(page, url, sys.stdin.read())))
+        result = probe(page, url, sys.stdin.read(), deep_fixture)
+        if trace_mode != "off":
+            check_trace(page, trace_mode, deep_fixture)
+        print(json.dumps(result))
 
 
 def main():
@@ -150,6 +216,8 @@ def main():
     parser.add_argument("--idl", type=Path, required=True)
     parser.add_argument("--chrome", type=Path, help="Capture a fresh local reference")
     parser.add_argument("--python", type=Path, help="Use pyv8c installed in this interpreter")
+    parser.add_argument("--trace-mode", choices=("bindings", "deep"), help="Check host events")
+    parser.add_argument("--deep-fixture", action="store_true", help="Compare property semantics")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not args.chrome and not args.python:
@@ -162,13 +230,20 @@ def main():
     sys.path.insert(0, str(ROOT))
     from tools.environment.compare import PROBE
 
-    reflection = f"{PROBE}({json.dumps(names)})"
+    # Bind the reflection helpers once. Otherwise the diagnostic script itself
+    # reads Window.Object / Symbol on every key and exhausts the trace buffer.
+    reflection = (
+        "(({Object, Reflect, Symbol, String, Array, JSON, globalThis}) => "
+        f"{PROBE}({json.dumps(names)}))(globalThis)"
+    )
     folder = args.output / version
+    if args.deep_fixture:
+        folder /= "deep"
     folder.mkdir(parents=True, exist_ok=True)
     reference = folder / "chrome.json"
     with fixture() as url:
         if args.chrome:
-            data = chrome(args.chrome, version, reflection, url)
+            data = chrome(args.chrome, version, reflection, url, args.deep_fixture)
             if set(data["interfaces"]) != set(names):
                 raise ValueError("Chrome exposure differs from archive")
             reference.write_text(json.dumps(data), encoding="utf-8")
@@ -186,6 +261,8 @@ def main():
                 "host",
                 str(args.idl.resolve()),
                 url,
+                args.trace_mode or "off",
+                "deep" if args.deep_fixture else "basic",
             ],
             input=reflection,
             text=True,
@@ -195,18 +272,23 @@ def main():
             check=True,
         )
     actual = json.loads(result.stdout)
-    (folder / f"host-{args.python.parents[1].name}.json").write_text(
+    suffix = f"-{args.trace_mode}" if args.trace_mode else ""
+    (folder / f"host-{args.python.parents[1].name}{suffix}.json").write_text(
         json.dumps(actual), encoding="utf-8"
     )
     diffs = [
         name for name in names if actual["interfaces"].get(name) != expected["interfaces"][name]
     ]
     if actual != expected:
-        for key in ("page", "after", "text"):
-            if actual[key] != expected[key]:
-                print(key, "Chrome", expected[key], "Host", actual[key])
+        for key in ("page", "after", "text", "deep"):
+            if actual.get(key) != expected.get(key):
+                print(key, "Chrome", expected.get(key), "Host", actual.get(key))
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(f"{version}: {len(names)} interfaces, navigation, DOM, geometry and events matched")
+    if args.deep_fixture:
+        print("Window installation, prototypes and dynamic properties matched")
+    if args.trace_mode:
+        print(f"Host trace checks passed ({args.trace_mode})")
 
 
 if __name__ == "__main__":

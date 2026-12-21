@@ -24,15 +24,20 @@ __declspec(dllexport) std::int32_t nr_engine_create(const std::uint8_t* idl, std
                                                     void* data) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char*, std::size_t, Sink sink,
-                                                  void* data) noexcept;
+// Source and filename are borrowed UTF-8 spans. Empty filenames denote anonymous scripts.
+__declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,
+                                                  const char* filename, std::size_t filename_len,
+                                                  Sink sink, void* data) noexcept;
 __declspec(dllexport) void nr_engine_interrupt(EngineSession*) noexcept;
 __declspec(dllexport) void nr_engine_reset(EngineSession*) noexcept;
 __declspec(dllexport) void nr_engine_destroy(EngineSession*) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_diagnostics(EngineSession*, bool, Sink, void*) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_trace(EngineSession*, const char* command, std::size_t size,
+                                                   Sink, void*) noexcept;
 #ifdef PYV8C_NAVIGATION
-__declspec(dllexport) std::int32_t nr_engine_script(EngineSession*, const char*, std::size_t, Sink sink,
-                                                    void* data) noexcept;
+__declspec(dllexport) std::int32_t nr_engine_script(EngineSession*, const char* source, std::size_t size,
+                                                    const char* filename, std::size_t filename_len,
+                                                    Sink sink, void* data) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_commit(EngineSession*, const char*, std::size_t, Sink sink,
                                                     void* data) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_ready(EngineSession*, std::int32_t state, Sink sink,

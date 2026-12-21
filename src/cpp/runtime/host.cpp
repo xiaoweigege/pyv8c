@@ -86,7 +86,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e520002U; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520005U; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -127,11 +127,12 @@ std::int32_t nr_engine_create(const uint8_t *idl, std::size_t len,
   });
 }
 std::int32_t nr_engine_eval(EngineSession *session, const char *source,
-                            std::size_t size, Sink sink, void *data) noexcept {
-  if (!session || !source || !sink)
+                            std::size_t size, const char *filename,
+                            std::size_t filename_len, Sink sink, void *data) noexcept {
+  if (!session || !source || !filename || !sink)
     return 1;
   return Invoke(sink, data, [&] {
-    const auto result = session->Current().Evaluate({source, size});
+    const auto result = session->Current().Evaluate({source, size}, {filename, filename_len});
     sink(data, result.text.data(), result.text.size());
     return static_cast<int>(result.status);
   });
@@ -155,14 +156,22 @@ std::int32_t nr_engine_diagnostics(EngineSession *session, bool reset,
   });
 }
 
+std::int32_t nr_engine_trace(EngineSession *session, const char *command,
+                             std::size_t size, Sink sink, void *data) noexcept {
+  if (!session || !command || !sink)
+    return 1;
+  return session->bindings.Trace({command, size}, sink, data) ? 0 : 1;
+}
+
 #ifdef PYV8C_NAVIGATION
 std::int32_t nr_engine_script(EngineSession *session, const char *source,
-                              std::size_t size, Sink sink,
+                              std::size_t size, const char *filename,
+                              std::size_t filename_len, Sink sink,
                               void *data) noexcept {
-  if (!session || !source || !sink)
+  if (!session || !source || !filename || !sink)
     return 1;
   return Invoke(sink, data, [&] {
-    const auto result = session->Current().Execute({source, size});
+    const auto result = session->Current().Execute({source, size}, {filename, filename_len});
     if (result.status == pyv8c::Result::Exception) {
       sink(data, result.text.data(), result.text.size());
       return 3; // Script exception, distinct from engine failure or

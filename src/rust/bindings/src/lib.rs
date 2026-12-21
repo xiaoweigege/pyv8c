@@ -5,6 +5,7 @@ mod events;
 mod overrides;
 mod plan;
 mod service;
+mod trace;
 
 #[repr(C)]
 #[derive(Default)]

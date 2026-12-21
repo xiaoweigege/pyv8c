@@ -47,7 +47,7 @@ pub fn commit(
 }
 
 fn execute(session: &Session, script: &pyv8c_core::Script) -> Result<String, String> {
-    let error = session.execute(&script.source)?;
+    let error = session.execute(&script.source, &script.url)?;
     if !error.is_empty() {
         eprintln!("{}: {}", script.url, error);
     }

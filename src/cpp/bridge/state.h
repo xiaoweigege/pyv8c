@@ -27,7 +27,19 @@ struct State {
     return {view.members + type.first, type.count};
   }
   static void Call(const Info&);
+  bool IllegalCall(Id index, const Info& info) const {
+    return view.interfaces[view.slots[index].owner].slot == index && !info.IsConstructCall();
+  }
   void Invoke(Id, const Info&);
+  void Observe(Id, const Info&);
+  void AttachProbes(v8::Local<v8::ObjectTemplate>, Id);
+  const std::uint8_t* trace_probes = nullptr;
+  bool probing = false;
+  Id trace_limit = 0;
+  Id trace_filters = 0;
+  Id trace_depth = 0;
+  Id generation = 0;
+  int RealmKey() const { return kBrands + 2 * view.count + 4; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
   struct Override {
@@ -38,12 +50,13 @@ struct State {
   std::unordered_map<Id, Override> overrides;
   void InvokeOverride(Id, const Override&, const Info&);
   std::uint64_t Unwrap(v8::Local<v8::Object>);
-  void Bind(v8::Local<v8::Object>, std::uint64_t);
+  void Bind(v8::Local<v8::Object>, std::uint64_t, Id brand = absent);
   v8::Local<v8::Object> Lookup(std::uint64_t);
   v8::Local<v8::Object> Wrap(v8::Local<v8::Context>, Id, std::uint64_t);
   struct Wrapper {
     State* owner;
     std::uint64_t id;
+    Id brand;
     v8::Global<v8::Object> handle;
   };
   std::unordered_map<std::uint64_t, std::unique_ptr<Wrapper>> wrappers;

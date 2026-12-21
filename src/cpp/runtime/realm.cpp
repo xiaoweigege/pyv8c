@@ -1,6 +1,7 @@
 #include "runtime/realm.h"
 
 #include <libplatform/libplatform.h>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -69,9 +70,13 @@ Realm::~Realm() {
 
 v8::Local<v8::Context> Realm::context() const { return context_.Get(agent_.isolate()); }
 
-Result Realm::Evaluate(std::string_view source) { return Run(source, true); }
-Result Realm::Execute(std::string_view source) { return Run(source, false); }
-Result Realm::Run(std::string_view source, bool stringify) {
+Result Realm::Evaluate(std::string_view source, std::string_view filename) {
+  return Run(source, filename, true);
+}
+Result Realm::Execute(std::string_view source, std::string_view filename) {
+  return Run(source, filename, false);
+}
+Result Realm::Run(std::string_view source, std::string_view filename, bool stringify) {
   auto* vm = agent_.isolate();
   v8::Isolate::Scope entered(vm);
   v8::HandleScope handles(vm);
@@ -80,13 +85,26 @@ Result Realm::Run(std::string_view source, bool stringify) {
   v8::Context::Scope scope(ctx);
   v8::TryCatch catcher(vm);
   if (source.size() > v8::String::kMaxLength) return {Result::Exception, "Source exceeds V8 string limit"};
+  std::optional<v8::ScriptOrigin> origin;
+  if (!filename.empty()) {
+    if (filename.size() > v8::String::kMaxLength)
+      return {Result::Exception, "Filename exceeds V8 string limit"};
+    v8::Local<v8::String> name;
+    if (!v8::String::NewFromUtf8(vm, filename.data(), v8::NewStringType::kNormal,
+                                 static_cast<int>(filename.size())).ToLocal(&name)) {
+      if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+      return {Result::Exception, "Invalid script filename"};
+    }
+    origin.emplace(name);
+  }
   v8::Local<v8::String> text;
   v8::Local<v8::Script> script;
   v8::Local<v8::Value> value;
   const bool ok = v8::String::NewFromUtf8(vm, source.empty() ? "" : source.data(), v8::NewStringType::kNormal,
                                           static_cast<int>(source.size()))
                       .ToLocal(&text) &&
-                  v8::Script::Compile(ctx, text).ToLocal(&script) && script->Run(ctx).ToLocal(&value) &&
+                  v8::Script::Compile(ctx, text, origin ? &*origin : nullptr).ToLocal(&script) &&
+                  script->Run(ctx).ToLocal(&value) &&
                   (!stringify || value->ToString(ctx).ToLocal(&text));
   if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
   if (!ok) {

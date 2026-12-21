@@ -253,7 +253,7 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       return;
     }
     case Effect::Bind:
-      return state.Bind(receiver, output.value);
+      return state.Bind(receiver, output.value, state.view.slots[slot].owner);
     case Effect::Release:
       Release(ctx, callbacks, info[1], v8::BigInt::NewFromUnsigned(vm, output.value));
       return;

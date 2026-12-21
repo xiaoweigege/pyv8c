@@ -198,12 +198,13 @@ fn operation_error(error: Error) -> PyErr {
 #[pymethods]
 impl NativePage {
     #[new]
-    #[pyo3(signature=(idl,environment,entries))]
+    #[pyo3(signature=(idl,environment,entries,trace=None))]
     fn new(
         py: Python<'_>,
         idl: &FrozenIdl,
         environment: String,
         entries: Vec<Input>,
+        trace: Option<String>,
     ) -> PyResult<Self> {
         guard()?;
         let environment = merge_overrides(&idl.0, &environment, &entries)?;
@@ -213,28 +214,41 @@ impl NativePage {
             .map(process_override)
             .collect::<PyResult<Vec<_>>>()?;
         let bytes = idl.0.bytes();
-        py.detach(move || Owner::start(bytes, environment, overrides))
+        py.detach(move || Owner::start(bytes, environment, overrides, trace))
             .map(|owner| Self(Some(owner)))
             .map_err(NativeError::new_err)
     }
-    #[pyo3(signature=(source, timeout=Some(30.0)))]
-    fn evaluate(&self, py: Python<'_>, source: String, timeout: Option<f64>) -> PyResult<String> {
+    #[pyo3(signature=(source, timeout=Some(30.0), filename=None))]
+    fn evaluate(
+        &self,
+        py: Python<'_>,
+        source: String,
+        timeout: Option<f64>,
+        filename: Option<String>,
+    ) -> PyResult<String> {
         guard()?;
         if source.contains('\0') {
             return Err(PyValueError::new_err("source contains NUL"));
         }
         let deadline = timeout.map(deadline).transpose()?;
-        py.detach(|| self.owner().evaluate(source, deadline))
+        py.detach(|| self.owner().evaluate(source, deadline, filename))
             .map_err(operation_error)
     }
-    fn submit(&self, py: Python<'_>, source: String, timeout: Option<f64>) -> PyResult<Pending> {
+    #[pyo3(signature=(source, timeout, filename=None))]
+    fn submit(
+        &self,
+        py: Python<'_>,
+        source: String,
+        timeout: Option<f64>,
+        filename: Option<String>,
+    ) -> PyResult<Pending> {
         guard()?;
         if source.contains('\0') {
             return Err(PyValueError::new_err("source contains NUL"));
         }
         let end = timeout.map(deadline).transpose()?;
         let op = py
-            .detach(|| self.owner().submit(source, end))
+            .detach(|| self.owner().submit(source, end, filename))
             .map_err(operation_error)?;
         Ok(Pending(Kind::Script(op)))
     }
@@ -262,6 +276,23 @@ impl NativePage {
         guard()?;
         py.detach(|| self.owner().diagnostics(reset))
             .map_err(operation_error)
+    }
+    fn trace(&self, py: Python<'_>, command: String) -> PyResult<String> {
+        guard()?;
+        py.detach(|| self.owner().trace(command))
+            .map_err(operation_error)
+    }
+    fn submit_trace(&self, py: Python<'_>, command: String) -> PyResult<Pending> {
+        guard()?;
+        let op = py
+            .detach(|| self.owner().submit_trace(command))
+            .map_err(operation_error)?;
+        Ok(Pending(Kind::Script(op)))
+    }
+    fn take_final_trace(&self, py: Python<'_>) -> PyResult<String> {
+        guard()?;
+        py.detach(|| self.owner().take_final_trace())
+            .map_err(NativeError::new_err)
     }
     #[cfg(feature = "navigation")]
     fn submit_navigation(
