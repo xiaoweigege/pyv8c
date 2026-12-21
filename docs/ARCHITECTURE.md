@@ -70,6 +70,19 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 2. [树变更](../src/rust/web/src/tree/mutation.rs)、[选择器](../src/rust/web/src/tree/selector.rs)和[集合](../src/rust/web/src/tree/collection.rs)共享这份状态。查询时直接借用树，不重新解析 HTML。静态列表保存身份，实时列表按需读取或刷新。
 3. [bindings](../src/rust/bindings/src/service/graph.rs) 将已暴露节点和集合的可达关系交给 [V8](../src/cpp/bridge/links.cpp)。连接树由文档保活；脱离子树可由任一仍可达的子孙或集合保活。弱句柄回收后释放对应关系，未暴露且无引用的根在一次变更结束时回收。跨 Realm 复用已有包装器，不在不同 Isolate 之间共享对象。
 
+## DOM 事件与变更通知
+
+- [Rust 事件派发](../src/rust/web/src/events.rs)复用 EventTarget。派发开始时冻结节点到根的路径，按捕获、目标和冒泡推进。监听器中移动节点只改变下一次派发的路径。[V8 适配器](../src/cpp/bridge/effects.cpp)在当前调用内保活路径上的包装器，按 Rust 返回的步骤执行监听器。
+- [树变更入口](../src/rust/web/src/tree/records.rs)在存在观察注册时记录变更前的祖先、兄弟和旧值。[Rust 观察者](../src/rust/web/src/observers.rs)按选项筛选和去重，在每个 Realm 的首个待通知项上请求一个微任务。[V8 适配器](../src/cpp/bridge/observers.cpp)将它放入与 Promise、`queueMicrotask` 相同的队列。通知开始时确定本批观察者，轮到某个观察者才取走其记录，允许回调中继续修改 DOM 或断开其他观察者。
+- [包装器关系](../src/rust/bindings/src/service/observer.rs)让静态列表保留已移除的节点。被观察目标持有观察者，注册本身不让观察者反向保活目标。宿主中止 JS 后清空未交付批次及临时注册，保留正常注册。文档退役时断开观察并释放回调。
+
+## 数据对象与结构化克隆
+
+- [链接器](../src/rust/bindings/src/plan.rs)将数据对象的签名写入绑定计划。[输入适配](../src/cpp/bridge/data_inputs.cpp)读取字典、可迭代对象和字节视图，处理执行用户 getter 时的重入。进入 [Rust 数据绑定](../src/rust/bindings/src/data.rs)时，JS 转换已完成。普通属性无需按成员在 C++ 登记。
+- [URL 和参数列表](../src/rust/web/src/values.rs)按身份双向更新。V8 让 URL 保留同一个参数列表，单独保留列表不会反向保活 URL。迭代和 `forEach` 共用 Rust 游标，每一步读取最新条目。
+- [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。文档退役清除本 Realm 的登记与待交付读取。当前还没有页面 Fetch 对 Blob URL 的消费路径。
+- [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。序列化可能调用 getter，因此在序列化后再次验证传输列表。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
+
 ## 不能越过的边界
 
 - 普通 Web API 的业务分支和状态放在 Rust；C++ 不维护第二份 DOM、网络、文档或生命周期状态。

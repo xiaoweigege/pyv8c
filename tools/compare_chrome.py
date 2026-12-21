@@ -18,7 +18,10 @@ HTML = b"""<!doctype html><html><head><title> N4 &amp; test </title></head>
 <script>
   globalThis.sequence = ['inline:' + document.readyState];
   document.addEventListener('DOMContentLoaded', () => sequence.push('dom:' + document.readyState));
-  window.addEventListener('load', () => sequence.push('load:' + document.readyState));
+  window.addEventListener('load', event => {
+    globalThis.loadTargets = [event.target === document, event.currentTarget === window];
+    sequence.push('load:' + document.readyState);
+  });
 </script>
 <script defer src="defer.js"></script>
 <script src="asset.js"></script>
@@ -50,7 +53,7 @@ PROBE_PAGE = """(() => {
     title:document.title, ready:document.readyState, cookie:document.cookie,
     nodes:[document.documentElement.tagName, document.body.tagName, el.tagName,
            el.getAttribute('data-count'), el.textContent, el === document.getElementById('fixture')],
-    scripts:globalThis.sequence, event:log, blobSize:blob.size,
+    scripts:globalThis.sequence, loadTargets:globalThis.loadTargets, event:log, blobSize:blob.size,
     values:[first, next, appended, entries.next().done, params.toString()],
     geometry:[input instanceof DOMRectReadOnly, clone !== input, clone.left, clone.right,
               point.x, point.y, point.z, point.w, point instanceof DOMPointReadOnly]
@@ -112,6 +115,175 @@ PROBE_TIMERS = """(() => {
   Promise.resolve().then(() => order.push('promise'));
   queueMicrotask(() => order.push('microtask'));
   order.push('sync');
+})()"""
+
+
+PROBE_DISPATCH = """(() => {
+  const root = document.body.appendChild(document.createElement('section'));
+  const left = document.createElement('p'), right = document.createElement('p');
+  root.append(left, right);
+  const leaf = left.appendChild(document.createElement('span'));
+  const names = new Map([[window,'window'], [document,'document'], [document.documentElement,'html'],
+                         [document.body,'body'], [root,'root'], [left,'left'], [right,'right'], [leaf,'leaf']]);
+  const order = [], paths = [];
+  function capture(event) { record.call(this, event, true); }
+  function record(event, capturing = false) {
+    order.push([names.get(this), event.eventPhase, capturing, event.currentTarget === this, event.target === leaf]);
+    if (this === leaf && capturing || this === left && !capturing)
+      paths.push(event.composedPath().map(node => names.get(node)));
+  }
+  for (const node of [window, document, left, right, leaf]) {
+    node.addEventListener('move', record);
+    node.addEventListener('move', capture, true);
+  }
+  // Freeze the path before capture. Only the second dispatch sees the new parent.
+  left.addEventListener('move', () => right.appendChild(leaf), true);
+  leaf.addEventListener('move', event => { order.push('once'); event.preventDefault(); }, {once:true});
+  const event = new Event('move', {bubbles:true, cancelable:true});
+  const first = leaf.dispatchEvent(event);
+  const after = [event.target === leaf, event.currentTarget === null, event.eventPhase, event.composedPath().length];
+  const second = leaf.dispatchEvent(new Event('move'));
+  for (const node of [window, document]) {
+    node.removeEventListener('move', record);
+    node.removeEventListener('move', capture, true);
+  }
+  const stopped = [];
+  for (const method of ['stopPropagation','stopImmediatePropagation']) {
+    right.addEventListener(method, e => { stopped.push(method); e[method](); }, true);
+    right.addEventListener(method, () => stopped.push('same target'), true);
+    leaf.addEventListener(method, () => stopped.push('unreachable'));
+    leaf.dispatchEvent(new Event(method, {bubbles:true}));
+  }
+  const detail = {}, custom = new CustomEvent('detail', {detail, bubbles:true});
+  const identity = [custom instanceof Event, custom.detail === detail];
+  root.addEventListener('detail', e => identity.push(e === custom, e.detail === detail));
+  leaf.dispatchEvent(custom);
+  root.remove();
+  return JSON.stringify({order, paths, first, second, after, stopped, identity});
+})()"""
+
+
+PROBE_MUTATIONS = """(() => {
+  const root = document.createElement('section'), left = document.createElement('p');
+  const right = document.createElement('p'), leaf = document.createElement('span');
+  const before = document.createElement('i'), after = document.createElement('b');
+  const text = leaf.appendChild(document.createTextNode('old'));
+  left.append(before, leaf, after);
+  root.append(left, right);
+  const names = new Map([[left,'left'], [right,'right'], [leaf,'leaf'], [text,'text'],
+                         [before,'before'], [after,'after'], [null,null]]);
+  const name = node => names.has(node) ? names.get(node) : 'unknown';
+  function describe(r) {
+    return [r.type, name(r.target), r.attributeName, r.attributeNamespace, r.oldValue,
+            Array.from(r.addedNodes, name), Array.from(r.removedNodes, name),
+            name(r.previousSibling), name(r.nextSibling),
+            r instanceof MutationRecord && r.addedNodes instanceof NodeList && r.removedNodes instanceof NodeList &&
+            r.addedNodes === r.addedNodes && r.removedNodes === r.removedNodes,
+            [r.attributeName, r.attributeNamespace, r.oldValue].every(value => value !== undefined)];
+  }
+  const state = globalThis.w4Mutations = {order:[], batches:[], identity:true};
+  const observer = new MutationObserver(function(records, self) {
+    state.identity &&= self === observer && this === observer && Array.isArray(records);
+    state.batches.push(records.map(describe));
+    state.order.push('delivery ' + state.batches.length);
+    if (state.batches.length === 1) {
+      leaf.removeAttribute('data-test');
+      queueMicrotask(() => state.order.push('nested'));
+    } else observer.disconnect();
+  });
+  const drain = new MutationObserver(() => state.order.push('unexpected'));
+  state.errors = [{}, {attributes:false, attributeOldValue:true}].map(options => {
+    try { drain.observe(root, options); } catch (e) { return e.name; }
+    return null;
+  });
+  observer.observe(root, {childList:true, subtree:true, attributeFilter:['data-test'],
+                          attributeOldValue:true, characterDataOldValue:true});
+  Promise.resolve().then(() => state.order.push('before'));
+  leaf.setAttribute('data-test', 'one');
+  leaf.setAttribute('ignored', 'value');
+  leaf.setAttribute('data-test', 'two');
+  right.appendChild(leaf);
+  text.data = 'new';
+  drain.observe(leaf, {attributes:true});
+  leaf.setAttribute('ignored', 'drain');
+  state.taken = drain.takeRecords().map(describe);
+  leaf.setAttribute('ignored', 'discard');
+  drain.disconnect();
+  state.pending = drain.takeRecords().length;
+  Promise.resolve().then(() => state.order.push('after'));
+  queueMicrotask(() => state.order.push('queued'));
+  state.order.push('sync');
+})()"""
+
+
+PROBE_DATA = r"""(() => {
+  const data = {};
+  function error(run) {
+    try { run(); } catch (e) { return [e.name, e instanceof DOMException]; }
+    return null;
+  }
+  const url = new URL('../p?q=a%20b#tag', 'https://EXAMPLE.test:443/a/b');
+  const params = url.searchParams;
+  params.append('q', '~');
+  data.url = [url.href, url.origin, params.getAll('q'), URL.canParse('/x', url), URL.parse('/x') === null];
+  url.search = '?a=1&b=2';
+  const entries = params.entries(), seen = [], token = {};
+  const first = entries.next().value;
+  params.forEach(function(value, key, list) {
+    seen.push([key, value, list === params, this === token]);
+    if (key === 'a') { list.delete('b'); list.append('c', '3'); }
+  }, token);
+  const changed = new URLSearchParams({get x() {delete this.y; return 'a'}, y:'b'});
+  const pairs = new URLSearchParams([['z', 0], ['a', 1], ['a', 2]]);
+  pairs.sort();
+  data.params = [params === url.searchParams, url.search, seen, first, [...entries],
+    String(new URLSearchParams({k:'a b', v:'+'})), [...pairs], pairs.has('a', '2'), String(changed)];
+
+  const encoder = new TextEncoder(), dst = new Uint8Array(7).fill(255);
+  const {read, written} = encoder.encodeInto('A\u{1F600}B', dst.subarray(1, 6));
+  const decoder = new TextDecoder('utf8', {fatal:true});
+  const utf8 = encoder.encode('X\u20ac');
+  data.codec = [read, written, [...dst], decoder.encoding, decoder.fatal,
+    decoder.decode(utf8.subarray(0, 2), {stream:true}), decoder.decode(utf8.subarray(2)),
+    error(() => decoder.decode(Uint8Array.of(255))), btoa('\x00\xff'), atob(' AP8=\n'),
+    error(() => btoa('\u0100')), error(() => atob('!'))];
+
+  const input = Uint8Array.of(0, 66, 67, 68, 255);
+  const blob = new Blob(['A', input.subarray(1, 3), new DataView(input.buffer, 3, 1), new Blob(['\xe9'])],
+                        {type:'TEXT/PLAIN'});
+  input.fill(0);
+  const file = new File([blob.slice(1, -2), '!'], 'demo.txt', {type:'TEXT/PLAIN', lastModified:123});
+  let reads = 0;
+  const buffer = Uint8Array.of(1, 2, 3, 4).buffer;
+  const graph = {blob, file, view:new DataView(buffer, 1, 2), bytes:new Uint8Array(buffer),
+                 get again() { ++reads; return file; }};
+  graph.map = new Map([[graph, new Date(123)]]);
+  const copy = structuredClone(graph, {transfer:[buffer]});
+  data.clone = [reads, buffer.byteLength, copy.map.get(copy).getTime(), copy.view.buffer === copy.bytes.buffer,
+    copy.view.byteOffset, copy.view.byteLength, [...copy.bytes], copy.blob !== blob, copy.blob instanceof Blob,
+    copy.file !== file, copy.file === copy.again, copy.file instanceof File, copy.file instanceof Blob,
+    copy.file.name, copy.file.type, copy.file.lastModified, copy.blob.size, copy.blob.type];
+  const id = URL.createObjectURL(blob), next = URL.createObjectURL(copy.file);
+  data.objectURL = [id !== next, id.startsWith('blob:' + new URL(document.URL).origin + '/'),
+    new URL(id).origin === new URL(document.URL).origin, error(() => URL.createObjectURL({}))];
+  URL.revokeObjectURL(id); URL.revokeObjectURL(id); URL.revokeObjectURL(next);
+  let calls = 0;
+  data.invalidOptions = [error(() => new Blob([], {endings:'bad', get type(){ calls++; }})), calls];
+  const exc = structuredClone(new DOMException('x', 'AbortError'));
+  const point = structuredClone(new DOMPoint(1, 2, 3, 4));
+  data.native = [exc instanceof DOMException, exc.name, exc.message, exc.code,
+    point instanceof DOMPoint, point.x, point.w, structuredClone(new DOMRectReadOnly(2,3,4,5)).bottom];
+  const keep = new ArrayBuffer(5);
+  data.failed = [error(() => structuredClone({}, {transfer:[keep, keep]})),
+    error(() => structuredClone({}, {transfer:[keep, buffer]})),
+    error(() => structuredClone({file, bad:document}, {transfer:[keep]})), keep.byteLength];
+
+  // Compare the values in request order; task latency and completion order can differ.
+  globalThis.w5Data = null;
+  Promise.all([copy.blob.text(), copy.file.arrayBuffer(), blob.bytes()]).then(([text, ab, bytes]) => {
+    data.blob = [text, ab instanceof ArrayBuffer, [...new Uint8Array(ab)], bytes instanceof Uint8Array, [...bytes]];
+    globalThis.w5Data = data;
+  }).catch(e => { globalThis.w5Data = {error:e.name}; });
 })()"""
 
 
@@ -336,10 +508,28 @@ def probe(page, url, reflection, deep_fixture=False):
         if monotonic() >= deadline:
             raise TimeoutError(f"Timers did not complete: {timers}")
         sleep(0.01)
+    dispatch = json.loads(page.evaluate(PROBE_DISPATCH))
+    page.evaluate(PROBE_MUTATIONS)
+    # Read after the same script's checkpoint, including any reentrant notifications.
+    mutations = json.loads(page.evaluate("JSON.stringify(w4Mutations)"))
+    page.evaluate(PROBE_DATA)
+    deadline = monotonic() + 5
+    while True:
+        data = json.loads(page.evaluate("JSON.stringify(w5Data)"))
+        if data is not None:
+            if "error" in data:
+                raise RuntimeError(f"Data object probe failed: {data}")
+            break
+        if monotonic() >= deadline:
+            raise TimeoutError("Blob and File reads did not complete")
+        sleep(0.01)
     return {
         **extra,
         "page": result,
         "timers": timers,
+        "dispatch": dispatch,
+        "mutations": mutations,
+        "data": data,
         "after": after,
         "text": text,
         "w0": json.loads(page.evaluate(PROBE_W0)),
@@ -471,12 +661,13 @@ def main():
         name for name in names if actual["interfaces"].get(name) != expected["interfaces"][name]
     ]
     if actual != expected:
-        for key in ("page", "after", "text", "w0", "dom", "timers", "deep"):
-            if actual.get(key) != expected.get(key):
+        for key in sorted((actual.keys() | expected.keys()) - {"interfaces"}):
+            if key not in actual or key not in expected or actual[key] != expected[key]:
                 print(key, "Chrome", expected.get(key), "Host", actual.get(key))
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(
-        f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events and timers matched"
+        f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events, timers, "
+        "mutations and data objects matched"
     )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")

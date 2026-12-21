@@ -27,6 +27,7 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
 - 普通 DOM 成员从 [Rust 签名](../src/rust/web/src/tree.rs) 出发，由[参数链接器](../src/rust/bindings/src/plan/parameters.rs)核对 IDL 类型、必选项、重载与默认值。未匹配或存在歧义就拒绝构建计划。已支持的类型见 [service.rs](../src/rust/web/src/service.rs)。
 - 调用时，[V8 适配器](../src/cpp/bridge/service.cpp)先验证接收者和最少实参，再按顺序读取参数。[Rust 会话](../src/rust/bindings/src/service.rs)解析句柄，调用领域实现。转换错误保留 JS 原异常，领域错误可返回 [DOMException](../src/rust/web/src/exception.rs)，由当前方法所属 Realm 包装并抛出。
 - 节点和集合通过统一对象句柄返回。`NodeList`、`HTMLCollection` 的特殊属性模式在链接时确定，V8 [索引与具名拦截器](../src/cpp/bridge/indexed.cpp)与深度 Trace 共用入口，[Rust 集合桥](../src/rust/bindings/src/service/indexed.rs)调用与 `item`、`namedItem` 相同的查询逻辑。版本差异由 [DomRules](../src/rust/web/src/tree.rs) 选择，与 Profile 环境无关。
+- [数据对象](../src/rust/bindings/src/data.rs)在链接时按接口、成员和动作选择 `rust_data` 参数形状。V8 负责 Web IDL 转换、包装器、迭代回调和对象图序列化。URL、二进制内容及编解码状态由 Rust 持有。
 - C++ 通用 V8 安装和绑定调用：src/cpp/bridge/；计划只在借用期间使用。
 - 离线构建工具：[tools/idl/README.md](../tools/idl/README.md)。
 - 同版本 Chrome 环境采集：[tools/environment/README.md](../tools/environment/README.md)。
@@ -87,7 +88,7 @@ with Browser() as browser:
     build/visit315/Scripts/python.exe tools/compare_chrome.py --idl idls/154.0.8030.0.zip --chrome build/verification/chrome154/chrome-win64/chrome.exe --output build/runtime/compare
     build/visit315/Scripts/python.exe tools/compare_chrome.py --idl idls/154.0.8030.0.zip --python build/runtime/verify-315/Scripts/python.exe --output build/runtime/compare
 
-3.15t 对照将 Python 路径改为 build/runtime/verify-315t/Scripts/python.exe。145 需将 IDL 与 Chrome 路径分别换成 145 版本。该工具核对反射及本地 HTTP fixture 的导航、生命周期、节点变更与收养、选择器及集合、事件、微任务、Blob、迭代和几何结果；它不是所有 Web API 的全面兼容测试。
+3.15t 对照将 Python 路径改为 build/runtime/verify-315t/Scripts/python.exe。145 需将 IDL 与 Chrome 路径分别换成 145 版本。该工具核对反射及本地 HTTP fixture 的导航、生命周期、节点变更与收养、选择器及集合、事件、微任务、URL、Blob/File、编解码、结构化克隆、迭代和几何结果；它不是所有 Web API 的全面兼容测试。
 
 ## 重要区分
 

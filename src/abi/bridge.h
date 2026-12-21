@@ -19,7 +19,7 @@ enum class Kind : Id {
   ObjectIntrinsic,
   Undefined
 };
-enum class Route : Id { Stub, Illegal, PromiseStub, Global, Native, Dictionary, Effect, Service };
+enum class Route : Id { Stub, Illegal, PromiseStub, Global, Native, Dictionary, Effect, Service, Data };
 enum class Shape : Id { Constructor, Callback, Namespace, Prototype };
 struct Interface {
   Id name, parent, first, count, slot, flags, length, prototype_flags;
@@ -84,7 +84,7 @@ struct ServiceInput {
 struct ObjectLink {
   std::uint64_t handle, anchor, document;
   Id brand;
-  enum : Id { Member, Retain, Snapshot, SameObject } kind;
+  enum : Id { Member, Retain, Snapshot, SameObject, Create, Notify, Enqueue } kind;
 };
 struct ServiceReply {
   enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray, Throw, Bind } kind;
@@ -102,7 +102,7 @@ extern "C" {
 bool bindings_index(Session*, std::uint64_t, Id, ServiceReply*) noexcept;
 bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, ServiceReply*) noexcept;
 bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
-bool bindings_mount(Session*, const char*, size_t, ServiceReply*) noexcept;
+bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_t, ServiceReply*) noexcept;
 bool bindings_ready(Session*, std::uint64_t, size_t) noexcept;
 bool bindings_environment(Session*, const char*, size_t) noexcept;
 bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;

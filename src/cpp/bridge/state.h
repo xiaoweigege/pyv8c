@@ -47,6 +47,7 @@ struct State {
     return ctx->GetEmbedderData(RealmKey()).As<v8::Uint32>()->Value();
   }
   int TimerKey() const { return RealmKey() + 2; }
+  int ObserverKey() const { return RealmKey() + 3; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   void Service(Id, const Info&);
   struct Override {

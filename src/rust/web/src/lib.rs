@@ -1,10 +1,13 @@
 //! Native Web API capabilities. No engine handles, IDL archives or page state.
 use std::{any::Any, borrow::Cow};
 
+pub mod binary;
 pub mod document;
+pub mod encoding;
 pub mod environment;
 pub mod events;
 pub mod exception;
+pub mod observers;
 mod point;
 mod rect;
 pub mod service;
@@ -56,6 +59,14 @@ impl Object {
         }
     }
 
+    pub fn mutation_record() -> Self {
+        Self::new("MutationRecord", None, ())
+    }
+
+    pub fn mutation_observer() -> Self {
+        Self::new("MutationObserver", None, ())
+    }
+
     pub fn dom_implementation() -> Self {
         Self::new("DOMImplementation", None, ())
     }
@@ -67,6 +78,26 @@ impl Object {
             events::target_for(interface.to_owned())
         } else {
             Self::new(interface.to_owned(), None, ())
+        }
+    }
+
+    /// Only state with structured serialization semantics may cross the clone
+    /// boundary. Never copy expandos, JS identity, or a Session's live handles.
+    pub fn structured_clone(&self) -> Option<Self> {
+        fn copy<T: Clone + Send + 'static>(source: &Object) -> Option<Object> {
+            let value = source.data.downcast_ref::<T>()?;
+            Some(Object::new(
+                source.interface.clone(),
+                source.base,
+                value.clone(),
+            ))
+        }
+        match self.interface() {
+            "File" | "Blob" => copy::<binary::Blob>(self),
+            "DOMException" => copy::<exception::DomException>(self),
+            "DOMPoint" | "DOMPointReadOnly" => copy::<point::Point>(self),
+            "DOMRect" | "DOMRectReadOnly" => copy::<rect::Rect>(self),
+            _ => None,
         }
     }
 

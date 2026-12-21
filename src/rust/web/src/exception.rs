@@ -17,7 +17,7 @@ pub fn signature(key: &str, action: Action) -> Option<&'static [Param]> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DomException {
     message: String,
     name: String,

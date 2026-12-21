@@ -319,6 +319,121 @@ def check_close():
                 raise AssertionError("Profile close missed a racing page")
 
 
+def check_data_objects():
+    with Browser() as browser:
+        page = browser.new_page()
+        failures = page.evaluate("""
+            const kept = Uint8Array.of(42), other = new ArrayBuffer(1), marker = {};
+            let reads = 0;
+            function attempt(value, ...transfer) {
+                try { structuredClone(value, {transfer}); }
+                catch (e) { return e; }
+            }
+            const duplicate = attempt(null, kept.buffer, kept.buffer);
+            const thrown = attempt({get x() { reads++; throw marker; }}, kept.buffer);
+            const nested = attempt({get x() {
+                structuredClone(other, {transfer:[other]});
+                return 1;
+            }}, kept.buffer, other);
+            [duplicate?.name, thrown === marker, reads, nested?.name, other.byteLength, kept[0]].join()
+        """)
+        assert failures == "DataCloneError,true,1,DataCloneError,0,42"
+
+        # Snapshot just the view, mutate the source, then transfer its whole buffer.
+        result = page.evaluate("""
+            const url = new URL('https://example.test/'), params = url.searchParams;
+            url.search = '?x=%E2%82%AC';
+            params.append('x', 'a b');
+            const raw = new TextEncoder().encode('[' + params.get('x') + ']');
+            const view = new DataView(raw.buffer, 1, 3);
+            const blob = new Blob([view]), file = new File([blob], 'euro', {lastModified:17});
+            raw.set([65, 66, 67], 1);
+            const copy = structuredClone({raw, view, blob, file, alias:file}, {transfer:[raw.buffer]});
+            copy.file.text().then(text => globalThis.fileText = text);
+            [url.search, raw.byteLength, copy.raw.buffer === copy.view.buffer,
+             new TextDecoder().decode(copy.view), copy.blob !== blob, copy.file !== file,
+             Object.getPrototypeOf(copy.blob) === Blob.prototype,
+             Object.getPrototypeOf(copy.file) === File.prototype, copy.alias === copy.file,
+             copy.file.name, copy.file.lastModified].join()
+        """)
+        assert result == "?x=%E2%82%AC&x=a+b,0,true,ABC,true,true,true,true,true,euro,17"
+        assert page.evaluate("fileText") == "€"
+
+
+def check_dom_events():
+    with Browser() as browser:
+        profile = browser.new_profile()
+        queued, stale = threading.Event(), threading.Event()
+
+        @profile.web_api_overrides.getter("Document", "title")
+        def signal():
+            queued.set()
+            return ""
+
+        @profile.web_api_overrides.method("Document", "hasFocus")
+        def unexpected():
+            stale.set()
+            return False
+
+        page = profile.new_page()
+        sync = page.evaluate("""
+            const left = document.createElement('div'), right = document.createElement('div');
+            const leaf = left.appendChild(document.createElement('span')), log = globalThis.eventLog = [];
+            document.body.append(left, right);
+            const observer = new MutationObserver(records => {
+                for (const r of records) {
+                    if (r.target === left && r.removedNodes[0] === leaf) log.push('remove');
+                    if (r.target === right && r.addedNodes[0] === leaf) log.push('insert');
+                }
+            });
+            observer.observe(document.body, {childList:true, subtree:true});
+            left.addEventListener('move', () => { log.push('capture'); right.appendChild(leaf); }, true);
+            leaf.addEventListener('move', () => log.push('target'));
+            left.addEventListener('move', () => log.push('left'));
+            right.addEventListener('move', () => log.push('right'));
+            Promise.resolve().then(() => log.push('promise'));
+            leaf.dispatchEvent(new Event('move', {bubbles:true}));
+            leaf.dispatchEvent(new Event('move', {bubbles:true}));
+            queueMicrotask(() => log.push('microtask'));
+            log.join()
+        """)
+        assert sync == "capture,target,left,target,right"
+        assert page.evaluate("eventLog.join()") == sync + ",promise,remove,insert,microtask"
+
+        # Cancelling a running microtask discards its V8 queue. The original
+        # observer must still be able to receive the next batch on this page.
+        interrupted = page.submit("""
+            queueMicrotask(() => { document.title; while (true) {} });
+            const attrObserver = new MutationObserver(rs => eventLog.push(...rs.map(r => r.attributeName)));
+            attrObserver.observe(left, {attributes:true});
+            left.id = "interrupted";
+        """)
+        assert queued.wait(3)
+        interrupted.cancel()
+        page.evaluate("left.className = 'recovered'")
+        assert page.evaluate("eventLog.slice(-2).join()") == "microtask,class"
+
+        # Stop JS after queuing a record but before the microtask checkpoint.
+        for close in (False, True):
+            queued.clear()
+            pending = page.submit("""
+                const old = document;
+                const waiting = new MutationObserver(() => old.hasFocus());
+                waiting.observe(old.body, {attributes:true});
+                old.body.setAttribute('id', 'changed');
+                old.title;
+                while (true) {}
+            """)
+            assert queued.wait(3)
+            if close:
+                page.close()
+            else:
+                pending.cancel()
+                page.goto("about:blank")
+                assert page.evaluate("document.body.id") == ""
+            assert not stale.is_set()
+
+
 def check_timers():
     with Browser() as browser:
         profile = browser.new_profile()
@@ -560,10 +675,12 @@ if __name__ == "__main__":
     check_sync()
     check_override_contracts()
     check_close()
+    check_data_objects()
     if hasattr(_pyv8c, "Network"):
         check_callbacks()
         check_requests()
         check_navigation()
+        check_dom_events()
         check_timers()
     asyncio.run(check_async())
     print(sys.version, "GIL", sys._is_gil_enabled(), "OK")

@@ -32,6 +32,8 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 `page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
 
+数据对象支持 `URL`、`URLSearchParams`、`Blob`、`File`、文本和 Base64 编解码，以及带 ArrayBuffer 转移的 `structuredClone()`。`Blob.text()`、`arrayBuffer()`、`bytes()` 返回 Promise。Blob URL 可创建和撤销，页面网络读取与 Streams 尚未接入。
+
 动态 DOM 支持普通节点创建、移动、替换、克隆和跨文档收养。`querySelectorAll()` 返回静态列表，`children`、`childNodes`、`getElementsBy*` 会跟随树和相关属性变化。示例：
 
 ```python

@@ -1,6 +1,7 @@
 use pyv8c_web_macros::web_interface;
 
-struct Rect {
+#[derive(Clone)]
+pub(crate) struct Rect {
     x: f64,
     y: f64,
     width: f64,

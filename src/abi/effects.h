@@ -11,11 +11,12 @@ enum class ShapeIn : Id {
   CallbackOptions,
   Wrapped,
   Function,
-  OptionalText,
-  Strings,
-  Parts,
   Timer,
-  TimerId
+  TimerId,
+  CustomOptions,
+  Observer,
+  Watch,
+  Boolean
 };
 struct EffectSpec {
   ShapeIn input;
@@ -43,10 +44,13 @@ struct Effect {
     Sequence,
     Throw,
     Enqueue,
-    Iterator,
-    Deferred,
     Schedule,
-    Cancel
+    Cancel,
+    Detail,
+    Observer,
+    Watch,
+    Disconnect,
+    Take
   } kind;
   Id release;
   std::uint64_t value;
@@ -54,15 +58,6 @@ struct Effect {
   std::size_t length;
 };
 static_assert(sizeof(EffectSpec) == 16 && sizeof(EffectArgs) == 48 && sizeof(Effect) == 32);
-struct Slice {
-  const char* data;
-  std::size_t size;
-};
-struct Iteration {
-  Slice items[2];
-  Id count;
-};
-static_assert(sizeof(Slice) == 16 && sizeof(Iteration) == 40);
 extern "C" {
 Id bindings_open_timeline(Session*, std::uint64_t elapsed_ns) noexcept;
 void bindings_close_timeline(Session*, Id realm) noexcept;
@@ -74,9 +69,12 @@ std::uint64_t bindings_global(Session*) noexcept;
 bool bindings_lifecycle(Session*, std::uint64_t, const char*, bool, Effect*) noexcept;
 bool bindings_effect_spec(const Session*, Id slot, std::uint64_t receiver, bool global, EffectSpec*) noexcept;
 bool bindings_effect(Session*, Id slot, const EffectArgs*, Effect*) noexcept;
+const std::uint64_t* bindings_observer_batch(Session*, Id realm, bool all, std::size_t* count) noexcept;
+const std::uint64_t* bindings_observer_disconnect(Session*, std::uint64_t observer, bool retiring,
+                                                   std::size_t* count) noexcept;
+void bindings_observer_delivering(Session*, std::uint64_t observer) noexcept;
+bool bindings_event_path(const Session*, std::uint64_t event, const std::uint64_t** handles,
+                         std::size_t* count, ServiceReply* links) noexcept;
 bool bindings_resume(Session*, std::uint64_t receiver, std::uint64_t argument, bool cancel, Effect*) noexcept;
-bool bindings_next(Session*, std::uint64_t source, std::uint64_t cursor, Iteration*) noexcept;
-bool bindings_complete(Session*, std::uint64_t ticket, Effect*) noexcept;
-bool bindings_cancel(Session*, std::uint64_t ticket) noexcept;
 }
 }  // namespace pyv8c::bridge

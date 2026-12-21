@@ -1,4 +1,5 @@
 #include "bridge/service_inputs.h"
+#include "bridge/effects.h"
 #include <stdexcept>
 
 namespace pyv8c::bridge {
@@ -203,7 +204,8 @@ void Bindings::Environment(std::string_view json) {
 }
 void Bindings::Mount(v8::Local<v8::Context> ctx, std::string_view snapshot) {
   bridge::ServiceReply out{};
-  if (!bridge::bindings_mount(state_->session, snapshot.data(), snapshot.size(), &out))
+  const auto global = bridge::GlobalId(*state_, ctx);
+  if (!bridge::bindings_mount(state_->session, state_->RealmId(ctx), global, snapshot.data(), snapshot.size(), &out))
     throw std::invalid_argument("Invalid document snapshot");
   auto doc = state_->Wrap(ctx, out.brand, out.handle);
   if (doc.IsEmpty() || !state_->LinkObjects(ctx, doc, out)) throw std::runtime_error("Document creation failed");

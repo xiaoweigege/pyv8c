@@ -9,8 +9,10 @@ use std::{
 };
 
 pub(crate) struct Timeline {
+    pub window: Option<(u64, u64)>,
     pub clock: TimeOrigin,
     pub timers: Timers,
+    pub object_urls: pyv8c_web::values::ObjectUrls,
 }
 
 #[unsafe(no_mangle)]
@@ -23,8 +25,10 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
         session.timelines.insert(
             realm,
             Timeline {
+                window: None,
                 clock: TimeOrigin::capture(Duration::from_nanos(elapsed_ns))?,
                 timers: Timers::default(),
+                object_urls: Default::default(),
             },
         );
         Some(realm)
@@ -37,6 +41,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
     session.timelines.remove(&realm);
+    session.data.retire(realm);
 }
 
 // Only the owner reads or mutates timers. The returned duration crosses the

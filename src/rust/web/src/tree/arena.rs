@@ -1,6 +1,6 @@
 //! Node identity is local to a bindings session, not a document or a JS wrapper.
 //! Adoption changes document membership without renumbering an existing subtree.
-use super::{HTML, Tree};
+use super::{HTML, MutationKind, Tree};
 use crate::document::Snapshot;
 use std::ops::{Index, IndexMut};
 
@@ -180,6 +180,9 @@ impl Tree {
         self.form_inserted(&[document]);
         document
     }
+    pub fn document_url(&self, id: NodeId) -> Option<&str> {
+        Some(&self.documents.get(&id)?.url)
+    }
     pub fn ready(&mut self, document: NodeId, value: usize) -> Option<()> {
         let state = self.documents.get_mut(&document)?;
         if value > 2 || value < state.ready {
@@ -225,6 +228,9 @@ impl Tree {
     }
     pub fn document(&self, id: NodeId) -> NodeId {
         self[id].document
+    }
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self[id].parent
     }
     pub fn root(&self, mut id: NodeId) -> NodeId {
         while let Some(parent) = self[id].parent {
@@ -275,16 +281,21 @@ impl Tree {
         self.moved.extend_from_slice(removed);
         self.moved.extend_from_slice(added);
         self.form_inserted(added);
-        if let Some(watch) = self.watch {
-            watch(parent, removed, added, previous, next);
+        if self.collecting {
+            self.record(
+                parent,
+                MutationKind::ChildList {
+                    added: added.to_vec(),
+                    removed: removed.to_vec(),
+                    previous,
+                    next,
+                },
+            );
         }
     }
     pub(super) fn adopted(&mut self, id: NodeId) {
         self.moved.push(id);
         self.structure = self.structure.wrapping_add(1);
-    }
-    pub(super) fn text_changed(&mut self, _id: NodeId) {
-        self.content = self.content.wrapping_add(1);
     }
 }
 

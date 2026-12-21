@@ -100,7 +100,7 @@ asyncio.run(main())
 | `scripts` | 按当前调用栈中的脚本名或 sourceURL 匹配，区分大小写。星号可匹配零个或多个字符，问号匹配单个字符。匹配包含查询串。启用该过滤后忽略无名脚本。 |
 | `interfaces` | 绑定按成员声明接口精确匹配。属性探针按实例接口精确匹配，例如当前 HTML 文档用 `HTMLDocument`。 |
 | `events` | 绑定可选 `get`、`set`、`method`、`construct`。深度模式还支持 `has`、`descriptor`、`define`、`delete`。 |
-| `routes` | 可按 `environment`、`global_reference`、`rust_value`、`rust_dictionary`、`rust_effect`、`rust_service`、`python_override`、`fixed_override`、`illegal_constructor`、`unimplemented`、`unimplemented_promise` 或深度模式的 `property` 筛选。 |
+| `routes` | 可按 `environment`、`global_reference`、`rust_value`、`rust_dictionary`、`rust_effect`、`rust_service`、`rust_data`、`python_override`、`fixed_override`、`illegal_constructor`、`unimplemented`、`unimplemented_promise` 或深度模式的 `property` 筛选。 |
 | `max_string_length` | 默认 4096，允许 1–65536 个 UTF-16 码元。超过限制的值会截断。 |
 | `buffer_size` | 默认 8192 条，允许 1–1000000 条。每页另有 16 MiB 快照计费上限，按先到顺序保留。导出文本、Python 对象与分配器开销另计。 |
 | `output` | 可选 JSONL 路径。Rust 在 owner 上按追加方式缓冲写入，读批次或关闭时刷新。磁盘速度会影响开启文件输出的页面。 |

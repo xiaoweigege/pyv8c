@@ -4,16 +4,6 @@
 #include <stdexcept>
 
 namespace pyv8c {
-namespace bridge {
-void RetireTimeline(v8::Local<v8::Context> ctx) noexcept {
-  auto* state = static_cast<State*>(ctx->GetEmbedderData(State::kState).As<v8::External>()->Value(
-      v8::kExternalPointerTypeTagDefault));
-  bindings_close_timeline(state->session, state->RealmId(ctx));
-  // A retained object from the detached Context must not root its callbacks.
-  ctx->SetEmbedderData(state->TimerKey(), v8::Undefined(state->vm));
-}
-}  // namespace bridge
-
 namespace {
 struct Firing {
   bridge::Session* session;

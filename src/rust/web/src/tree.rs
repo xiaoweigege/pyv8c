@@ -4,6 +4,7 @@ mod collection;
 mod create;
 mod forms;
 mod mutation;
+mod records;
 mod selector;
 
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
 pub use arena::NodeId;
 use arena::{Arena, Document, LiveNode};
 pub use collection::{Collection, Filter};
+pub use records::{Mutation, MutationKind};
 use std::collections::HashMap;
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 
@@ -106,7 +108,6 @@ pub fn signature(interface: &str, key: &str, action: Action) -> Option<&'static 
     })
 }
 
-type ChangeHook = fn(NodeId, &[NodeId], &[NodeId], Option<NodeId>, Option<NodeId>);
 /// Behaviour differences verified against the two supported IDL archives.
 /// Resolve once per plan; document replacement does not change these rules.
 #[derive(Default, Clone, Copy)]
@@ -132,10 +133,10 @@ pub struct Tree {
     documents: HashMap<NodeId, Document>,
     pending: Vec<NodeId>,
     moved: Vec<NodeId>,
-    watch: Option<ChangeHook>,
+    collecting: bool,
+    mutations: Vec<Mutation>,
     structure: u64,
     attributes: u64,
-    content: u64,
     rules: DomRules,
 }
 fn node(id: Option<NodeId>) -> ResultValue {
@@ -180,8 +181,17 @@ impl Tree {
             .find(|&i| self[i].name == "title" && self[i].namespace == HTML)
     }
     fn set_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        let index = self[id].attrs.iter().position(|(k, _)| k == name);
+        if self.collecting && (index.is_some() || value.is_some()) {
+            self.record(
+                id,
+                MutationKind::Attributes {
+                    name: name.into(),
+                    old_value: index.map(|i| self[id].attrs[i].1.clone()),
+                },
+            );
+        }
         let attrs = &mut self[id].attrs;
-        let index = attrs.iter().position(|(k, _)| k == name);
         match (index, value) {
             (Some(i), Some(v)) => v.clone_into(&mut attrs[i].1),
             (None, Some(v)) => attrs.push((name.into(), v.into())),

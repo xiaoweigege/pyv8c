@@ -48,6 +48,42 @@ void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
     weak.SetWeak();
     return weak;
   };
+  // A foreign URL retains its live list. A cloned file belongs to the
+  // receiving Realm, without rooting the source wrapper or the foreign URL.
+  Check(b, R"JS((() => {
+    const url = globalThis.sourceURL = new foreignDOM.URL('https://example.test/?q=1');
+    const get = Object.getOwnPropertyDescriptor(URL.prototype, 'searchParams').get;
+    const params = globalThis.query = get.call(url);
+    const source = globalThis.sourceFile = new foreignDOM.File(['abc'], 'f');
+    const clone = globalThis.receivedFile = structuredClone(source);
+    return params === url.searchParams && params instanceof foreignDOM.URLSearchParams &&
+           !(params instanceof URLSearchParams) && clone instanceof File && !(clone instanceof foreignDOM.File);
+  })())JS");
+  auto sourceURL = watch("sourceURL"), sourceFile = watch("sourceFile");
+  Check(b, "delete globalThis.sourceURL && delete globalThis.sourceFile");
+  vm->LowMemoryNotification();
+  if (!sourceURL.IsEmpty() || !sourceFile.IsEmpty()) throw std::runtime_error("data object retained its source");
+  Check(b, "query.append('n', '2'); String(query) === 'q=1&n=2' && receivedFile.size === 3 && "
+           "delete globalThis.query && delete globalThis.receivedFile");
+  // A delivered static list may be the only remaining edge to a removed
+  // foreign node. Registration alone must not keep an unreachable tree alive.
+  Check(b, R"JS((() => {
+    const root = foreignDOM.document.createElement('section');
+    const leaf = root.appendChild(foreignDOM.document.createElement('i'));
+    globalThis.watched = leaf;
+    const observer = new MutationObserver(records => { globalThis.removal = records[0]; });
+    observer.observe(root, {childList:true});
+    leaf.remove();
+    return true;
+  })())JS");
+  auto watched = watch("watched"), removal = watch("removal");
+  Check(b, "removal instanceof MutationRecord && removal.removedNodes instanceof NodeList && "
+           "removal.removedNodes[0] === watched && delete globalThis.watched");
+  vm->LowMemoryNotification();
+  if (watched.IsEmpty()) throw std::runtime_error("queued record lost its removed node");
+  Check(b, "removal.removedNodes[0] instanceof foreignDOM.Element && delete globalThis.removal");
+  vm->LowMemoryNotification();
+  if (!watched.IsEmpty() || !removal.IsEmpty()) throw std::runtime_error("observer leaked a record");
   Check(a, R"JS((() => {
     const parent = document.body.appendChild(document.createElement('section'));
     const child = parent.appendChild(document.createElement('span'));
@@ -138,7 +174,7 @@ void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b,
     a.context()->Global()->Set(a.context(), v8::String::NewFromUtf8Literal(vm, "convert"), convert).Check();
     Check(a, R"JS(convert() && convert('a', document.body, '', null, undefined,
                   {toString() { return document.contains(document.body) ? 'b' : ''; }}))JS");
-    Check(a, "globalThis.foreignDOM = {document, Node, Element, DOMException, NodeList}; true");
+    Check(a, "globalThis.foreignDOM = {document, Node, Element, DOMException, NodeList, URL, URLSearchParams, File}; true");
     auto key = v8::String::NewFromUtf8Literal(vm, "foreignDOM");
     auto foreign = a.context()->Global()->Get(a.context(), key).ToLocalChecked();
     v8::Context::Scope second(b.context());

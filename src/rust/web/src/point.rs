@@ -1,6 +1,7 @@
 use pyv8c_web_macros::web_interface;
 
-struct Point {
+#[derive(Clone)]
+pub(crate) struct Point {
     x: f64,
     y: f64,
     z: f64,

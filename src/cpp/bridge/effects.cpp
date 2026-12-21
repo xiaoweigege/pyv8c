@@ -1,5 +1,5 @@
 #include "bridge/effects.h"
-#include "bridge/collections.h"
+#include "bridge/observers.h"
 #include "bridge/state.h"
 #include <effects.h>
 #include <cstring>
@@ -25,6 +25,8 @@ void TypeError(v8::Isolate* vm, const char* reason) {
   vm->ThrowException(v8::Exception::TypeError(StringKey(vm, reason)));
 }
 
+}  // namespace
+
 // An ordinary WindowProxy has no spare embedder field. Its private wrapper
 // shares the normal weak lifetime protocol; no process-global callback roots.
 std::uint64_t GlobalId(State& state, Local<Context> ctx) {
@@ -34,12 +36,22 @@ std::uint64_t GlobalId(State& state, Local<Context> ctx) {
   if (!ctx->Global()->GetPrivate(ctx, key).ToLocal(&value)) return 0;
   if (value->IsObject()) return state.Unwrap(value.As<Object>());
   auto type = v8::ObjectTemplate::New(vm);
-  type->SetInternalFieldCount(1);
+  type->SetInternalFieldCount(2);
   Local<Object> wrapper;
   if (!type->NewInstance(ctx).ToLocal(&wrapper)) return 0;
   auto id = bindings_global(state.session);
   state.Bind(wrapper, id);
+  wrapper->SetInternalField(1, ctx->Global());
   return ctx->Global()->SetPrivate(ctx, key, wrapper).FromMaybe(false) ? id : 0;
+}
+
+namespace {
+Local<Object> Target(State& state, std::uint64_t id) {
+  auto obj = state.Lookup(id);
+  if (obj.IsEmpty()) return {};
+  if (state.wrappers.at(id)->brand == absent && obj->InternalFieldCount() == 2)
+    return obj->GetInternalField(1).As<Value>().As<Object>();
+  return obj;
 }
 
 // A cycle through a listener closure is visible to V8 and may be collected.
@@ -95,6 +107,19 @@ void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, cons
   ActiveCall guard{state.session, args};
   auto* vm = state.vm;
   const auto ctx = vm->GetCurrentContext();
+  ServiceReply links{};
+  const std::uint64_t* ids = nullptr;
+  std::size_t count = 0;
+  if (!bindings_event_path(state.session, args.argument, &ids, &count, &links) ||
+      !state.LinkObjects(ctx, receiver, links)) return;
+  // Stay rooted across reentrant moves and GC. Only the target remains
+  // reachable through the event after dispatch, never the whole old path.
+  v8::LocalVector<Object> path(vm);
+  for (auto id : std::span(ids, count)) {
+    auto object = Target(state, id);
+    if (object.IsEmpty()) throw std::logic_error("Missing event target");
+    path.push_back(object);
+  }
   if (!argument->SetPrivate(ctx, Key(vm, "pyv8c.association"), receiver).FromMaybe(false)) return;
   while (!vm->IsExecutionTerminating()) {
     v8::HandleScope handles(vm);
@@ -107,7 +132,9 @@ void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, cons
       return;
     }
     if (step.kind != Effect::Invoke) throw std::logic_error("unexpected callback action");
-    const auto map = Callbacks(ctx, receiver);
+    if (step.length >= path.size()) throw std::logic_error("Invalid event path index");
+    auto current = path[step.length];
+    const auto map = Callbacks(ctx, current);
     const auto key = v8::BigInt::NewFromUnsigned(vm, step.value);
     Local<Value> callback;
     if (map.IsEmpty() || !map->Get(ctx, key).ToLocal(&callback)) return;
@@ -115,7 +142,7 @@ void Dispatch(State& state, Local<Object> receiver, Local<Object> argument, cons
     if (step.release && !Release(ctx, map, callback, key)) return;
     v8::TryCatch errors(vm);
     errors.SetVerbose(true);
-    Local<Value> self = receiver;
+    Local<Value> self = current;
     if (!callback->IsFunction()) {
       self = callback;
       if (!self.As<Object>()->Get(ctx, StringKey(vm, "handleEvent")).ToLocal(&callback)) {
@@ -173,7 +200,15 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
   };
   Local<Map> callbacks;
   Local<Value> timer;
+  Local<Value> detail = v8::Null(vm);
   switch (spec.input) {
+    case ShapeIn::Boolean:
+      args.bits = info[0]->BooleanValue(vm);
+      break;
+    case ShapeIn::Observer:
+    case ShapeIn::Watch:
+      if (!ReadObserver(state, info, spec, args, text)) return;
+      break;
     case ShapeIn::Timer:
     case ShapeIn::TimerId: {
       const bool creating = spec.input == ShapeIn::Timer;
@@ -197,33 +232,7 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       args.argument = state.RealmId(ctx);
       break;
     }
-    case ShapeIn::OptionalText:
-      if (info[0]->IsObject()) return TypeError(vm, "Expected a string initializer");
-      if (!info[0]->IsUndefined() && !append(info[0])) return;
-      break;
-    case ShapeIn::Strings:
-      if (!append(info[0])) return;
-      args.argument = text.size();
-      args.present = spec.required == 2 || !info[1]->IsUndefined();
-      if (args.present && !append(info[1])) return;
-      break;
-    case ShapeIn::Parts: {
-      if (!info[1]->IsUndefined()) return TypeError(vm, "Options are not supported");
-      if (info[0]->IsUndefined()) break;
-      if (!info[0]->IsArray()) return TypeError(vm, "Expected an array of strings");
-      auto parts = info[0].As<v8::Array>();
-      for (Id i = 0; i < parts->Length(); ++i) {
-        v8::HandleScope handles(vm);
-        Local<Value> part;
-        if (!parts->Get(ctx, i).ToLocal(&part)) return;
-        if (part->IsObject()) return TypeError(vm, "Expected a text part");
-        if (!append(part)) return;
-        // Each USVString is converted separately; a trailing high surrogate
-        // must not form a new scalar with the next part.
-        if (!text.empty() && text.back() >= 0xd800 && text.back() <= 0xdbff) text.back() = 0xfffd;
-      }
-      break;
-    }
+    case ShapeIn::CustomOptions:
     case ShapeIn::TextOptions:
     case ShapeIn::CallbackOptions: {
       if (!append(info[0])) return;
@@ -231,6 +240,10 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       if (listener && !info[1]->IsNullOrUndefined() && !info[1]->IsObject())
         return TypeError(vm, "Expected a listener object");
       if (!Options(ctx, info[listener ? 2 : 1], spec, args.bits)) return;
+      if (spec.input == ShapeIn::CustomOptions && info[1]->IsObject()) {
+        if (!info[1].As<Object>()->Get(ctx, StringKey(vm, "detail")).ToLocal(&detail)) return;
+        if (detail->IsUndefined()) detail = v8::Null(vm);
+      }
       // Option getters can reenter registration. Resolve identity last.
       if (listener && info[1]->IsObject()) {
         callbacks = Callbacks(ctx, receiver);
@@ -258,10 +271,6 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
   Effect output{};
   if (!bindings_effect(state.session, slot, &args, &output)) return TypeError(vm, "Invalid argument");
   switch (output.kind) {
-    case Effect::Iterator:
-      return ReturnIterator(state, info, output);
-    case Effect::Deferred:
-      return ReturnPromise(state, info, output);
     case Effect::Undefined:
       return;
     case Effect::Integer:
@@ -276,8 +285,17 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
         info.GetReturnValue().Set(result);
       return;
     }
+    case Effect::Observer:
+    case Effect::Watch:
+    case Effect::Disconnect:
+    case Effect::Take:
+      return ApplyObserver(state, info, output);
     case Effect::Bind:
-      return state.Bind(receiver, output.value, state.view.slots[slot].owner);
+      state.Bind(receiver, output.value, state.view.slots[slot].owner);
+      if (spec.input == ShapeIn::CustomOptions) receiver->SetInternalField(1, detail);
+      return;
+    case Effect::Detail:
+      return info.GetReturnValue().Set(receiver->GetInternalField(1).As<Value>());
     case Effect::Release:
       Release(ctx, callbacks, info[1], v8::BigInt::NewFromUnsigned(vm, output.value));
       return;
@@ -293,12 +311,22 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       if (!vm->IsExecutionTerminating()) info.GetReturnValue().Set(accepted);
       return;
     }
-    case Effect::Reference:
+    case Effect::Reference: {
+      auto obj = Target(state, output.value);
+      if (obj.IsEmpty()) return info.GetReturnValue().SetNull();
+      return info.GetReturnValue().Set(obj);
+    }
     case Effect::Sequence: {
-      Local<Value> ref = v8::Null(vm);
-      if (output.value && !receiver->GetPrivate(ctx, Key(vm, "pyv8c.association")).ToLocal(&ref)) return;
-      if (output.kind == Effect::Reference) return info.GetReturnValue().Set(ref);
-      return info.GetReturnValue().Set(v8::Array::New(vm, &ref, output.value ? 1 : 0));
+      const std::uint64_t* ids = nullptr;
+      std::size_t count = 0;
+      if (!bindings_event_path(state.session, output.value, &ids, &count, nullptr)) return;
+      v8::LocalVector<Value> path(vm);
+      for (auto id : std::span(ids, count)) {
+        auto obj = Target(state, id);
+        if (obj.IsEmpty()) throw std::logic_error("Missing event path entry");
+        path.push_back(obj);
+      }
+      return info.GetReturnValue().Set(v8::Array::New(vm, path.data(), path.size()));
     }
     case Effect::Throw: {
       auto exception = state.Wrap(ctx, static_cast<Id>(output.length), output.value);

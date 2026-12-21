@@ -1,6 +1,7 @@
 //! Environment snapshots and mounted trees belong to the session, never the plan.
 mod graph;
 mod indexed;
+pub(crate) mod observer;
 use super::{
     call::Session,
     environment,
@@ -23,6 +24,12 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
         ("Performance", "now", Action::Method) | ("Performance", "timeOrigin", Action::Get) => {
             Some(&[])
         }
+        (
+            "MutationRecord",
+            "type" | "target" | "addedNodes" | "removedNodes" | "previousSibling" | "nextSibling"
+            | "attributeName" | "attributeNamespace" | "oldValue",
+            Action::Get,
+        ) => Some(&[]),
         ("DOMException", _, _) => exception::signature(key, action),
         (_, _, Action::Get) if environment::supports(owner, key) => Some(&[]),
         _ => tree::signature(owner, key, action),
@@ -33,6 +40,7 @@ pub(crate) struct Services {
     env: Environment,
     tree: Tree,
     graph: Graph,
+    mutations: observer::State,
     clocks: std::collections::HashMap<u64, pyv8c_web::timing::TimeOrigin>,
     output: Vec<u16>,
 }
@@ -43,8 +51,18 @@ impl Services {
             ..Self::default()
         }
     }
+    pub(crate) fn document_url(&self, handle: u64) -> Option<&str> {
+        self.tree.document_url(*self.graph.nodes.get(&handle)?)
+    }
     pub fn release(&mut self, handle: u64) {
         self.clocks.remove(&handle);
+        self.mutations.records.remove(&handle);
+        self.mutations.observers.release(handle);
+        if let Some(&node) = self.graph.nodes.get(&handle) {
+            self.mutations.observers.forget_target(node);
+        }
+        self.tree
+            .set_collecting(self.mutations.observers.collecting());
         self.graph.release(&mut self.tree, handle);
     }
 }
@@ -65,7 +83,7 @@ enum Kind {
 }
 #[repr(C)]
 #[derive(Default)]
-struct Output {
+pub(crate) struct Output {
     kind: Kind,
     brand: u32,
     handle: u64,
@@ -142,9 +160,45 @@ impl Services {
 // Brand checks precede any later conversions that could execute user JS.
 #[unsafe(no_mangle)]
 extern "C" fn bindings_is_node(s: &Session, handle: u64) -> bool {
-    s.services.graph.nodes.contains_key(&handle)
+    s.is_node(handle)
 }
 impl Session {
+    pub(crate) fn is_node(&self, handle: u64) -> bool {
+        self.services.graph.nodes.contains_key(&handle)
+    }
+    pub(crate) fn window_document(&self, global: u64) -> Option<u64> {
+        self.timelines
+            .values()
+            .filter_map(|t| t.window)
+            .find_map(|(window, doc)| (window == global).then_some(doc))
+    }
+    pub(crate) fn event_path(&mut self, target: u64) -> Option<Vec<u64>> {
+        self.services.graph.links.clear();
+        let mut path = vec![target];
+        if let Some(&id) = self.services.graph.nodes.get(&target) {
+            let mut node = id;
+            while let Some(parent) = self.services.tree.parent(node) {
+                path.push(self.expose(parent)?.handle);
+                node = parent;
+            }
+            // Only mounted documents have a Window. Detached trees and
+            // documents created with createHTMLDocument stop at their root.
+            let root = *path.last()?;
+            if let Some((window, _)) = self
+                .timelines
+                .values()
+                .filter_map(|t| t.window)
+                .find(|&(_, doc)| doc == root)
+            {
+                path.push(window);
+            }
+        }
+        Some(path)
+    }
+    pub(crate) fn export_links(&self, out: &mut Output) {
+        out.links = self.services.graph.links.as_ptr();
+        out.link_count = self.services.graph.links.len();
+    }
     fn class_id(&self, name: &str) -> Option<u32> {
         self.plan.classes.get(name).copied()
     }
@@ -252,6 +306,9 @@ impl Session {
         } else if !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
         }
+        if interface == "MutationRecord" {
+            return self.record_property(receiver, row.member);
+        }
         if interface == "Performance" {
             let number = self.services.clocks.get(&receiver)?.read(key)?;
             return self.output(Value::Number(number));
@@ -298,11 +355,16 @@ fn guarded(op: impl FnOnce() -> Option<()>) -> bool {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_mount(
     s: &mut Session,
+    realm: u32,
+    global: u64,
     bytes: *const u8,
     len: usize,
     out: &mut Output,
 ) -> bool {
     guarded(|| {
+        if global == 0 || !s.timelines.contains_key(&realm) {
+            return None;
+        }
         let doc: Snapshot =
             serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
         if !doc.is_valid() {
@@ -311,6 +373,7 @@ unsafe extern "C" fn bindings_mount(
         s.services.graph.links.clear();
         let id = s.services.tree.mount(doc);
         *out = s.expose(id)?;
+        s.timelines.get_mut(&realm)?.window = Some((global, out.handle));
         s.finish_links(out)?;
         Some(())
     })

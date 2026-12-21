@@ -8,11 +8,14 @@ use pyv8c_web::{
 use std::collections::{HashMap, HashSet};
 
 #[repr(u32)]
-enum Edge {
+pub(super) enum Edge {
     Member,
     Retain,
     Snapshot,
     SameObject,
+    Create,
+    Notify,
+    Enqueue,
 }
 #[repr(C)]
 pub(super) struct Link {
@@ -27,7 +30,7 @@ const _: () = assert!(size_of::<Link>() == 32);
 #[derive(Default)]
 pub(super) struct Graph {
     pub nodes: HashMap<u64, NodeId>,
-    pins: HashMap<NodeId, u64>,
+    pub pins: HashMap<NodeId, u64>,
     groups: HashMap<u64, (u64, u64)>,
     pub collections: HashMap<u64, Collection>,
     live: HashMap<(NodeId, Filter), u64>,
@@ -64,7 +67,19 @@ impl Graph {
         }
     }
 
-    fn retain(&mut self, handle: u64, anchor: u64, kind: Edge) {
+    pub fn create(&mut self, index: usize, reply: &Output, observer: u64) {
+        self.links.insert(
+            index,
+            Link {
+                handle: reply.handle,
+                brand: reply.brand,
+                anchor: observer,
+                document: 0,
+                kind: Edge::Create,
+            },
+        );
+    }
+    pub fn retain(&mut self, handle: u64, anchor: u64, kind: Edge) {
         self.links.push(Link {
             handle,
             anchor,
@@ -243,6 +258,9 @@ impl Session {
                 self.refresh_snapshot(handle)?;
             }
         }
+        if self.services.mutations.observers.collecting() {
+            self.collect_records()?;
+        }
         // Unreturned text, failed conversions and never-exposed removed nodes
         // have no JS finalizer. Reclaim them at the end of the mutation.
         for id in pending.into_iter().chain(moved) {
@@ -251,8 +269,7 @@ impl Session {
                 s.tree.release_root(id);
             }
         }
-        out.links = self.services.graph.links.as_ptr();
-        out.link_count = self.services.graph.links.len();
+        self.export_links(out);
         Some(())
     }
 }

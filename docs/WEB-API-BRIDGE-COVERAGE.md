@@ -27,10 +27,36 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 ## 当前 Window 实现范围
 
-| IDL | 接口 | `rust_service` | `rust_effect` | 普通未实现 | Promise 占位 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 191 | 37 | 8142 | 407 |
-| 154.0.8030.0 | 917 | 191 | 37 | 8473 | 407 |
+| IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 145.0.7632.162 | 896 | 200 | 34 | 67 | 8071 | 405 |
+| 154.0.8030.0 | 917 | 200 | 34 | 67 | 8402 | 405 |
+
+### W5 数据对象
+
+与 W4 逐个动作比对，两版均有 54 个普通占位、2 个 Promise 占位转入 `rust_data`。另有 11 个原 `rust_effect` 动作迁入同一通道，不计作新增能力。其余动作分类不变。`structuredClone` 的对象图处理依赖 V8，路由分类反映绑定入口。
+
+| 接口 | 当前数据动作 | 新增行为 | 验证重点 |
+| --- | ---: | ---: | --- |
+| URL | 29 | 29 | 基址解析、组件修改、序列化、静态解析、Blob URL 创建与撤销 |
+| URLSearchParams | 14 | 6 | 字符串、记录与序列初始化、双向更新、排序、实时遍历、getAll 与可选值 |
+| Blob、File | 12 | 9 | 字符串与字节视图混合构造、切片、元数据、text、arrayBuffer、bytes |
+| TextEncoder、TextDecoder | 9 | 9 | UTF-8 编码、encodeInto 边界、标签、流式解码、BOM 和 fatal |
+| Window | 3 | 3 | atob、btoa、structuredClone 及 ArrayBuffer 转移 |
+
+[同页对照](../tools/compare_chrome.py)、[克隆失败与嵌套分离](../src/tests/wheel.py)、[跨 Realm 与 GC](../src/tests/bindings.cpp)覆盖以上常用行为。Blob URL 当前限创建文档的登记与撤销。网络消费、Blob.stream / textStream、跨源隔离共享缓冲区与 MessagePort、Stream 转移未覆盖。
+
+### W4 DOM 事件与变更观察
+
+与 W3 逐项比对，145 的 13,477 个动作、154 的 13,886 个动作各有相同的 17 个普通占位转为 Rust 行为。其余动作的分类不变。已有的 `dispatchEvent`、事件阶段和路径读取扩展到 DOM 树，不重复计入新增动作。
+
+| 绑定 | 动作数 | 路由与验收 |
+| --- | ---: | --- |
+| CustomEvent 构造与 detail、Event.cancelBubble 和 returnValue 的 setter | 4 | `rust_effect`。保留 detail 身份，验证传播停止、默认动作取消和嵌套派发。 |
+| MutationObserver 构造、observe、takeRecords、disconnect | 4 | `rust_effect`。验证选项、移出子树的临时观察、回调重入、微任务顺序及终止恢复。 |
+| MutationRecord 的 type、target、addedNodes、removedNodes、previousSibling、nextSibling、attributeName、attributeNamespace、oldValue | 9 | `rust_service`。验证移动前后的兄弟、静态 NodeList、节点身份及回收。当前普通属性的 attributeNamespace 为 null。 |
+
+[本机 Chrome 对照](../tools/compare_chrome.py)覆盖普通 light DOM 的事件与变更顺序。[宿主测试](../src/tests/wheel.py)覆盖取消、导航和关闭，[原生测试](../src/tests/bindings.cpp)检查跨 Realm 保活与 GC。尚未覆盖 Shadow DOM 的事件重定向、完整 UI 事件族和命名空间属性。
 
 ### W3 定时器与时间基准
 
@@ -54,7 +80,7 @@ W0 至 W2 两版各有 149 个动作由普通占位改为 `rust_service`，包�
 | HTMLCollection、NodeList | 5 | length、item、namedItem；按树序返回原包装器，区分静态和实时成员。 |
 | input、textarea、select、option、button、fieldset、optgroup | 58 | 与状态选择器共享的表单属性和状态，含 checked、selected、disabled 等；不代表完整表单验证与交互。 |
 
-W0 的节点比较、根查询、属性切换与 DOMException 继续保留。新增行为仅覆盖普通 light DOM、基本命名空间和同一 Isolate 的跨文档操作。自定义元素升级、Shadow DOM、动态脚本加载及 MutationObserver 不计入本批。验证入口见[建设计划](../refactoring-plan/PLAN.md)、[Chrome 同页对照](../tools/compare_chrome.py)及[双 Realm 与 GC 测试](../src/tests/bindings.cpp)。
+W0 的节点比较、根查询、属性切换与 DOMException 继续保留。新增行为仅覆盖普通 light DOM、基本命名空间和同一 Isolate 的跨文档操作。自定义元素升级、Shadow DOM 和动态脚本加载不计入本批。验证入口见[建设计划](../refactoring-plan/PLAN.md)、[Chrome 同页对照](../tools/compare_chrome.py)及[双 Realm 与 GC 测试](../src/tests/bindings.cpp)。
 
 ## 变更时如何更新
 

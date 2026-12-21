@@ -10,9 +10,9 @@
 | W1 | 动态 DOM。创建、插入、移动、移除、替换和克隆节点，验证文档归属、身份和释放 | 已完成 |
 | W2 | 选择器与集合。查询、匹配、最近祖先、静态和实时集合共用 W1 的树 | 已完成 |
 | W3 | 事件循环和时间。复用 owner 唤醒和 V8 微任务队列，补齐定时器、单调时钟、嵌套与文档取消 | 已完成 |
-| W4 | 事件与观察。复用 EventTarget，沿动态树捕获与冒泡，加入常用事件、MutationObserver 和微任务顺序 | 待实施 |
-| W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 待实施 |
-| W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，验收 Promise、取消与迟到响应 | 待实施 |
+| W4 | 事件与观察。复用 EventTarget，沿动态树捕获与冒泡，实现 Event、CustomEvent、MutationObserver 和微任务顺序 | 已完成 |
+| W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 已完成 |
+| W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 待实施 |
 | W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 待实施 |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 待实施 |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 待实施 |
@@ -36,7 +36,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 ## W1 已完成：动态 DOM
 
 - **一棵活动树。** [文档解析](../src/rust/core/src/document.rs)沿用 scraper / html5ever，保留命名空间。初始快照通过预序、引用校验后，[Arena](../src/rust/web/src/tree/arena.rs) 接管节点。会话内 `NodeId` 由槽位和代次组成，文档本身也是节点。父节点、位置与有序子列表决定当前树序，文档根、head、body 都按当前关系读取。
-- **创建和变更。** [创建](../src/rust/web/src/tree/create.rs)支持普通 HTML 元素、基本命名空间、Text、Comment、DocumentFragment 和 `createHTMLDocument`。[变更入口](../src/rust/web/src/tree/mutation.rs)统一处理插入、同父重排、移除、替换、片段展开、字符串转文本、重复实参和文档层级检查。参数转换可执行用户 JS，转换后重新校验；保留转换本身已造成的副作用。结构、属性和文本有独立版本，子列表变更点保留前后兄弟和增删信息，供 W4 后续接入。
+- **创建和变更。** [创建](../src/rust/web/src/tree/create.rs)支持普通 HTML 元素、基本命名空间、Text、Comment、DocumentFragment 和 `createHTMLDocument`。[变更入口](../src/rust/web/src/tree/mutation.rs)统一处理插入、同父重排、移除、替换、片段展开、字符串转文本、重复实参和文档层级检查。参数转换可执行用户 JS，转换后重新校验；保留转换本身已造成的副作用。结构、属性和文本有独立版本，子列表变更点保留前后兄弟和增删信息，供变更观察使用。
 - **克隆和收养。** `cloneNode`、`importNode` 创建新身份，不复制 expando 或监听器。克隆文档不继承页面 Cookie。收养和跨文档插入更新整棵子树的文档归属，保留已暴露包装器的 Realm、身份和监听器。145 的布尔入参和 154 的 `ImportNodeOptions.selfOnly` 由[签名链接](../src/rust/bindings/src/plan/parameters.rs)区分。
 - **释放。** [Rust 可达关系](../src/rust/bindings/src/service/graph.rs)记录对象句柄、节点、集合和组件根的关系；[V8 堆内引用](../src/cpp/bridge/links.cpp)维持可观察身份。脱离子树可由子孙或集合保活，最后一条引用消失后弱回调释放根。重用槽位拒绝过期代次；未暴露且无根引用的节点在变更结束时回收。
 
@@ -60,14 +60,14 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 
 本地证据：`build/runtime-ninja/w12/` 下的 build.log、python.log、parity/、extra-*.json、routes-*.json、nav-*.json 和 dynamic-*.json。运行中内存取各轮结束时的中位数。
 
-**边界。** 当前覆盖普通 light DOM 和同一 Isolate 内的文档。基本命名空间和常用 SVG 标签不等于完整 SVG、命名空间属性或 XML DOM。自定义元素升级、Shadow DOM、完整表单约束、用户交互状态和全部 CSS 选择器未覆盖。树变更入口尚不交付 MutationObserver，事件路径属 W4；动态脚本和 iframe 导航属 W7。
+**边界。** 当前覆盖普通 light DOM 和同一 Isolate 内的文档。基本命名空间和常用 SVG 标签不等于完整 SVG、命名空间属性或 XML DOM。自定义元素升级、Shadow DOM、完整表单约束、用户交互状态和全部 CSS 选择器未覆盖。动态脚本和 iframe 导航属 W7。
 
 ## W3 已完成 · 定时器与时间基准
 
 - [Rust 定时器](../src/rust/web/src/timers.rs)按 Realm 隔离。到期时间相同按入队顺序执行，两种定时器共享正整数 ID 和取消入口。第七次嵌套起最少 4 ms，重复任务按原节拍跳过错过的周期。长回调最多留下一个待执行的过期任务。
 - [页面 owner](../src/rust/host-client/src/owner.rs)等待原消息通道和最近截止时间，宿主任务与已到期定时器交替获得执行机会。每次只执行一个回调，独立票据复用平台 watchdog，预算 30 秒。普通回调异常记录到 stderr，未取消的 interval 继续运行。V8 终止时撤销当前 interval，跳过尚未开始的检查点。关闭中断活跃 JS 并解除等待。
 - [V8 回调](../src/cpp/bridge/timers.cpp)在所属 Context 中保存，支持函数、附加参数和字符串。Promise 与 queueMicrotask 排空后再结束当前嵌套层。新文档提交时释放旧定时器，提交前取消或请求失败保留原页面。保留旧 Context 时也解除回调引用。
-- [Performance](../src/rust/web/src/timing.rs)提供同一 Window 的稳定对象、`now()` 和 `timeOrigin`。普通上下文采用 100 微秒量化，导航从提交给调度器时计时，包含网络等待。内部 Engine ABI 为 NR6，绑定计划为 v6，公开 Host SDK 仍为 16。未实现后台节流、渲染帧、Performance Timeline 或跨源隔离的高精度策略。
+- [Performance](../src/rust/web/src/timing.rs)提供同一 Window 的稳定对象、`now()` 和 `timeOrigin`。普通上下文采用 100 微秒量化，导航从提交给调度器时计时，包含网络等待。未实现后台节流、渲染帧、Performance Timeline 或跨源隔离的高精度策略。
 
 ### W3 验收
 
@@ -81,6 +81,47 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 |---|---:|---:|---:|---:|---:|
 | 3.15 | 9.01 | 720.54 | 163.83 | 19.23 | 1211.23 / 50.78 |
 | 3.15t | 8.90 | 696.51 | 176.40 | 19.35 | 1210.33 / 158.30 |
+
+## W4 已完成 · DOM 事件与变更观察
+
+- [事件派发](../src/rust/web/src/events.rs)复用 EventTarget。Rust 按派发开始时的树冻结路径，依次执行捕获、目标和可选的冒泡。捕获期间移动节点，本次仍沿原路径冒泡，下次才走新路径。支持 Event、CustomEvent、监听器增删与嵌套派发、取消和停止传播。
+- [树变更](../src/rust/web/src/tree/records.rs)按需记录子列表、属性和字符数据。[观察者](../src/rust/web/src/observers.rs)按过滤条件、旧值选项和子树关系合并通知，移出的子树在交付前仍可被观察。`takeRecords()` 同步取走记录，`disconnect()` 丢弃待取记录并解除注册。静态节点列表在移动后保留原节点身份。
+- [V8 桥接](../src/cpp/bridge/observers.cpp)按 Realm 把通知投入现有微任务队列。宿主终止 JS 时，V8 可能丢弃尚未执行的通知。owner 恢复时同步清理未交付批次与临时注册，保留已发生的 DOM 修改和正常注册，下一次修改可以重新排队。导航提交和关闭则断开旧文档观察并解除回调引用。内部绑定计划升至 v7，Engine ABI 仍为 NR6，Host SDK 仍为 16。
+- 范围为普通 light DOM 和已接入的树变更入口。未覆盖 Shadow DOM 重定向与穿透、完整 UI 事件族、命名空间属性或同一 Agent 跨 Realm 的全局通知顺序。
+
+### W4 验收
+
+- 增量复用 `build/runtime-ninja`。Rust 工作区 15 项、原生 3 项、SDK 2 项通过。单份 wheel 在 3.15、3.15t 各通过 16 项 pytest 和 wheel 验收。Clippy、Ruff、布局和 PyO3 审计通过。两版各有 17 个动作从占位转为 Rust 行为，见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md)。
+- 本机 Chrome 145.0.7632.162、154.0.8030.0 × 两种解释器 × Trace 关闭 / bindings / deep 的 12 组[同页对照](../tools/compare_chrome.py)全部一致。另验证多观察者重入、脱离子树后的修改、DocumentFragment、非法选项和事件属性写入。先排 Promise、再移动节点、最后调用 `queueMicrotask` 时，同步事件先结束，随后依次看到 Promise、移除和插入记录、末尾微任务。
+- [宿主测试](../src/tests/wheel.py)用同步信号触发取消、导航和关闭，确认旧通知不再执行、同页恢复后仅收到新变更。[原生 GC 测试](../src/tests/bindings.cpp)验证跨 Realm 移除的节点在记录可达时保持身份，释放记录后可被回收。
+- 每种解释器预热后重复 5 轮，每轮 10 次导航、每个文档 16 个观察者各 20 条记录，核对 3,200 条。每轮关闭后均为 20 个线程、130 个句柄，与预热后相同。预热后至末轮的私有内存分别为 38.00 → 39.27 MiB、83.37 → 84.51 MiB。
+- [整页复测](../tools/bench_navigation.py)沿用 1 个 Browser、4 个 Profile、64 页、预热 2 次和 5 轮每页 4 次导航。每种解释器校验 4,224 个请求。运行中内存取轮末中位数。吞吐较 W3 单次记录分别低 2.6% 和 4.0%，未交替配对，不能据此归因于 W4。
+
+| Python | 建页 ms/页 | 页/s | P95 ms | CPU ms/页 | 运行中 / 关闭后私有内存 MiB |
+|---|---:|---:|---:|---:|---:|
+| 3.15 | 9.28 | 702.02 | 159.55 | 19.52 | 1227.00 / 48.16 |
+| 3.15t | 9.72 | 668.36 | 171.94 | 19.41 | 1285.59 / 168.04 |
+
+## W5 已完成 · 数据对象与克隆
+
+- [URL 和参数列表](../src/rust/web/src/values.rs)使用 `url` 和 `form_urlencoded`，支持相对解析、静态解析、双向更新、可选参数和实时遍历。读取记录时按顺序复查属性是否仍存在且可枚举。URL 由 V8 私有引用保活其参数列表，列表也可以独立存活。
+- [Blob/File](../src/rust/web/src/binary.rs)支持混合字节视图、文本、已有 Blob、类型与时间信息、切片和 Promise 读取。字典按 Web IDL 顺序转换，非法 endings 立即中断。Blob URL 由创建文档登记，撤销和退役释放引用。W6 接入实际网络消费。
+- [编解码](../src/rust/web/src/encoding.rs)使用 `encoding_rs` 和 `base64`，支持 TextEncoder、encodeInto、流式 TextDecoder、fatal、BOM、atob 和 btoa。
+- [结构化克隆](../src/cpp/bridge/clone.cpp)复用 V8 序列化，保留循环、重复引用、Map、Date 和共享视图。Rust 负责 Blob、File、DOMException、DOMPoint 和 DOMRect（含只读类型）快照。重复、已分离或非法 transfer 失败不分离其他缓冲区。序列化后复核 getter 引起的嵌套分离，不重复读取属性。
+- [数据绑定](../src/rust/bindings/src/data.rs)替换事件通道中的字符串构造原型。内部绑定计划 v8，Engine ABI 为 NR6，Host SDK 为 16。两版各有 56 个原占位动作获得实现，11 个已有动作改道。未实现 Streams、跨文档 Blob URL 共享、跨源隔离共享缓冲区或 MessagePort 转移。详见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md)。
+
+### W5 验收
+
+- 复用 `build/runtime-ninja` 增量构建。Rust 工作区 16 项、原生 3 项、SDK 2 项通过。相同 wheel 在 3.15、3.15t 各通过 17 项 pytest 和 wheel 验收。Clippy、Ruff、布局与 PyO3 审计通过。
+- 本机 Chrome 145.0.7632.162、154.0.8030.0 × 两种解释器 × Trace 关闭 / bindings / deep 的 12 组[同页对照](../tools/compare_chrome.py)全部一致。另有 4 组边界对照一致，含记录 getter 删除后续键、非法字典的读取顺序、已分离视图、URL 迭代结束后追加、DOMException 克隆和非法传输。
+- [原生测试](../src/tests/bindings.cpp)在两个 Realm 间核对参数列表和文件身份，强制 GC 后原始包装器可回收，已有列表和克隆仍可读。[双解释器回归](../src/tests/wheel.py)覆盖 getter 只执行一次、失败原子性和字节快照。
+- 两种解释器分别预热后重复 5 轮，每轮导航 10 次。每次创建 1 MiB File、Blob URL 和克隆，在读取回调执行前中止脚本或关闭页面。未观察到迟到回调，每轮关闭后均为 20 个线程和 130 个句柄。预热到末轮私有内存分别为 37.10 → 39.04 MiB、82.71 → 84.43 MiB。
+- [整页复测](../tools/bench_navigation.py)沿用 1 个 Browser、4 个 Profile、64 页、预热 2 次和 5 轮每页 4 次导航。两种解释器各校验 4,224 个 HTTP 请求。运行中私有内存为轮末中位数。与 W4 单次采样相比，3.15t 首次运行中私有内存增加 193.02 MiB，关闭后增加 2.29 MiB。另用两个独立进程复测 3.15t，吞吐分别为 696.81 和 697.32 页/s，运行中内存分别为 1339.12 和 1333.66 MiB，关闭后为 163.22 和 166.38 MiB。首轮增幅没有稳定复现，后两轮仍比 W4 单次记录高约 48–54 MiB，尚未配对确认原因。
+
+| Python | 建页 ms/页 | 页/s | P95 ms | CPU ms/页 | 运行中 / 关闭后私有内存 MiB |
+|---|---:|---:|---:|---:|---:|
+| 3.15 | 9.24 | 693.31 | 162.08 | 19.85 | 1283.26 / 50.39 |
+| 3.15t | 9.37 | 693.72 | 163.27 | 19.57 | 1478.61 / 170.33 |
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

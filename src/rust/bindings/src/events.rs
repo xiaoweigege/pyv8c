@@ -1,20 +1,19 @@
 //! Effect adapters own no V8 values: callbacks and wrapper associations stay in V8.
-#[path = "collections.rs"]
-mod collections;
-use pyv8c_web::events::Dispatch;
+use pyv8c_web::{
+    Action,
+    events::{Dispatch, Step},
+};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Effects {
     next_callback: u64,
     dispatches: HashMap<u64, Dispatch>,
-    values: collections::Values,
 }
 
 impl Effects {
     pub(crate) fn release(&mut self, id: u64) {
         self.dispatches.remove(&id);
-        self.values.cancel(id);
     }
 }
 
@@ -43,25 +42,19 @@ pub(crate) fn supports(interface: &str, key: &str) -> bool {
                 | "returnValue"
                 | "srcElement"
                 | "composedPath"
-        ) | (
-            "Window",
-            "queueMicrotask" | "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval"
-        ) | ("Blob", "constructor" | "text" | "size")
+        ) | ("CustomEvent", "constructor" | "detail")
             | (
-                "URLSearchParams",
-                "constructor"
-                    | "append"
-                    | "delete"
-                    | "size"
-                    | "toString"
-                    | "entries"
-                    | "keys"
-                    | "values"
+                "MutationObserver",
+                "constructor" | "observe" | "disconnect" | "takeRecords"
+            )
+            | (
+                "Window",
+                "queueMicrotask" | "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval"
             )
     )
 }
 
-use crate::call::Session;
+use crate::{call::Session, reply};
 use pyv8c_web::events::{self, Listener};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -76,11 +69,12 @@ enum Input {
     CallbackOptions,
     Wrapped,
     Function,
-    OptionalText,
-    Strings,
-    Parts,
     Timer,
     TimerId,
+    CustomOptions,
+    Observer,
+    Watch,
+    Boolean,
 }
 
 #[repr(C)]
@@ -101,7 +95,7 @@ struct Args {
 }
 #[repr(u32)]
 #[derive(Default)]
-enum Kind {
+pub(crate) enum Kind {
     #[default]
     Undefined,
     Boolean,
@@ -116,14 +110,17 @@ enum Kind {
     Sequence,
     Throw,
     Enqueue,
-    Iterator,
-    Deferred,
     Schedule,
     Cancel,
+    Detail,
+    Observer,
+    Watch,
+    Disconnect,
+    Take,
 }
 #[repr(C)]
 #[derive(Default)]
-struct Output {
+pub(crate) struct Output {
     kind: Kind,
     release: u32,
     value: u64,
@@ -134,7 +131,7 @@ const _: () =
     assert!(size_of::<Spec>() == 16 && size_of::<Args>() == 48 && size_of::<Output>() == 32);
 
 impl Output {
-    fn new(kind: Kind, value: u64) -> Self {
+    pub(crate) fn new(kind: Kind, value: u64) -> Self {
         Self {
             kind,
             value,
@@ -168,10 +165,16 @@ fn spec(session: &Session, slot: u32, id: u64, global: bool) -> Option<Spec> {
     }
     let (input, required, options) = match (owner, key) {
         ("Event", "constructor") => (TextOptions, 1, &b"bubbles\0cancelable\0composed\0\0"[..]),
-        ("Blob", "constructor") => (Parts, 0, &b"\0"[..]),
-        ("URLSearchParams", "constructor") => (OptionalText, 0, &b"\0"[..]),
-        ("URLSearchParams", "append") => (Strings, 2, &b"\0"[..]),
-        ("URLSearchParams", "delete") => (Strings, 1, &b"\0"[..]),
+        ("CustomEvent", "constructor") => {
+            (CustomOptions, 1, &b"bubbles\0cancelable\0composed\0\0"[..])
+        }
+        ("MutationObserver", "constructor") => (Observer, 1, &b"\0"[..]),
+        ("MutationObserver", "observe") => (Watch, 1, &b"attributeFilter\0attributeOldValue\0attributes\0characterData\0characterDataOldValue\0childList\0subtree\0\0"[..]),
+        ("Event", "cancelBubble" | "returnValue")
+            if session.plan.actions[slot as usize] == Action::Set =>
+        {
+            (Boolean, 0, &b"\0"[..])
+        }
         (_, "addEventListener") => (CallbackOptions, 2, &b"capture\0once\0passive\0\0"[..]),
         (_, "removeEventListener") => (CallbackOptions, 2, &b"capture\0\0"[..]),
         (_, "dispatchEvent") => (Wrapped, 1, &b"\0"[..]),
@@ -203,8 +206,16 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
     if !supports(owner, key) {
         return None;
     }
-    if matches!(owner, "Blob" | "URLSearchParams") {
-        return collections::execute(session, owner, key, args, text);
+    if owner == "MutationObserver" {
+        return super::service::observer::operation(
+            session,
+            key,
+            args.receiver,
+            args.argument,
+            args.bits,
+            args.present,
+            text,
+        );
     }
     let receiver = args.receiver;
     let flag = |bit: u32| args.bits & (1 << bit) != 0;
@@ -212,7 +223,7 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         let object = if owner == "EventTarget" {
             events::target()
         } else {
-            events::event(text, flag(0), flag(1), flag(2))
+            events::event(text, flag(0), flag(1), flag(2), owner == "CustomEvent")
         };
         return Some(Output::new(Kind::Bind, session.insert(object)));
     }
@@ -277,12 +288,8 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         if receiver == args.argument {
             return None;
         }
-        let [target, event] = session
-            .objects
-            .get_disjoint_mut([&receiver, &args.argument]);
-        let event = event?;
-        events::state(event)?;
-        let Some(dispatch) = Dispatch::begin(receiver, target?, event) else {
+        let event = events::state(session.objects.get(&args.argument)?)?;
+        if event.current_target != 0 {
             let error = pyv8c_web::exception::DomException::new(
                 "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.".into(),
                 "InvalidStateError".into(),
@@ -294,12 +301,21 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
                 ..Default::default()
             });
         };
-        session.effects.dispatches.insert(args.argument, dispatch);
-        return Some(Output::new(Kind::Associate, args.argument));
+        return dispatch(session, receiver, args.argument, false);
     }
     let event = session.objects.get_mut(&receiver)?;
+    if plan.actions[slot as usize] == Action::Set {
+        match key {
+            "cancelBubble" if flag(0) => events::stop(event, false),
+            "returnValue" if !flag(0) => events::prevent_default(event),
+            "cancelBubble" | "returnValue" => {}
+            _ => return None,
+        }
+        return Some(Output::default());
+    }
     let state = events::state(event)?;
     Some(match key {
+        "detail" => Output::new(Kind::Detail, 0),
         "type" => Output {
             kind: Kind::Text,
             text: state.kind.as_ptr(),
@@ -308,8 +324,8 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         },
         "target" | "srcElement" => Output::new(Kind::Reference, state.target),
         "currentTarget" => Output::new(Kind::Reference, state.current_target),
-        "composedPath" => Output::new(Kind::Sequence, state.current_target),
-        "eventPhase" => Output::new(Kind::Integer, if state.current_target == 0 { 0 } else { 2 }),
+        "composedPath" => Output::new(Kind::Sequence, receiver),
+        "eventPhase" => Output::new(Kind::Integer, state.phase.into()),
         "bubbles" => Output::boolean(state.bubbles),
         "cancelable" => Output::boolean(state.cancelable),
         "composed" => Output::boolean(state.composed),
@@ -329,21 +345,71 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
     })
 }
 
+fn dispatch(session: &mut Session, receiver: u64, event: u64, trusted: bool) -> Option<Output> {
+    let path = session.event_path(receiver)?;
+    let window_document = session.window_document(*path.last()?);
+    let is_node = session.is_node(receiver);
+    let dispatch = Dispatch::begin(
+        path,
+        session.objects.get_mut(&event)?,
+        is_node,
+        trusted,
+        window_document,
+    )?;
+    session.effects.dispatches.insert(event, dispatch);
+    Some(Output::new(Kind::Associate, event))
+}
+
+// The path slice belongs to the active dispatch and remains stable through
+// listener reentry. Links are only requested before the first V8 callback.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_event_path(
+    session: &Session,
+    event: u64,
+    handles: &mut *const u64,
+    count: &mut usize,
+    links: *mut crate::service::Output,
+) -> bool {
+    let Some(dispatch) = session.effects.dispatches.get(&event) else {
+        *handles = std::ptr::null();
+        *count = 0;
+        return links.is_null();
+    };
+    *handles = dispatch.path().as_ptr();
+    *count = dispatch.path().len();
+    if let Some(out) = unsafe { links.as_mut() } {
+        session.export_links(out);
+    }
+    true
+}
+
 fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> Option<Output> {
-    if receiver == argument {
-        return None;
-    }
-    let [target, event] = session.objects.get_disjoint_mut([&receiver, &argument]);
-    let (target, event) = (target?, event?);
-    if events::state(event)?.current_target != receiver {
-        return None;
-    }
     let calls = &mut session.effects.dispatches;
-    if !cancel && let Some(listener) = calls.get_mut(&argument)?.next(target, event) {
-        let mut result = Output::new(Kind::Invoke, listener.callback);
-        result.release = (listener.once && !events::retained(target, listener.callback)).into();
-        return Some(result);
+    let dispatch = calls.get_mut(&argument)?;
+    if dispatch.path()[0] != receiver {
+        return None;
     }
+    if !cancel {
+        loop {
+            let index = dispatch.index();
+            let current = dispatch.path()[index];
+            let [target, event] = session.objects.get_disjoint_mut([&current, &argument]);
+            match dispatch.next(target?, event?)? {
+                Step::Invoke { callback, release } => {
+                    return Some(Output {
+                        kind: Kind::Invoke,
+                        value: callback,
+                        release: release.into(),
+                        length: index,
+                        ..Default::default()
+                    });
+                }
+                Step::Advance => continue,
+                Step::Done => break,
+            }
+        }
+    }
+    let event = session.objects.get_mut(&argument)?;
     Some(Output::boolean(calls.remove(&argument)?.finish(event)))
 }
 
@@ -361,27 +427,21 @@ unsafe extern "C" fn bindings_lifecycle(
             return None;
         }
         let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
-        let interface = session
-            .plan
-            .interfaces
-            .iter()
-            .position(|ty| session.name(ty.name) == "Event")?;
-        let mut event = events::event(
+        let interface = *session.plan.classes.get("Event")?;
+        let event = events::event(
             &name.encode_utf16().collect::<Vec<_>>(),
             bubbles,
             false,
             false,
+            false,
         );
-        let dispatch = Dispatch::lifecycle(target, session.objects.get(&target)?, &mut event)?;
         let id = session.insert(event);
-        session.effects.dispatches.insert(id, dispatch);
-        Some(Output {
-            kind: Kind::Associate,
-            value: id,
-            release: 0,
-            length: interface,
-            ..Default::default()
-        })
+        let Some(mut result) = dispatch(session, target, id, true) else {
+            session.objects.remove(&id);
+            return None;
+        };
+        result.length = interface as usize;
+        Some(result)
     })
 }
 
@@ -391,19 +451,6 @@ unsafe extern "C" fn bindings_global(session: *mut Session) -> u64 {
         unsafe { session.as_mut() }.map_or(0, |session| session.insert(events::target()))
     }))
     .unwrap_or(0)
-}
-
-fn reply<T>(out: *mut T, action: impl FnOnce() -> Option<T>) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    match catch_unwind(AssertUnwindSafe(action)) {
-        Ok(Some(value)) => {
-            unsafe { out.write(value) };
-            true
-        }
-        _ => false,
-    }
 }
 
 #[unsafe(no_mangle)]

@@ -10,6 +10,8 @@ test_close_races = wheel.check_close
 test_callbacks = wheel.check_callbacks
 test_requests = wheel.check_requests
 test_navigation = wheel.check_navigation
+test_data_objects = wheel.check_data_objects
+test_dom_events = wheel.check_dom_events
 test_timers = wheel.check_timers
 
 

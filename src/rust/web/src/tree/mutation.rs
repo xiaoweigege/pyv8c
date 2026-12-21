@@ -1,6 +1,6 @@
 //! All tree edits happen after V8 conversion. No JS or observer delivery can
 //! intervene between validating a reference and updating both ends of an edge.
-use super::{LiveNode, NodeId, Tree};
+use super::{LiveNode, MutationKind, NodeId, Tree};
 use crate::{
     exception::DomException,
     service::{Argument, ResultValue},
@@ -436,8 +436,10 @@ impl Tree {
     pub(super) fn replace_text(&mut self, id: NodeId, text: &str) {
         match self[id].kind {
             3 | 8 => {
-                self[id].text = text.to_owned();
-                self.text_changed(id);
+                let old_value = std::mem::replace(&mut self[id].text, text.to_owned());
+                if self.collecting {
+                    self.record(id, MutationKind::CharacterData { old_value });
+                }
             }
             1 | 11 => {
                 let child = (!text.is_empty())

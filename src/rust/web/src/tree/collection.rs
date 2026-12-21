@@ -33,7 +33,7 @@ impl Collection {
             version: None,
         }
     }
-    pub(super) fn snapshot(root: NodeId, ids: Vec<NodeId>) -> Self {
+    pub fn snapshot(root: NodeId, ids: Vec<NodeId>) -> Self {
         Self {
             members: ids,
             ..Self::new(root, Filter::Static)

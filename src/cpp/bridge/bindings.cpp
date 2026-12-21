@@ -1,6 +1,8 @@
 #include "bridge/bindings.h"
 #include "bridge/state.h"
 #include "bridge/effects.h"
+#include "bridge/data.h"
+#include "bridge/observers.h"
 #include <effects.h>
 #include <stdexcept>
 #include <cmath>
@@ -24,7 +26,7 @@ Realm::Installer Bindings::installer(std::uint64_t elapsed_ns) {
     try {
       const auto ctx = state_->Install(queue, id);
       if (ctx.IsEmpty()) throw std::runtime_error("Realm installation failed");
-      return Realm::Installation{ctx, id, bridge::RetireTimeline};
+      return Realm::Installation{ctx, id, bridge::RetireRealm};
     } catch (...) {
       bridge::bindings_close_timeline(state_->session, id);
       throw;
@@ -32,11 +34,31 @@ Realm::Installer Bindings::installer(std::uint64_t elapsed_ns) {
   };
 }
 namespace bridge {
+namespace {
+State& Current(v8::Local<v8::Context> ctx) {
+  return *static_cast<State*>(ctx->GetEmbedderData(State::kState).As<v8::External>()->Value(
+      v8::kExternalPointerTypeTagDefault));
+}
+}  // namespace
+
+void ResetDelivery(v8::Local<v8::Context> ctx) noexcept {
+  auto& state = Current(ctx);
+  bindings_cancel_reads(state.session, state.RealmId(ctx));
+  ResetObservers(state, ctx, false);
+}
+
+void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
+  auto& state = Current(ctx);
+  ResetObservers(state, ctx, true);
+  bindings_close_timeline(state.session, state.RealmId(ctx));
+  ctx->SetEmbedderData(state.TimerKey(), v8::Undefined(state.vm));
+}
+
 State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 6 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 8 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
@@ -125,6 +147,8 @@ void State::Invoke(Id index, const Info& info) try {
   switch (slot.route) {
     case Route::Global:
       return info.GetReturnValue().Set(ctx->Global());
+    case Route::Data:
+      return ExecuteData(*this, index, info);
     case Route::Effect:
       return ExecuteEffect(*this, index, info);
     case Route::Service:

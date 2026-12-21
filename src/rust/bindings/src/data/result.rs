@@ -1,0 +1,206 @@
+//! Each payload lease outlives V8 conversion, even if JS reenters the engine.
+use super::{Blob, DomException, Object, Session, publish};
+use crate::collections::Slice;
+use std::ffi::c_void;
+
+pub(super) enum Return {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(Vec<u16>),
+    Strings(Vec<String>),
+    Bind(Object),
+    Object(u64),
+    SameObject(u64),
+    TypeError(&'static str),
+    RangeError(&'static str),
+    Exception(&'static str, &'static str),
+    Iterator(Object),
+    ForEach(Object),
+    Bytes(Vec<u8>),
+    Encoded { read: usize, bytes: Vec<u8> },
+    Date(f64),
+    Deferred(Read),
+}
+
+pub(super) enum Read {
+    Text(Blob),
+    Buffer(Blob),
+    Bytes(Blob),
+}
+
+#[repr(u32)]
+#[derive(Default)]
+enum Kind {
+    #[default]
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    Text,
+    Strings,
+    Bind,
+    Object,
+    SameObject,
+    TypeError,
+    RangeError,
+    Throw,
+    Iterator,
+    ForEach,
+    Bytes,
+    Encoded,
+    Date,
+    Deferred,
+    Buffer,
+}
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct DataReply {
+    kind: Kind,
+    brand: u32,
+    handle: u64,
+    number: f64,
+    data: *const c_void,
+    size: usize,
+    storage: *mut Storage,
+}
+const _: () = assert!(size_of::<DataReply>() == 48);
+
+// The views never outlive the strings. A Blob read keeps the immutable
+// backing alive directly until the one copy into V8's writable buffer.
+enum Storage {
+    Text(Vec<u16>),
+    Bytes(Vec<u8>),
+    Blob(Blob),
+    Strings {
+        _strings: Vec<String>,
+        views: Vec<Slice>,
+    },
+}
+impl DataReply {
+    fn payload(kind: Kind, storage: Storage) -> Self {
+        let (data, size) = match &storage {
+            Storage::Text(t) => (t.as_ptr().cast(), t.len()),
+            Storage::Bytes(b) => (b.as_ptr().cast(), b.len()),
+            Storage::Blob(b) => (b.bytes().as_ptr().cast(), b.bytes().len()),
+            Storage::Strings { views, .. } => (views.as_ptr().cast(), views.len()),
+        };
+        Self {
+            kind,
+            data,
+            size,
+            storage: Box::into_raw(Box::new(storage)),
+            ..Default::default()
+        }
+    }
+}
+impl Read {
+    pub(super) fn complete(self) -> DataReply {
+        match self {
+            Self::Text(b) => DataReply::payload(Kind::Text, Storage::Text(b.text())),
+            Self::Buffer(b) => DataReply::payload(Kind::Buffer, Storage::Blob(b)),
+            Self::Bytes(b) => DataReply::payload(Kind::Bytes, Storage::Blob(b)),
+        }
+    }
+}
+
+impl Return {
+    pub(super) fn lower(self, session: &mut Session, realm: u32) -> Option<DataReply> {
+        let mut out = DataReply::default();
+        out.kind = match self {
+            Self::Undefined => Kind::Undefined,
+            Self::Null => Kind::Null,
+            Self::Boolean(b) => {
+                out.handle = b.into();
+                Kind::Boolean
+            }
+            Self::Number(n) => {
+                out.number = n;
+                Kind::Number
+            }
+            Self::Date(n) => {
+                out.number = n;
+                Kind::Date
+            }
+            Self::Text(text) => return Some(DataReply::payload(Kind::Text, Storage::Text(text))),
+            Self::Strings(items) => {
+                let views = items.iter().map(|s| Slice::from(s.as_str())).collect();
+                return Some(DataReply::payload(
+                    Kind::Strings,
+                    Storage::Strings {
+                        _strings: items,
+                        views,
+                    },
+                ));
+            }
+            Self::Bytes(bytes) => {
+                return Some(DataReply::payload(Kind::Bytes, Storage::Bytes(bytes)));
+            }
+            Self::Encoded { read, bytes } => {
+                out = DataReply::payload(Kind::Encoded, Storage::Bytes(bytes));
+                out.number = read as f64;
+                Kind::Encoded
+            }
+            Self::Bind(value) => {
+                out.handle = session.insert(value);
+                Kind::Bind
+            }
+            Self::Object(id) | Self::SameObject(id) => {
+                out.brand = *session
+                    .plan
+                    .classes
+                    .get(session.objects.get(&id)?.interface())?;
+                out.handle = id;
+                if matches!(self, Self::SameObject(_)) {
+                    Kind::SameObject
+                } else {
+                    Kind::Object
+                }
+            }
+            Self::Exception(name, message) => {
+                let err = publish(
+                    session,
+                    DomException::new(message.into(), name.into()).into_object(),
+                )?;
+                out.handle = err.handle;
+                out.brand = err.brand;
+                Kind::Throw
+            }
+            Self::TypeError(reason) | Self::RangeError(reason) => {
+                out.data = reason.as_ptr().cast();
+                out.size = reason.len();
+                if matches!(self, Self::RangeError(_)) {
+                    Kind::RangeError
+                } else {
+                    Kind::TypeError
+                }
+            }
+            Self::Iterator(cursor) => {
+                out = DataReply::payload(
+                    Kind::Iterator,
+                    Storage::Text(cursor.interface().encode_utf16().collect()),
+                );
+                out.handle = session.insert(cursor);
+                Kind::Iterator
+            }
+            Self::ForEach(cursor) => {
+                out.handle = session.insert(cursor);
+                Kind::ForEach
+            }
+            Self::Deferred(read) => {
+                out.handle = session.allocate_id();
+                session.data.pending.insert(out.handle, (realm, read));
+                Kind::Deferred
+            }
+        };
+        Some(out)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn bindings_data_drop(storage: *mut Storage) {
+    if !storage.is_null() {
+        drop(unsafe { Box::from_raw(storage) });
+    }
+}

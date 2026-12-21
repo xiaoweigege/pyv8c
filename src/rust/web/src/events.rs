@@ -1,5 +1,5 @@
-//! Dispatch for standalone EventTargets. JS callbacks run between steps,
-//! while neither the target nor the event is borrowed by the dispatcher.
+//! Freeze the event path once, then sample listeners per target and phase.
+//! JS runs between steps with no borrow of the dispatch, event or tree.
 use crate::Object;
 use std::collections::BTreeMap;
 
@@ -26,6 +26,7 @@ pub struct Event {
     pub trusted: bool,
     pub target: u64,
     pub current_target: u64,
+    pub phase: u8,
     immediate: bool,
     pub stopped: bool,
     passive: bool,
@@ -39,10 +40,16 @@ pub fn target_for(interface: impl Into<std::borrow::Cow<'static, str>>) -> Objec
     Object::new(interface, Some("EventTarget"), Target::default())
 }
 
-pub fn event(kind: &[u16], bubbles: bool, cancelable: bool, composed: bool) -> Object {
+pub fn event(
+    kind: &[u16],
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    custom: bool,
+) -> Object {
     Object::new(
-        "Event",
-        None,
+        if custom { "CustomEvent" } else { "Event" },
+        custom.then_some("Event"),
         Event {
             kind: kind.into(),
             bubbles,
@@ -50,6 +57,7 @@ pub fn event(kind: &[u16], bubbles: bool, cancelable: bool, composed: bool) -> O
             composed,
             target: 0,
             current_target: 0,
+            phase: 0,
             default_prevented: false,
             trusted: false,
             immediate: false,
@@ -111,52 +119,137 @@ pub fn stop(event: &mut Object, immediate: bool) {
     }
 }
 
+enum Pass {
+    // Blink's EventTarget::DispatchEventInternal invokes the target's listeners
+    // in registration order. A Node takes two passes even when disconnected.
+    Standalone,
+    Capture,
+    Bubble,
+}
+
 pub struct Dispatch {
+    path: Vec<u64>,
+    index: usize,
+    pass: Pass,
     after: u64,
-    limit: u64,
+    limit: Option<u64>,
+}
+
+pub enum Step {
+    Invoke { callback: u64, release: bool },
+    Advance,
+    Done,
 }
 
 impl Dispatch {
-    pub fn begin(target_id: u64, target: &Object, event: &mut Object) -> Option<Self> {
-        let target = target.data.downcast_ref::<Target>()?;
+    /// The path runs from the receiver to its root. When the root is a
+    /// browsing Window, window_document identifies the associated document.
+    pub fn begin(
+        mut path: Vec<u64>,
+        event: &mut Object,
+        node: bool,
+        trusted: bool,
+        window_document: Option<u64>,
+    ) -> Option<Self> {
+        let target = *path.first()?;
         let event = event.borrow::<Event>("Event")?;
-        if target_id == 0 || event.current_target != 0 {
+        if event.current_target != 0 {
             return None;
         }
-        event.target = target_id;
-        event.current_target = target_id;
-        event.trusted = false;
+        let load = event.kind.iter().copied().eq("load".encode_utf16());
+        // Node load events stop at their Document. The Window's own native
+        // load uses the legacy target override but is dispatched on Window.
+        if node && load && window_document.is_some() {
+            path.pop();
+        }
+        event.target = if trusted && !node && load {
+            window_document.unwrap_or(target)
+        } else {
+            target
+        };
+        event.current_target = target;
+        event.trusted = trusted;
         Some(Self {
+            index: path.len() - 1,
+            path,
+            pass: if node {
+                Pass::Capture
+            } else {
+                Pass::Standalone
+            },
             after: 0,
-            limit: target.last,
+            limit: None,
         })
     }
 
-    pub fn lifecycle(target_id: u64, target: &Object, event: &mut Object) -> Option<Self> {
-        let dispatch = Self::begin(target_id, target, event)?;
-        event.borrow::<Event>("Event")?.trusted = true;
-        Some(dispatch)
+    pub fn path(&self) -> &[u64] {
+        &self.path
     }
 
-    pub fn next(&mut self, target: &mut Object, event: &mut Object) -> Option<Listener> {
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn next(&mut self, target: &mut Object, event: &mut Object) -> Option<Step> {
         let event = event.borrow::<Event>("Event")?;
         let target = target.borrow::<Target>("EventTarget")?;
-        if event.immediate || self.after == self.limit {
-            return None;
+        if event.immediate || (self.limit.is_none() && event.stopped) {
+            return Some(Step::Done);
         }
-        // A target-only dispatch uses registration order. The high water mark
-        // excludes new registrations, even after removing and re-adding one.
-        let (&id, (_, entry)) = target
-            .listeners
-            .range(self.after + 1..=self.limit)
-            .find(|(_, (kind, _))| kind == &event.kind)?;
-        self.after = id;
-        let entry = *entry;
-        if entry.once {
-            target.listeners.remove(&id);
+
+        // Removals take effect immediately. New registrations wait until a
+        // later pass, including a target's second pass during this dispatch.
+        let limit = *self.limit.get_or_insert(target.last);
+        if self.after < limit
+            && let Some((&id, (_, entry))) =
+                target
+                    .listeners
+                    .range(self.after + 1..=limit)
+                    .find(|(_, (kind, listener))| {
+                        kind == &event.kind
+                            && match self.pass {
+                                Pass::Standalone => true,
+                                Pass::Capture => listener.capture,
+                                Pass::Bubble => !listener.capture,
+                            }
+                    })
+        {
+            let entry = *entry;
+            self.after = id;
+            event.current_target = self.path[self.index];
+            event.phase = if self.index == 0 {
+                2
+            } else if matches!(self.pass, Pass::Capture) {
+                1
+            } else {
+                3
+            };
+            event.passive = entry.passive;
+            if entry.once {
+                target.listeners.remove(&id);
+            }
+            return Some(Step::Invoke {
+                callback: entry.callback,
+                release: entry.once
+                    && !target
+                        .listeners
+                        .values()
+                        .any(|(_, l)| l.callback == entry.callback),
+            });
         }
-        event.passive = entry.passive;
-        Some(entry)
+
+        if event.stopped {
+            return Some(Step::Done);
+        }
+        match self.pass {
+            Pass::Capture if self.index > 0 => self.index -= 1,
+            Pass::Capture => self.pass = Pass::Bubble,
+            Pass::Bubble if event.bubbles && self.index + 1 < self.path.len() => self.index += 1,
+            _ => return Some(Step::Done),
+        }
+        self.limit = None;
+        self.after = 0;
+        Some(Step::Advance)
     }
 
     pub fn finish(self, event: &mut Object) -> bool {
@@ -164,6 +257,7 @@ impl Dispatch {
             return false;
         };
         event.current_target = 0;
+        event.phase = 0;
         event.immediate = false;
         event.stopped = false;
         event.passive = false;

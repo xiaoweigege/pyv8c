@@ -86,6 +86,7 @@ pub(crate) struct Session {
     pub(crate) objects: HashMap<u64, Object>,
     pub(crate) timelines: HashMap<u32, crate::timing::Timeline>,
     pub(crate) effects: crate::events::Effects,
+    pub(crate) data: crate::data::State,
     pub(crate) services: crate::service::Services,
     pub(crate) trace: crate::trace::State,
     fields: Vec<Field>,
@@ -201,7 +202,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 6,
+            version: 8,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,
@@ -218,6 +219,7 @@ unsafe extern "C" fn bindings_open(
             plan: p,
             objects: HashMap::new(),
             effects: Default::default(),
+            data: Default::default(),
             timelines: Default::default(),
             trace: Default::default(),
             fields: Vec::new(),
@@ -365,6 +367,7 @@ unsafe extern "C" fn bindings_release(s: *mut Session, id: u64) {
         s.objects.remove(&id);
         s.services.release(id);
         s.effects.release(id);
+        s.data.cancel(id);
     }
 }
 #[unsafe(no_mangle)]

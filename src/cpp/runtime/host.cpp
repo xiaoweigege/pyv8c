@@ -36,6 +36,14 @@ struct EngineSession {
   pyv8c::Bindings bindings;
   std::unique_ptr<pyv8c::Realm> realm;
 
+  // Record what actually unwound on the owner. A late interrupt can arrive
+  // after a successful return and must not cancel an unrelated delivery.
+  bool terminated = false;
+  int Status(pyv8c::Result::Status status) noexcept {
+    terminated = status == pyv8c::Result::Terminated;
+    return static_cast<int>(status);
+  }
+
   EngineSession(std::span<const uint8_t> idl, const char *environment,
                 const OverrideEntry *entries, std::size_t count)
       : bindings(engine, idl) {
@@ -134,7 +142,7 @@ std::int32_t nr_engine_eval(EngineSession *session, const char *source,
   return Invoke(sink, data, [&] {
     const auto result = session->Current().Evaluate({source, size}, {filename, filename_len});
     sink(data, result.text.data(), result.text.size());
-    return static_cast<int>(result.status);
+    return session->Status(result.status);
   });
 }
 // Only this operation is allowed off-owner, protected by the current JS ticket.
@@ -143,6 +151,12 @@ void nr_engine_interrupt(EngineSession *session) noexcept {
 }
 void nr_engine_reset(EngineSession *session) noexcept {
   session->vm->CancelTerminateExecution();
+  if (session->terminated && session->realm) {
+    session->terminated = false;
+    v8::Isolate::Scope entered(session->vm);
+    v8::HandleScope handles(session->vm);
+    pyv8c::bridge::ResetDelivery(session->realm->context());
+  }
 }
 void nr_engine_destroy(EngineSession *session) noexcept { delete session; }
 std::int32_t nr_engine_diagnostics(EngineSession *session, bool reset,
@@ -173,7 +187,7 @@ std::int32_t nr_engine_timer_run(EngineSession *session, Sink sink, void *data) 
     const auto result = session->bindings.RunTimer(*session->realm);
     if (result.status == pyv8c::Result::Exception)
       sink(data, result.text.data(), result.text.size());
-    return static_cast<int>(result.status);
+    return session->Status(result.status);
   });
 }
 #ifdef PYV8C_NAVIGATION
@@ -190,7 +204,7 @@ std::int32_t nr_engine_script(EngineSession *session, const char *source,
       return 3; // Script exception, distinct from engine failure or
                 // termination.
     }
-    return static_cast<int>(result.status);
+    return session->Status(result.status);
   });
 }
 std::int32_t nr_engine_commit(EngineSession *session, const char *snapshot,
@@ -239,10 +253,10 @@ std::int32_t nr_engine_event(EngineSession *session, bool window,
     const bool ok =
         pyv8c::bridge::DispatchLifecycle(context, window, name, bubbles);
     if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
-      return 2;
+      return session->Status(pyv8c::Result::Terminated);
     context->GetMicrotaskQueue()->PerformCheckpoint(session->vm);
     if (caught.HasTerminated() || session->vm->IsExecutionTerminating())
-      return 2;
+      return session->Status(pyv8c::Result::Terminated);
     return ok && !caught.HasCaught() ? 0 : 1;
   });
 }

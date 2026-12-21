@@ -1,4 +1,5 @@
 #include "bridge/collections.h"
+#include "bridge/data.h"
 #include <stdexcept>
 
 namespace pyv8c::bridge {
@@ -10,6 +11,19 @@ State& Current(Local<Context> ctx) {
 }
 Local<Private> Source(Isolate* vm) {
   return Private::ForApi(vm, String::NewFromUtf8Literal(vm, "pyv8c.iterable"));
+}
+
+bool ReadItems(Isolate* vm, const Iteration& step, Local<Value>* pair) {
+  for (Id i = 0; i < step.count; ++i) {
+    auto item = step.items[i];
+    Local<String> string;
+    if (!String::NewFromUtf8(vm, item.size ? item.data : "", NewStringType::kNormal,
+                             static_cast<int>(item.size))
+             .ToLocal(&string))
+      return false;
+    pair[i] = string;
+  }
+  return true;
 }
 
 void Next(const Info& info) {
@@ -25,15 +39,7 @@ void Next(const Info& info) {
     return;
   }
   Local<Value> pair[2];
-  for (Id i = 0; i < step.count; ++i) {
-    auto item = step.items[i];
-    Local<String> string;
-    if (!String::NewFromUtf8(vm, item.size ? item.data : "", NewStringType::kNormal,
-                             static_cast<int>(item.size))
-             .ToLocal(&string))
-      return;
-    pair[i] = string;
-  }
+  if (!ReadItems(vm, step, pair)) return;
   Local<Value> value = Undefined(vm);
   if (step.count == 1) value = pair[0];
   if (step.count == 2) value = Array::New(vm, pair, 2);
@@ -79,28 +85,27 @@ void Settle(const Info& info) {
   auto& state = Current(ctx);
   const auto ticket = state.Unwrap(data);
   auto resolver = data->GetInternalField(1).As<Value>().As<Promise::Resolver>();
-  Effect output{};
-  if (!bindings_complete(state.session, ticket, &output)) {
-    auto error = Exception::Error(String::NewFromUtf8Literal(vm, "Operation canceled"));
+  DataResult output;
+  // A discarded checkpoint or retired Realm may have canceled the read.
+  if (!bindings_complete(state.session, ticket, &output)) return;
+  auto result = DataValue(vm, output);
+  if (result.IsEmpty()) {
+    if (vm->IsExecutionTerminating()) return;
+    auto error = Exception::RangeError(String::NewFromUtf8Literal(vm, "Result is too large"));
     if (resolver->Reject(ctx, error).IsNothing()) return;
     return;
   }
-  Local<String> result = String::Empty(vm);
-  if (output.length &&
-      !String::NewFromTwoByte(vm, output.text, NewStringType::kNormal, static_cast<int>(output.length))
-           .ToLocal(&result))
-    return;
   if (resolver->Resolve(ctx, result).IsNothing()) return;
 }
 }  // namespace
 
-void ReturnIterator(State& state, const Info& info, const Effect& output) {
+void ReturnIterator(State& state, const Info& info, const DataReply& output) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
   Local<String> tag;
-  if (!String::NewFromTwoByte(vm, output.text, NewStringType::kInternalized, static_cast<int>(output.length))
-           .ToLocal(&tag)) {
-    return bindings_release(state.session, output.value);
+  if (!String::NewFromTwoByte(vm, static_cast<const std::uint16_t*>(output.data),
+                              NewStringType::kInternalized, static_cast<int>(output.size)).ToLocal(&tag)) {
+    return bindings_release(state.session, output.handle);
   }
   auto prototype = Prototype(ctx, tag);
   auto type = ObjectTemplate::New(vm);
@@ -109,18 +114,38 @@ void ReturnIterator(State& state, const Info& info, const Effect& output) {
   if (prototype.IsEmpty() || !type->NewInstance(ctx).ToLocal(&iterator) ||
       !iterator->SetPrototype(ctx, prototype).FromMaybe(false) ||
       !iterator->SetPrivate(ctx, Source(vm), info.This()).FromMaybe(false)) {
-    return bindings_release(state.session, output.value);
+    return bindings_release(state.session, output.handle);
   }
-  state.Bind(iterator, output.value);
+  state.Bind(iterator, output.handle);
   info.GetReturnValue().Set(iterator);
 }
 
-void ReturnPromise(State& state, const Info& info, const Effect& output) {
+void ForEach(State& state, const Info& info, std::uint64_t cursor) {
+  struct Cursor {
+    Session* session;
+    std::uint64_t id;
+    ~Cursor() { bindings_release(session, id); }
+  } release{state.session, cursor};
+  auto* vm = state.vm;
+  auto ctx = vm->GetCurrentContext();
+  auto source = state.Unwrap(info.This());
+  for (;;) {
+    HandleScope scope(vm);
+    Iteration step{};
+    if (!bindings_next(state.session, source, cursor, &step) || !step.count) return;
+    Local<Value> pair[2];
+    if (!ReadItems(vm, step, pair)) return;
+    Local<Value> args[]{pair[1], pair[0], info.This()};
+    if (info[0].As<Function>()->Call(ctx, info[1], 3, args).IsEmpty()) return;
+  }
+}
+
+void ReturnPromise(State& state, const Info& info, std::uint64_t ticket) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
   Local<Promise::Resolver> resolver;
   if (!Promise::Resolver::New(ctx).ToLocal(&resolver)) {
-    bindings_cancel(state.session, output.value);
+    bindings_release(state.session, ticket);
     return;
   }
   // The queue owns the resolver. If termination discards the job, the weak
@@ -129,14 +154,14 @@ void ReturnPromise(State& state, const Info& info, const Effect& output) {
   type->SetInternalFieldCount(2);
   Local<Object> data;
   if (!type->NewInstance(ctx).ToLocal(&data)) {
-    bindings_cancel(state.session, output.value);
+    bindings_release(state.session, ticket);
     return;
   }
-  state.Bind(data, output.value);
+  state.Bind(data, ticket);
   data->SetInternalField(1, resolver);
   Local<Function> task;
   if (!Function::New(ctx, Settle, data, 0, ConstructorBehavior::kThrow).ToLocal(&task)) {
-    bindings_cancel(state.session, output.value);
+    bindings_release(state.session, ticket);
     return;
   }
   ctx->GetMicrotaskQueue()->EnqueueMicrotask(vm, task);

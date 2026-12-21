@@ -22,6 +22,7 @@ const NATIVE: u32 = 4;
 const DICTIONARY: u32 = 5;
 const CALLBACK: u32 = 6;
 pub(crate) const SERVICE: u32 = 7;
+pub(crate) const DATA: u32 = 8;
 
 pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static str> {
     Ok(match slot.kind {
@@ -32,6 +33,7 @@ pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static 
         NATIVE => "rust_value",
         DICTIONARY => "rust_dictionary",
         CALLBACK => "rust_effect",
+        DATA => "rust_data",
         SERVICE if crate::environment::supports(interface, key) => "environment",
         SERVICE => "rust_service",
         other => bail!("unknown route {other}"),
@@ -368,13 +370,19 @@ impl Builder<'_> {
         };
         slot.kind = match capability {
             Some(cap) => self.arguments(owner, declaration, cap)?,
-            None if !matches!(action, Action::Static | Action::Set)
+            None if action != Action::Static
+                && (action != Action::Set
+                    || owner.name == "Event" && matches!(name, "cancelBubble" | "returnValue"))
                 && crate::events::supports(&owner.name, name) =>
             {
                 CALLBACK
             }
             None => {
-                if let Some(params) = crate::service::signature(&owner.name, name, action) {
+                if let Some(input) = crate::data::signature(&owner.name, name, action) {
+                    slot.first = input as u32;
+                    slot.required = input.required();
+                    DATA
+                } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
                     self.service_parameters(&mut slot, owner, declaration, action, params)?;
                     SERVICE
                 } else {

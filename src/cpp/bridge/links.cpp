@@ -1,4 +1,5 @@
 #include "bridge/state.h"
+#include "bridge/observers.h"
 #include <stdexcept>
 
 namespace pyv8c::bridge {
@@ -30,6 +31,21 @@ bool State::LinkObjects(Local<Context> ctx, Local<Object> receiver, const Servic
   for (size_t i = 0; i < links.size(); ++i) {
     const auto& link = links[i];
     Local<Object> object = Lookup(link.handle);
+    if (link.kind == ObjectLink::Create) {
+      // Records and static lists use the observing Realm even when their
+      // target has since moved to a different document.
+      auto owner = Lookup(link.anchor);
+      Local<Context> creation;
+      if (owner.IsEmpty() || !owner->GetCreationContext().ToLocal(&creation)) return false;
+      object = Wrap(creation, link.brand, link.handle);
+      if (object.IsEmpty()) return false;
+      keep.push_back(object);
+      continue;
+    }
+    if (link.kind == ObjectLink::Notify || link.kind == ObjectLink::Enqueue) {
+      if (object.IsEmpty() || !QueueObservation(*this, object, link)) return false;
+      continue;
+    }
     if (link.kind == ObjectLink::Member) {
       if (object.IsEmpty()) {
         auto creation = realm;

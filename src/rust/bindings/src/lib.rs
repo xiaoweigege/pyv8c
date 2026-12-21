@@ -1,5 +1,7 @@
 //! Links an untrusted Window surface with executable Rust capabilities.
 mod call;
+mod collections;
+mod data;
 mod environment;
 mod events;
 mod overrides;
@@ -73,3 +75,17 @@ struct Plan {
     window: u32,
 }
 pub use plan::coverage::coverage;
+
+pub(crate) fn reply<T>(out: *mut T, action: impl FnOnce() -> Option<T>) -> bool {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if out.is_null() {
+        return false;
+    }
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(Some(value)) => {
+            unsafe { out.write(value) };
+            true
+        }
+        _ => false,
+    }
+}
