@@ -17,7 +17,8 @@ pub(crate) struct Timeline {
     pub clock: TimeOrigin,
     pub timers: Timers,
     pub reads: VecDeque<(u64, Read)>,
-    last_read: bool,
+    pub resources: crate::data::network::Resources,
+    next_source: u8,
     pub object_urls: pyv8c_web::values::ObjectUrls,
 }
 
@@ -35,7 +36,8 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
                 clock: TimeOrigin::capture(Duration::from_nanos(elapsed_ns))?,
                 timers: Timers::default(),
                 reads: VecDeque::new(),
-                last_read: false,
+                resources: Default::default(),
+                next_source: 0,
                 object_urls: Default::default(),
             },
         );
@@ -48,6 +50,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
+    crate::events::retire(session, realm);
     session.timelines.remove(&realm);
 }
 
@@ -58,12 +61,20 @@ extern "C" fn bindings_task_wait(session: &Session, realm: u32) -> u64 {
     let Some(t) = session.timelines.get(&realm) else {
         return u64::MAX;
     };
-    if !t.reads.is_empty() {
+    if t.resources.outgoing() {
+        return u64::MAX - 1;
+    }
+    if !t.reads.is_empty() || t.resources.runnable() {
         return 0;
     }
-    t.timers.deadline().map_or(u64::MAX, |at| {
-        at.saturating_duration_since(Instant::now()).as_nanos() as u64
-    })
+    t.timers
+        .deadline()
+        .into_iter()
+        .chain(crate::events::deadline(session, realm))
+        .min()
+        .map_or(u64::MAX, |at| {
+            at.saturating_duration_since(Instant::now()).as_nanos() as u64
+        })
 }
 
 #[repr(C)]
@@ -74,24 +85,7 @@ struct Task {
 }
 const _: () = assert!(size_of::<Task>() == 16);
 
-impl Timeline {
-    // Alternate runnable sources, never drain all reads or all zero-delay timers.
-    fn select(&mut self, now: Instant, output: &mut DataReply) -> Task {
-        if (self.last_read || self.reads.is_empty())
-            && let Some(timer) = self.timers.begin(now)
-        {
-            self.last_read = false;
-            return Task { timer, resolver: 0 };
-        }
-        if let Some((resolver, read)) = self.reads.pop_front() {
-            self.last_read = true;
-            *output = read.complete();
-            return Task { timer: 0, resolver };
-        }
-        Task::default()
-    }
-}
-
+// Rotate over runnable sources. A hot source cannot monopolize an owner.
 #[unsafe(no_mangle)]
 extern "C" fn bindings_begin_task(
     session: &mut Session,
@@ -100,25 +94,58 @@ extern "C" fn bindings_begin_task(
     task: *mut Task,
 ) -> bool {
     crate::reply(task, || {
-        Some(
-            session
-                .timelines
-                .get_mut(&realm)?
-                .select(Instant::now(), output),
-        )
+        let start = session.timelines.get(&realm)?.next_source;
+        let now = Instant::now();
+        for offset in 0..4 {
+            let source = (start + offset) % 4;
+            let t = session.timelines.get_mut(&realm)?;
+            let mut selected = Task::default();
+            match source {
+                0 => {
+                    let Some(timer) = t.timers.begin(now) else {
+                        continue;
+                    };
+                    selected.timer = timer;
+                }
+                1 => {
+                    let Some((ticket, read)) = t.reads.pop_front() else {
+                        continue;
+                    };
+                    selected.resolver = ticket;
+                    *output = read.complete();
+                }
+                2 => {
+                    if !t.resources.runnable() {
+                        continue;
+                    }
+                    (selected.resolver, *output) = crate::data::network::deliver(session, realm)?;
+                }
+                _ => {
+                    let Some(id) = crate::events::take_due(session, realm) else {
+                        continue;
+                    };
+                    *output = DataReply::deadline(id);
+                }
+            }
+            session.timelines.get_mut(&realm)?.next_source = (source + 1) % 4;
+            return Some(selected);
+        }
+        Some(Task::default())
     })
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bindings_cancel_reads(session: &mut Session, realm: u32) {
+extern "C" fn bindings_cancel_deliveries(session: &mut Session, realm: u32) {
     if let Some(t) = session.timelines.get_mut(&realm) {
         t.reads.clear();
+        t.resources.reset();
     }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn bindings_discard_read(session: &mut Session, realm: u32, ticket: u64) {
+extern "C" fn bindings_discard_delivery(session: &mut Session, realm: u32, ticket: u64) {
     if let Some(t) = session.timelines.get_mut(&realm) {
+        t.resources.cancel(ticket);
         t.reads.retain(|(id, _)| *id != ticket);
     }
 }

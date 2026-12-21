@@ -2,9 +2,12 @@
 //! snapshot only after all JS getters have finished. No JS or V8 handles here.
 mod binary;
 mod encoding;
+mod http;
+pub(crate) mod network;
 pub(crate) mod result;
 mod transfer;
 mod url;
+pub(crate) mod xhr;
 
 use crate::call::Session;
 use crate::reply;
@@ -17,9 +20,19 @@ use std::{ffi::c_void, slice};
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
     Text,
+    ByteString,
+    ByteRecord,
+    Short,
+    Double,
+    Unsigned,
+    Json,
+    Nullable(&'static Input),
+    AsAny(&'static Input),
+    SubsetDictionary(&'static str, &'static [(&'static str, Input)]),
     Boolean,
     Integer,
     ClampedInteger,
+    Overload(&'static Input),
     Optional(&'static Input, Option<&'static str>),
     Dictionary(&'static str, &'static [(&'static str, Input)]),
     Enum(&'static str, &'static [&'static str]),
@@ -38,20 +51,43 @@ pub(crate) enum Input {
 }
 
 pub(crate) type Inputs = &'static [Input];
-pub(crate) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs> {
+// Select the executor together with the trusted signature. Different domains
+// can expose operations on the same global (e.g. Base64 and page requests).
+#[derive(Copy, Clone)]
+pub(crate) enum Domain {
+    Url,
+    Binary,
+    Clone,
+    Xhr,
+    Http,
+    Encoding,
+}
+
+pub(crate) fn link(owner: &str, key: &str, action: Action) -> Option<(Domain, Inputs)> {
     use Input::*;
-    match owner {
-        "URL" | "URLSearchParams" => url::signature(owner, key, action),
-        "Blob" | "File" => binary::signature(owner, key, action),
-        "Window" if key == "structuredClone" && action == Action::Method => Some(&[
-            Serialize,
-            Dictionary(
-                "StructuredSerializeOptions",
-                &[("transfer", Optional(&Sequence(&Object), Some("[]")))],
-            ),
-        ]),
-        _ => encoding::signature(owner, key, action),
+    if owner == "Window" && key == "structuredClone" && action == Action::Method {
+        return Some((
+            Domain::Clone,
+            &[
+                Serialize,
+                Dictionary(
+                    "StructuredSerializeOptions",
+                    &[("transfer", Optional(&Sequence(&Object), Some("[]")))],
+                ),
+            ],
+        ));
     }
+    url::signature(owner, key, action)
+        .map(|p| (Domain::Url, p))
+        .or_else(|| binary::signature(owner, key, action).map(|p| (Domain::Binary, p)))
+        .or_else(|| http::signature(owner, key, action).map(|p| (Domain::Http, p)))
+        .or_else(|| encoding::signature(owner, key, action).map(|p| (Domain::Encoding, p)))
+        .or_else(|| {
+            (owner == "XMLHttpRequest")
+                .then(|| xhr::signature(key, action))
+                .flatten()
+                .map(|p| (Domain::Xhr, p))
+        })
 }
 
 enum Arg<'a> {
@@ -140,12 +176,13 @@ unsafe extern "C" fn bindings_data(
             .iter()
             .map(|v| unsafe { v.read() })
             .collect::<Option<Vec<_>>>()?;
-        let result = match owner {
-            "URL" | "URLSearchParams" => {
-                url::execute(session, owner, key, action, receiver, realm, &args)
-            }
-            "Blob" | "File" => binary::execute(session, owner, key, action, receiver, &args),
-            _ => encoding::execute(session, owner, key, action, receiver, &args),
+        let result = match plan.domains[index]? {
+            Domain::Clone => return None, // consumed directly by the V8 graph adapter
+            Domain::Url => url::execute(session, owner, key, action, receiver, realm, &args),
+            Domain::Binary => binary::execute(session, owner, key, action, receiver, &args),
+            Domain::Xhr => xhr::execute(session, key, action, receiver, realm, &args),
+            Domain::Http => http::execute(session, owner, key, action, receiver, realm, &args),
+            Domain::Encoding => encoding::execute(session, owner, key, action, receiver, &args),
         }?;
         result.lower(session, realm)
     })

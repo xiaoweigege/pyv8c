@@ -3,13 +3,15 @@
 use super::{
     ABSENT, Action, Builder, Conversion as C, Declaration, Definition, Optionality, Parameter,
     Slot, Type,
-    parameters::{OPTIONAL, named},
+    parameters::{NULLABLE, OPTIONAL, named},
 };
 use crate::data::{Input, Inputs};
 use anyhow::{Context, Result, bail, ensure};
 use pyv8c_idl::signature::Auxiliary;
 
 const RESIZABLE: u32 = 16;
+const MISSING: u32 = 32;
+const SHORT_OVERLOAD: u32 = 64;
 impl Parameter {
     pub(super) fn leaf(kind: C) -> Self {
         Self {
@@ -37,7 +39,17 @@ impl Input {
             return ty.inner.as_deref().is_some_and(|inner| self.matches(inner));
         }
         match self {
-            Optional(p, _) => p.matches(ty),
+            Optional(p, _) | Overload(p) => p.matches(ty),
+            ByteString => named(ty, "ByteString"),
+            Double => named(ty, "double"),
+            Short => named(ty, "unsigned short"),
+            Unsigned => named(ty, "unsigned long"),
+            AsAny(_) | Json => named(ty, "any"),
+            Nullable(p) => {
+                ty.kind == "nullable"
+                    && ty.annotations.is_empty()
+                    && ty.inner.as_deref().is_some_and(|inner| p.matches(inner))
+            }
             Text => named(ty, "USVString") || named(ty, "DOMString"),
             Boolean => named(ty, "boolean"),
             Integer => named(ty, "long long"),
@@ -46,17 +58,24 @@ impl Input {
                     && ty.name.as_deref() == Some("long long")
                     && ty.annotations == ["Clamp"]
             }
-            Dictionary(name, _) | Native(name) | Enum(name, _) => named(ty, name),
+            Dictionary(name, _) | SubsetDictionary(name, _) | Native(name) | Enum(name, _) => {
+                named(ty, name)
+            }
             Sequence(item) => {
                 ty.kind == "sequence"
                     && ty.annotations.is_empty()
                     && ty.inner.as_deref().is_some_and(|t| item.matches(t))
             }
-            StringRecord => {
+            StringRecord | ByteRecord => {
+                let item = if matches!(self, ByteRecord) {
+                    ByteString
+                } else {
+                    Text
+                };
                 ty.kind == "record"
                     && ty.annotations.is_empty()
-                    && ty.key.as_deref().is_some_and(|t| Text.matches(t))
-                    && ty.value.as_deref().is_some_and(|t| Text.matches(t))
+                    && ty.key.as_deref().is_some_and(|t| item.matches(t))
+                    && ty.value.as_deref().is_some_and(|t| item.matches(t))
             }
             Union(alternatives) => {
                 ty.kind == "union"
@@ -87,7 +106,7 @@ impl Input {
     fn accepts(self, ty: &Type, optional: bool, fallback: Option<&str>) -> bool {
         let expected = match self {
             Self::Optional(_, default) => (true, default),
-            Self::Dictionary(..) => (true, Some("{}")),
+            Self::Dictionary(..) | Self::SubsetDictionary(..) => (true, Some("{}")),
             _ => (false, None),
         };
         self.matches(ty) && expected == (optional, fallback)
@@ -146,6 +165,7 @@ impl Builder<'_> {
                 Some(&m.overloads)
             }
         };
+        let mut shorter = None;
         if let Some(overloads) = overloads {
             let mut matches = overloads.iter().filter(|s| {
                 s.arguments.len() == inputs.len()
@@ -161,6 +181,24 @@ impl Builder<'_> {
             let s = matches.next().context("incompatible data arguments")?;
             ensure!(matches.next().is_none(), "ambiguous data arguments");
             slot.required = s.required_arguments.try_into()?;
+            // Only a trusted signature can opt in to an omitted argument.
+            // A missing argument is distinct from an explicit JS undefined.
+            if let Some(pos) = inputs.iter().position(|p| matches!(p, Input::Overload(_))) {
+                ensure!(
+                    pos + 1 == s.required_arguments
+                        && overloads.iter().any(|short| {
+                            short.arguments.len() == pos
+                                && short.required_arguments == pos
+                                && short.arguments.iter().zip(inputs).all(|(a, p)| {
+                                    a.optionality == Optionality::Required
+                                        && p.accepts(&a.ty, false, None)
+                                })
+                        }),
+                    "missing shorter overload"
+                );
+                shorter = Some(pos);
+                slot.required = pos.try_into()?;
+            }
             for p in inputs {
                 if let Input::WriteBack(name, _) = p {
                     ensure!(
@@ -170,10 +208,13 @@ impl Builder<'_> {
                 }
             }
         }
-        let roots = inputs
+        let mut roots = inputs
             .iter()
             .map(|&p| self.data_node(p, None))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(pos) = shorter {
+            roots[pos].flags |= SHORT_OVERLOAD;
+        }
         slot.first = self.plan.parameters.len().try_into()?;
         slot.count = roots.len().try_into()?;
         self.plan.parameters.extend(roots);
@@ -185,6 +226,15 @@ impl Builder<'_> {
         dict: &str,
         expected: &[(&str, Input)],
     ) -> Result<Vec<Parameter>> {
+        self.dictionary_fields(dict, expected, false)
+    }
+
+    fn dictionary_fields(
+        &mut self,
+        dict: &str,
+        expected: &[(&str, Input)],
+        subset: bool,
+    ) -> Result<Vec<Parameter>> {
         let mut groups = vec![];
         let mut next = Some(dict);
         while let Some(name) = next {
@@ -195,6 +245,14 @@ impl Builder<'_> {
                 .context("missing dictionary")?;
             let mut fields = d.members.iter().collect::<Vec<_>>();
             fields.sort_unstable_by_key(|f| &f.name);
+            if subset {
+                let selected = |name: &str| expected.iter().any(|(key, _)| *key == name);
+                ensure!(
+                    fields.iter().all(|f| !f.required || selected(&f.name)),
+                    "unrecognized required field"
+                );
+                fields.retain(|f| selected(&f.name));
+            }
             groups.push(fields);
             next = d.parent.as_deref();
         }
@@ -203,7 +261,11 @@ impl Builder<'_> {
             let f = fields.next().context("missing dictionary field")?;
             ensure!(
                 f.name == key
-                    && f.extended_attributes.is_empty()
+                    && (f.extended_attributes.is_empty()
+                        || (subset
+                            && f.extended_attributes
+                                .iter()
+                                .all(|a| a.starts_with("RuntimeEnabled="))))
                     && p.accepts(&f.ty, !f.required, f.default.as_deref()),
                 "incompatible {dict}.{key}"
             );
@@ -219,6 +281,21 @@ impl Builder<'_> {
             .collect()
     }
 
+    fn union_members(
+        &mut self,
+        options: &[Input],
+        default: Option<&str>,
+        out: &mut Vec<Parameter>,
+    ) -> Result<()> {
+        for &option in options {
+            match option {
+                Input::Union(nested) => self.union_members(nested, default, out)?,
+                _ => out.push(self.data_node(option, default)?),
+            }
+        }
+        Ok(())
+    }
+
     fn data_node(&mut self, input: Input, default: Option<&str>) -> Result<Parameter> {
         use Input::*;
         let leaf = Parameter::leaf;
@@ -226,16 +303,28 @@ impl Builder<'_> {
             Optional(p, default) => {
                 let mut node = self.data_node(*p, default)?;
                 node.flags |= OPTIONAL;
+                if default.is_none() && !matches!(p, Sequence(_)) {
+                    node.flags |= MISSING;
+                }
                 node
             }
-            Text | Integer | ClampedInteger => {
-                let mut p = leaf(if matches!(input, Text) {
+            AsAny(p) | Overload(p) => self.data_node(*p, default)?,
+            Json => leaf(C::Json),
+            Nullable(p) => {
+                let mut node = self.data_node(*p, default.filter(|&d| d != "null"))?;
+                node.flags |= NULLABLE;
+                node
+            }
+            Text | ByteString | Short | Double | Unsigned | Integer | ClampedInteger => {
+                let mut p = leaf(if matches!(input, ByteString) {
+                    C::ByteString
+                } else if matches!(input, Text) {
                     C::Text
                 } else {
                     C::Number
                 });
                 if let Some(default) = default {
-                    p.reserved_field = if matches!(input, Text) {
+                    p.reserved_field = if matches!(input, Text | ByteString) {
                         self.offset(&serde_json::from_str::<String>(default)?)?
                     } else {
                         self.offset(default)?
@@ -244,6 +333,10 @@ impl Builder<'_> {
                 p
             }
             Boolean => leaf(C::Boolean),
+            SubsetDictionary(name, expected) => {
+                let fields = self.dictionary_fields(name, expected, true)?;
+                self.composite(C::Dictionary, fields)?
+            }
             Dictionary(name, expected) => {
                 let members = self.fields(name, expected)?;
                 self.composite(C::Dictionary, members)?
@@ -274,12 +367,13 @@ impl Builder<'_> {
                 let child = self.data_node(*item, None)?;
                 self.composite(C::Sequence, vec![child])?
             }
+            ByteRecord => {
+                self.composite(C::Record, vec![leaf(C::ByteString), leaf(C::ByteString)])?
+            }
             StringRecord => self.composite(C::Record, vec![leaf(C::Text), leaf(C::Text)])?,
             Union(options) => {
-                let choices = options
-                    .iter()
-                    .map(|&p| self.data_node(p, default))
-                    .collect::<Result<_>>()?;
+                let mut choices = Vec::new();
+                self.union_members(options, default, &mut choices)?;
                 self.composite(C::Union, choices)?
             }
             Span => {

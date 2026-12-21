@@ -13,7 +13,7 @@
 | W4 | 事件与观察。复用 EventTarget，沿动态树捕获与冒泡，实现 Event、CustomEvent、MutationObserver 和微任务顺序 | 已完成 |
 | W5 | 数据对象。补齐 URL、URLSearchParams、Blob、File、编解码、structuredClone 和传输校验 | 已完成 |
 | A1–A8 | W6 前核查 [架构红线](../AGENTS.md)，收敛参数计划、任务、克隆、观察者与跨线程回调 | 已完成 |
-| W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 待实施 |
+| W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 已完成（常用异步范围） |
 | W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 待实施 |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 待实施 |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 待实施 |
@@ -151,7 +151,33 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 | 3.15 | 9.28 → 9.45 | 706.48 → 714.60 | 19.35 → 19.18 | 158.18 → 159.70 | 1164.14 → 1207.77 | 50.38 → 50.89 |
 | 3.15t | 9.41 → 9.19 | 687.89 → 699.14 | 19.89 → 19.74 | 173.13 → 167.85 | 1378.99 → 1246.55 | 167.12 → 162.26 |
 
-吞吐差异均小于 2%。首轮 3.15t 的内存增幅未稳定复现，3.15 运行中内存均值高 43.63 MiB。样本不足以断言稳定的性能或内存收益。下一阶段 W6 接入网络与主动取消；目前监听器选项的 `signal` 只读取和校验类型，尚不支持按 AbortSignal 自动解绑。
+吞吐差异均小于 2%。首轮 3.15t 的内存增幅未稳定复现，3.15 运行中内存均值高 43.63 MiB。样本不足以断言稳定的性能或内存收益。监听器选项的 `signal` 已在 W6 接入主动解绑。
+
+## W6 已完成 · 页面网络与主动取消
+
+- [HTTP 对象](../src/rust/web/src/http.rs)持有受保护的 Headers、请求和响应快照，支持实时迭代、克隆、一次性正文消费、文本、JSON、Blob 和二进制视图。Blob URL 在同一文档发起请求时取快照，撤销阻断后续获取。
+- [Realm 资源表](../src/rust/bindings/src/data/network.rs)和 [owner](../src/rust/host-client/src/owner/resources.rs)复用原有任务与唤醒机制。Fetch、异步 XHR 与导航共用 Profile 网络会话，按[页面请求策略](../src/rust/core/src/fetch.rs)处理重定向、Cookie、凭据、CORS 预检及响应头暴露。宿主 `page.request()` 保留独立语义。
+- [AbortSignal](../src/rust/bindings/src/events/signals.rs)负责派生、超时、主动取消和订阅解绑。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行事件回调后重新检查代次。导航、关闭或重新 `open()` 后，旧票据不得交付。C++ 按 Rust 计划转换参数、保留 JS 身份并执行 Promise 和事件指令；[内部 ABI](../docs/ABI.md)只传数据与票据，公开 Host SDK 保持 16。
+- [路由清单](../docs/WEB-API-BRIDGE-COVERAGE.md#W6-页面网络与取消)：145、154 分别有 103、104 个动作从占位转为 Rust 行为，含 11 个 Promise 动作。两版差异来自 154 的 `Request.isReloadNavigation`。动作数不代表完整规范覆盖。
+
+**范围。** HTTP 正文完整缓冲后交付，单次网络响应上限 32 MiB。暂不支持流式正文、FormData、逐块进度、同步 XHR、上传事件、XML 文档解析或跨 Realm Blob URL 共享。XHR 显式用户名、密码参数不支持；非空 integrity 请求拒绝执行。缓存、Referrer-Policy、混合内容及其他 RequestInit 策略尚未完整实现。W7 继续处理文档资源加载与 iframe。
+
+### W6 验收
+
+- 复用 `build/runtime-ninja` 增量构建。Rust 16 项、原生 3 项、SDK 2 项通过。单份 wheel 在 3.15 和 3.15t 各通过 18 项 pytest，加载同一份 `_pyv8c.pyd`。格式、Clippy、Ruff、布局与 PyO3 审计通过。
+- [本机同页对照](../tools/compare_chrome.py)：Chrome 145.0.7632.162、154.0.8030.0 × 两种解释器 × Trace 关闭 / bindings / deep 共 12 组通过。覆盖反射、请求快照、Cookie、重定向、跨端口预检和凭据、响应过滤、Blob URL、取消、XHR 事件重入以及 JSON、ArrayBuffer 重读身份。
+- [取消回归](../tests/python/test_runtime.py)用同步信号确认请求已进入 loader。两种模式各预热后跑 5 轮，每轮 10 次超时、中止、重新 open、导航或关闭，每次再并发读取 6 个网络响应和 6 个 Blob URL。未观察到迟到回调；每轮关闭后分别为 20 线程 / 128 句柄、20 线程 / 129 句柄。预热至末轮私有内存分别为 36.94 → 36.55 MiB、94.00 → 86.62 MiB。
+
+### W6 整页复测
+
+[导航基准](../tools/bench_navigation.py)沿用 A1–A8 的 1 Browser、4 Profile、64 页、预热 2 次、正式 5 轮配置，测量已有页面导航成本。比较 `d73f00e` → W6，分别按新旧旧新、旧新新旧交替，反转两种解释器的先后次序。16 个独立进程各核验 4,224 个请求、页面结果及二进制摘要。每组取 4 个进程的均值，P95 先在进程内计算，运行中内存取各进程轮末中位数再平均。
+
+| Python | 建页 ms/页 | 页/s | CPU ms/页 | P95 ms | 运行中 MiB | 关闭后 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 3.15 | 9.58 → 9.67 | 700.58 → 685.71 | 19.49 → 19.87 | 168.69 → 168.26 | 1207.66 → 1197.66 | 50.23 → 50.92 |
+| 3.15t | 9.40 → 9.82 | 697.42 → 650.18 | 19.85 → 20.45 | 171.27 → 178.46 | 1426.56 → 1234.35 | 160.32 → 163.19 |
+
+3.15、3.15t 平均吞吐分别下降 2.12%、6.77%。3.15t 两种顺序分别下降 11.67%、1.83%，每页 CPU 均升高。保留回退记录，幅度和原因仍需单独定位；该基准不衡量 JS Fetch 或 XHR 的吞吐。
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

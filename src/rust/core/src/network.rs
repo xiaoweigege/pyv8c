@@ -1,7 +1,7 @@
 //! Per-profile HTTP client and cookie store. All public entry points take plain
 //! data; a navigation never borrows an engine, page or Python object.
 use crate::cookies::{Jar, same_site};
-use crate::{Environment, Hook, Request, Response, request::Hooks};
+use crate::{Environment, FetchOptions, FetchResponse, Hook, Request, Response, request::Hooks};
 use anyhow::{Context, Result, bail, ensure};
 use http::header::{LOCATION, SET_COOKIE};
 use http_body_util::BodyExt;
@@ -201,6 +201,30 @@ impl Session {
         )
     }
 
+    /// Deliver only a filtered response to a script. Host requests and
+    /// navigations use the same HTTP loop but never borrow a script context.
+    pub fn submit_fetch(
+        &self,
+        request: Request,
+        policy: FetchOptions,
+        deadline: Instant,
+        cancel: Cancel,
+        reply: impl FnOnce(Result<FetchResponse>) + Send + 'static,
+    ) -> Result<()> {
+        let session = self.clone();
+        self.spawn(
+            cancel,
+            deadline,
+            move |client| async move {
+                let mut remaining = 32 * 1024 * 1024;
+                session
+                    .fetch(&client, request, None, &mut remaining, Some(policy))
+                    .await
+            },
+            reply,
+        )
+    }
+
     pub(crate) fn spawn<T, F>(
         &self,
         cancel: Cancel,
@@ -227,7 +251,10 @@ impl Session {
 
     async fn host_request(&self, client: Client, request: Request) -> Result<Response> {
         let mut remaining = 32 * 1024 * 1024;
-        self.fetch(&client, request, None, &mut remaining).await
+        Ok(self
+            .fetch(&client, request, None, &mut remaining, None)
+            .await?
+            .response)
     }
 
     pub(crate) async fn get(
@@ -242,7 +269,10 @@ impl Session {
             method: "GET".into(),
             ..Default::default()
         };
-        let response = self.fetch(client, request, document, remaining).await?;
+        let response = self
+            .fetch(client, request, document, remaining, None)
+            .await?
+            .response;
         let body = String::from_utf8(response.body)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
         Ok(TextResponse {
@@ -258,10 +288,11 @@ impl Session {
         mut request: Request,
         document: Option<&Url>,
         remaining: &mut usize,
-    ) -> Result<Response> {
+        mut policy: Option<FetchOptions>,
+    ) -> Result<FetchResponse> {
         request.validate()?;
         let mut url = Url::parse(&request.url)?;
-        for _ in 0..=20 {
+        for hop in 0..=20 {
             ensure!(
                 matches!(url.scheme(), "http" | "https")
                     && url.username().is_empty()
@@ -279,8 +310,21 @@ impl Session {
                     headers.push((name.into(), value.into()));
                 }
             }
-            let local = document.is_none_or(|doc| same_site(doc, &url));
-            if let Some(cookie) = self.0.jar.header(&url, local, false) {
+            let (local, credentials) = if let Some(options) = &mut policy {
+                options
+                    .prepare(
+                        client,
+                        &http_url,
+                        &request,
+                        &mut headers,
+                        self.0.hooks.as_ref(),
+                    )
+                    .await?;
+                (options.same_site(&url), options.credentials())
+            } else {
+                (document.is_none_or(|doc| same_site(doc, &url)), true)
+            };
+            if credentials && let Some(cookie) = self.0.jar.header(&url, local, false) {
                 headers.push(("cookie".into(), cookie));
             }
             let mut response = request
@@ -288,10 +332,15 @@ impl Session {
                 .await?;
             let status = response.status().as_u16();
             let headers = response.headers();
-            for value in headers.get_all(SET_COOKIE) {
-                if let Ok(line) = value.to_str() {
-                    self.0.jar.store(&url, local, line);
+            if credentials {
+                for value in headers.get_all(SET_COOKIE) {
+                    if let Ok(line) = value.to_str() {
+                        self.0.jar.store(&url, local, line);
+                    }
                 }
+            }
+            if let Some(options) = &policy {
+                options.check(headers)?;
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = headers.get(LOCATION)
@@ -300,9 +349,17 @@ impl Session {
                 if next.fragment().is_none() {
                     next.set_fragment(url.fragment());
                 }
+                if let Some(options) = &mut policy
+                    && !options.redirect(&url, &next)?
+                {
+                    return Ok(FetchResponse::filtered(Some(http_url)));
+                }
                 request.redirect(status, url.origin() != next.origin());
                 url = next;
                 continue;
+            }
+            if policy.as_ref().is_some_and(FetchOptions::opaque) {
+                return Ok(FetchResponse::filtered(None));
             }
             let mut bytes = Vec::new();
             while let Some(frame) = response.frame().await {
@@ -313,17 +370,28 @@ impl Session {
                     bytes.extend_from_slice(&chunk);
                 }
             }
-            let headers = response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-                .collect();
-            return Ok(Response {
-                url: url.into(),
+            let headers = if let Some(options) = &policy {
+                options.filter(response.headers())
+            } else {
+                response
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                    .collect()
+            };
+            let http1 = response.version() < http::Version::HTTP_2;
+            let response = Response {
+                url: if policy.is_some() { http_url } else { url }.into(),
                 status,
                 headers,
                 body: bytes,
-            });
+            };
+            return Ok(FetchResponse::received(
+                response,
+                policy.as_ref(),
+                hop > 0,
+                http1,
+            ));
         }
         bail!("too many redirects")
     }

@@ -24,7 +24,10 @@ flowchart LR
 
     JS[JavaScript] --> V8[V8 调用]
     V8 --> Bridge[C++ 通用桥：接收者与 Web IDL 转换]
-    Bridge --> Web[Rust web / Rust core 能力]
+    Bridge --> Web[Rust bindings / web]
+    Web -->|请求票据和数据| Owner
+    Owner -->|按 Profile 提交| Core
+    Owner -->|按代次交付| Web
     Web --> Bridge
     Bridge --> JS
 
@@ -37,7 +40,7 @@ flowchart LR
 
 ## 页面任务与时间
 
-- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)在到期定时器和可交付的读取之间轮转，读取就绪时等待时间为零。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
+- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)在到期定时器、二进制读取、资源交付和取消信号的截止时间之间轮转。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
 - [V8 适配器](../src/cpp/bridge/tasks.cpp)只在当前 Context 保存回调、参数和 resolver。一次取出一个就绪任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
 - [时间基准](../src/rust/web/src/timing.rs)使用单调时钟。导航请求在途时旧文档仍可运行，提交后新文档的 `performance.now()` 包含从发起导航到提交的时间。不同文档的 `performance` 对象和 timer ID 空间相互独立。
 
@@ -82,8 +85,15 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 - [链接器](../src/rust/bindings/src/plan.rs)将数据对象的签名写入绑定计划。[输入适配](../src/cpp/bridge/data_inputs.cpp)读取字典、可迭代对象和字节视图，处理执行用户 getter 时的重入。进入 [Rust 数据绑定](../src/rust/bindings/src/data.rs)时，JS 转换已完成。普通属性无需按成员在 C++ 登记。
 - [URL 和参数列表](../src/rust/web/src/values.rs)按身份双向更新。V8 让 URL 保留同一个参数列表，单独保留列表不会反向保活 URL。迭代和 `forEach` 共用 Rust 游标，每一步读取最新条目。
-- [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。当前还没有页面 Fetch 对 Blob URL 的消费路径。
+- [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。同文档的 Fetch 和异步 XHR 可以获取 Blob URL。
 - [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。[Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先按类型和重复身份检查列表，序列化运行 getter 后再判断分离和可转移状态。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
+
+## 页面网络与取消
+
+- **提交。** [Rust 数据绑定](../src/rust/bindings/src/data.rs)在链接签名时选择执行模块。[`Headers`、`Request`、`Response`](../src/rust/web/src/http.rs)持有请求头和不可变字节快照；克隆后各自记录消费状态。JS 参数转换、迭代和 getter 全部在 owner 上结束后才交给 Rust。[Realm 请求表](../src/rust/bindings/src/data/network.rs)为每次操作分配票据。Blob URL 在发起时取得快照，结果仍异步交付。
+- **传输。** 建页时绑定 Profile 网络会话。发件箱非空时，[owner](../src/rust/host-client/src/owner/resources.rs)先复制借用的元数据和字节，再交给[共享请求循环](../src/rust/core/src/network.rs)。[脚本请求策略](../src/rust/core/src/fetch.rs)逐跳检查来源、模式、凭据、重定向、CORS 预检及响应头暴露。只有显式配置的 interceptor 或 loader 进入 Python。脚本策略不改变宿主 `page.request()` 的语义。
+- **交付。** I/O 完成唤醒现有 owner 通道，校验关闭状态、文档代次和票据。接收阶段只登记结果，执行阶段才从 Rust 时间线取一个任务。C++ 按通用指令兑现或拒绝 Promise，或执行受信事件派发。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行监听器后重验代次，重入 `open()`、`abort()` 时停止旧事件序列。异步 XHR 在收到完整响应后分阶段派发，不提供逐块下载进度。
+- **取消。** [AbortSignal](../src/rust/bindings/src/events/signals.rs)在 Rust 中维护派生关系、订阅和超时。取消时先更新相关信号，再解绑监听器、取消请求并执行通知。JS 取消原因由 V8 包装器保留，拒绝 Promise 和 `throwIfAborted()` 保留对象身份。文档提交和关闭撤销旧票据；已经执行的宿主回调可能继续结束，迟到结果不能触发旧 JS。
 
 ## 不能越过的边界
 

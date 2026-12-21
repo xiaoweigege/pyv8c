@@ -159,7 +159,7 @@ unsafe extern "C" fn nr_navigation_submit(
     submit(page, id, out, |p| {
         let end = deadline(ns)?;
         p.owner
-            .submit_navigation(&p.network, unsafe { text(url) }?, end)
+            .submit_navigation(unsafe { text(url) }?, end)
             .map(Task::Text)
             .map_err(|e| status(&e))
     })
@@ -179,7 +179,7 @@ unsafe extern "C" fn nr_request(
         }
         let request = unsafe { input.as_ref().ok_or(INVALID)?.snapshot() }?;
         p.owner
-            .submit_request(&p.network, request, end)
+            .submit_request(request, end)
             .map(Task::Request)
             .map_err(|e| status(&e))
     })

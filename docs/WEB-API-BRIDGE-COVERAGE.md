@@ -29,14 +29,31 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 200 | 34 | 67 | 8071 | 405 |
-| 154.0.8030.0 | 917 | 200 | 34 | 67 | 8402 | 405 |
+| 145.0.7632.162 | 896 | 200 | 66 | 138 | 7979 | 394 |
+| 154.0.8030.0 | 917 | 200 | 66 | 139 | 8309 | 394 |
+
+### W6 页面网络与取消
+
+与 A1–A8 逐项核对，145 新增 103 个 Rust 动作，154 新增 104 个。其中 32 个动作转入 `rust_effect`，其余 71 / 72 个转入 `rust_data`，含 11 个 Promise 动作。两版的一个动作差异来自 154 的 `Request.isReloadNavigation` getter。计数按构造、读取、写入和调用分别统计，不代表支持完整规范。
+
+| 所属接口 | 新增动作 145 / 154 | 行为范围 |
+|---|---:|---|
+| Headers | 11 / 11 | 构造、名称和值校验、追加和覆盖、删除、读取、实时迭代、forEach、请求和响应保护规则 |
+| Request | 23 / 24 | 相对 URL、方法与常用初始化选项、请求头、派生 signal、快照、克隆及一次性正文读取 |
+| Response | 18 / 18 | 构造、error / redirect / json、状态、类型、响应头、克隆、text / json / blob / bytes / arrayBuffer |
+| Window | 1 / 1 | fetch，含 HTTP(S)、本 Realm 的 Blob URL、异常拒绝、取消与过期交付过滤 |
+| AbortController、AbortSignal | 11 / 11 | reason 身份、throwIfAborted、abort / any / timeout、属性回调及已有 EventTarget 的主动解绑 |
+| XMLHttpRequest、XMLHttpRequestEventTarget、ProgressEvent | 39 / 39 | 异步 open / send / abort、状态和头、文本 / JSON / ArrayBuffer / Blob 响应、超时、事件属性和进度字段 |
+
+[本机对照](../tools/compare_chrome.py)覆盖成功、异常、取消、重入和跨端口 CORS。[宿主测试](../tests/python/test_runtime.py)用同步信号阻塞请求，检查导航、关闭、迟到回调、Cookie 和后续执行。[原生 GC 回归](../src/tests/effects.h)检查组合信号订阅的保活与回收。
+
+**限制**：响应完整缓冲后才交付。`body` 流、`formData()`、`textStream()`、`targetAddressSpace`、XHR 的 `upload`、`overrideMimeType`、`responseXML`、`setAttributionReporting` 和 `setPrivateToken` 仍为占位。同步 XHR 和显式用户名密码参数返回 NotSupportedError。尚未实现完整请求缓存、流式传输、上传进度、文档响应解析或全部 RequestInit 策略；非空 integrity 请求拒绝执行。页面策略与宿主 `page.request()` 的区别见[架构说明](ARCHITECTURE.md#页面网络与取消)。
 
 ### A1–A8 边界复核
 
 两版均与 W5 的逐操作报告一致（145：13,477 项，154：13,886 项，分类变化均为 0）。本批修正现有行为和状态归属，不增加覆盖数。
 
-- [Rust 输入计划](../src/rust/bindings/src/plan/data.rs)决定参数组合、字典读取顺序、默认值和版本差异。[回调选项](../src/rust/bindings/src/plan/effects.rs)复用同一参数表。监听器的 signal 字段只做读取和类型检查，AbortSignal 主动解绑留给 W6。
+- [Rust 输入计划](../src/rust/bindings/src/plan/data.rs)决定参数组合、字典读取顺序、默认值和版本差异。[回调选项](../src/rust/bindings/src/plan/effects.rs)复用同一参数表。监听器的 signal 字段在 W6 接入主动解绑。
 - [Rust 时间线](../src/rust/bindings/src/timing.rs)调度 Blob/File 读取，V8 只持有 resolver。Promise 占位、原生实现及显式覆盖遵循同一返回契约。结构化克隆策略和 MutationObserver 的记录队列均由 Rust 管理。
 - [同页测试](../tools/compare_chrome.py)检查脚本同步派发与宿主派发的微任务顺序、观察者重入、参数转换顺序、传输失败和不同版本的 importNode 与可调整缓冲区。验收数据见[计划](../refactoring-plan/PLAN.md)。
 
@@ -52,7 +69,7 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 | TextEncoder、TextDecoder | 9 | 9 | UTF-8 编码、encodeInto 边界、标签、流式解码、BOM 和 fatal |
 | Window | 3 | 3 | atob、btoa、structuredClone 及 ArrayBuffer 转移 |
 
-[同页对照](../tools/compare_chrome.py)、[克隆失败与嵌套分离](../src/tests/wheel.py)、[跨 Realm 与 GC](../src/tests/bindings.cpp)覆盖以上常用行为。Blob URL 当前限创建文档的登记与撤销。网络消费、Blob.stream / textStream、跨源隔离共享缓冲区与 MessagePort、Stream 转移未覆盖。
+[同页对照](../tools/compare_chrome.py)、[克隆失败与嵌套分离](../src/tests/wheel.py)、[跨 Realm 与 GC](../src/tests/bindings.cpp)覆盖以上常用行为。Blob URL 已在 W6 支持同一文档读取。跨文档共享、Blob.stream / textStream、跨源隔离共享缓冲区与 MessagePort、Stream 转移未覆盖。
 
 ### W4 DOM 事件与变更观察
 

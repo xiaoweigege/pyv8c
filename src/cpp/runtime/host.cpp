@@ -94,7 +94,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e520007U; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e520008U; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -175,6 +175,19 @@ std::int32_t nr_engine_trace(EngineSession *session, const char *command,
   if (!session || !command || !sink)
     return 1;
   return session->bindings.Trace({command, size}, sink, data) ? 0 : 1;
+}
+
+extern "C" bool bindings_resources(pyv8c::bridge::Session*, std::uint32_t, ResourceSink, void*) noexcept;
+extern "C" bool bindings_resource_complete(pyv8c::bridge::Session*, std::uint32_t, std::uint64_t,
+    const std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t) noexcept;
+
+bool nr_engine_resources(EngineSession* s, ResourceSink emit, void* data) noexcept {
+  return s && s->realm && emit && bindings_resources(s->bindings.session(), s->realm->id(), emit, data);
+}
+bool nr_engine_resource_complete(EngineSession* s, std::uint64_t id, const std::uint8_t* meta,
+    std::size_t len, const std::uint8_t* body, std::size_t size) noexcept {
+  return s && s->realm && bindings_resource_complete(s->bindings.session(), s->realm->id(), id,
+                                                      meta, len, body, size);
 }
 
 std::uint64_t nr_engine_task_wait(EngineSession *session) noexcept {

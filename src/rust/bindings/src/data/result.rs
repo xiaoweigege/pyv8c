@@ -22,6 +22,12 @@ pub(super) enum Return {
     Encoded { read: usize, bytes: Vec<u8> },
     Date(f64),
     Deferred(Read),
+    Pending(u64, Option<u64>),
+    RejectReason(u64),
+    Buffer(Vec<u8>),
+    Json(Vec<u16>),
+    Cached(u64, Box<Return>),
+    Actions(u64),
 }
 
 pub(crate) enum Read {
@@ -53,6 +59,10 @@ enum Kind {
     Date,
     Deferred,
     Buffer,
+    Json,
+    RejectReason,
+    Actions,
+    Deadline,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -61,11 +71,12 @@ pub(crate) struct DataReply {
     brand: u32,
     handle: u64,
     number: f64,
+    related: u64,
     data: *const c_void,
     size: usize,
     storage: *mut Storage,
 }
-const _: () = assert!(size_of::<DataReply>() == 48);
+const _: () = assert!(size_of::<DataReply>() == 56);
 
 // The views never outlive the strings. A Blob read keeps the immutable
 // backing alive directly until the one copy into V8's writable buffer.
@@ -79,6 +90,13 @@ enum Storage {
     },
 }
 impl DataReply {
+    pub(crate) fn deadline(handle: u64) -> Self {
+        Self {
+            kind: Kind::Deadline,
+            handle,
+            ..Default::default()
+        }
+    }
     pub(super) fn exception(object: super::DataObject) -> Self {
         Self {
             kind: Kind::Throw,
@@ -132,6 +150,28 @@ impl Return {
                 out.number = n;
                 Kind::Date
             }
+            Self::Json(text) => return Some(DataReply::payload(Kind::Json, Storage::Text(text))),
+            Self::Buffer(bytes) => {
+                return Some(DataReply::payload(Kind::Buffer, Storage::Bytes(bytes)));
+            }
+            Self::Cached(token, value) => {
+                let mut reply = value.lower(session, realm)?;
+                reply.related = token;
+                return Some(reply);
+            }
+            Self::Pending(ticket, signal) => {
+                out.handle = ticket;
+                out.related = signal.unwrap_or_default();
+                Kind::Deferred
+            }
+            Self::RejectReason(signal) => {
+                out.handle = signal;
+                Kind::RejectReason
+            }
+            Self::Actions(token) => {
+                out.handle = token;
+                Kind::Actions
+            }
             Self::Text(text) => return Some(DataReply::payload(Kind::Text, Storage::Text(text))),
             Self::Strings(items) => {
                 let views = items.iter().map(|s| Slice::from(s.as_str())).collect();
@@ -153,6 +193,7 @@ impl Return {
             }
             Self::Bind(value) => {
                 out.handle = session.insert(value);
+                out.related = u64::from(crate::events::attach(session, out.handle));
                 Kind::Bind
             }
             Self::Object(id) | Self::SameObject(id) => {
@@ -161,6 +202,7 @@ impl Return {
                     .classes
                     .get(session.objects.get(&id)?.interface())?;
                 out.handle = id;
+                out.related = u64::from(crate::events::attach(session, id));
                 if matches!(self, Self::SameObject(_)) {
                     Kind::SameObject
                 } else {

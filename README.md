@@ -32,9 +32,11 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 ## 当前范围
 
-`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局、页面 Fetch 和 Worker。IDL 中可见的成员可能仍为占位。
+`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。脚本根据已解析文档运行，尚未实现流式解析、完整脚本调度、完整 DOM、CSS 布局和 Worker。IDL 中可见的成员可能仍为占位。
 
-数据对象支持 `URL`、`URLSearchParams`、`Blob`、`File`、文本和 Base64 编解码，以及带 ArrayBuffer 转移的 `structuredClone()`。`Blob.text()`、`arrayBuffer()`、`bytes()` 返回 Promise。Blob URL 可创建和撤销，页面网络读取与 Streams 尚未接入。
+数据对象支持 `URL`、`URLSearchParams`、`Blob`、`File`、文本和 Base64 编解码，以及带 ArrayBuffer 转移的 `structuredClone()`。`Blob.text()`、`arrayBuffer()`、`bytes()` 返回 Promise。同一文档中，Blob URL 支持创建、读取和撤销。
+
+页面可使用 `Headers`、`Request`、`Response`、`fetch()`、异步 `XMLHttpRequest` 和 `AbortController`。它们复用 Profile 的网络和 Cookie，默认由 Rust 执行。HTTP 响应完整缓冲后才交付，支持文本、JSON、Blob 和二进制读取；暂不支持 Streams、FormData、同步 XHR 和 XML 文档解析。`page.request()` 是宿主接口，不套用脚本发起请求的 CORS 规则。详见[页面网络与取消](docs/ARCHITECTURE.md#页面网络与取消)。
 
 动态 DOM 支持普通节点创建、移动、替换、克隆和跨文档收养。`querySelectorAll()` 返回静态列表，`children`、`childNodes`、`getElementsBy*` 会跟随树和相关属性变化。示例：
 

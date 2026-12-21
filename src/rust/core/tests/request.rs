@@ -157,3 +157,94 @@ fn a_late_callback_cannot_block_close_or_store_cookies() -> Result<()> {
     assert!(session.cookie("http://local.invalid/").is_empty());
     Ok(())
 }
+
+#[test]
+fn page_fetch_checks_preflight_credentials_and_response_exposure() -> Result<()> {
+    use pyv8c_core::FetchOptions;
+    const ORIGIN: &str = "https://local.invalid";
+    let (observed, history) = mpsc::channel();
+    let session = Session::with_hooks(
+        Environment::default(),
+        None,
+        Some(Arc::new(move |req| {
+            let fields = req
+                .headers
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            observed.send((req.method.clone(), fields))?;
+            let mut reply = Response {
+                status: 200,
+                headers: vec![
+                    (
+                        "access-control-allow-origin".into(),
+                        ORIGIN.as_bytes().to_vec(),
+                    ),
+                    ("access-control-allow-credentials".into(), b"true".to_vec()),
+                ],
+                ..Default::default()
+            };
+            if req.method == "OPTIONS" {
+                if !req.url.ends_with("deny") {
+                    reply
+                        .headers
+                        .push(("access-control-allow-headers".into(), b"x-flag".to_vec()));
+                }
+            } else {
+                reply.headers.extend([
+                    (
+                        "access-control-expose-headers".into(),
+                        b"X-Visible, Set-Cookie".to_vec(),
+                    ),
+                    ("x-visible".into(), b"1".to_vec()),
+                    ("x-hidden".into(), b"2".to_vec()),
+                    ("set-cookie".into(), b"known=1; Path=/".to_vec()),
+                ]);
+            }
+            Ok(Some(reply))
+        })),
+    )?;
+    let run = |path: &str, credentials: &str| -> Result<_> {
+        let (send, receive) = mpsc::channel();
+        session.submit_fetch(
+            Request {
+                url: format!("{ORIGIN}:8443/{path}"),
+                method: "POST".into(),
+                headers: vec![("x-flag".into(), "1".into())],
+                ..Default::default()
+            },
+            FetchOptions::new(ORIGIN, "cors", credentials, "follow")?,
+            Instant::now() + Duration::from_secs(5),
+            Cancel::new(),
+            move |value| {
+                let _ = send.send(value);
+            },
+        )?;
+        receive.recv_timeout(Duration::from_secs(3))?
+    };
+    assert!(run("deny", "include").is_err());
+    let (method, fields) = history.try_recv()?;
+    assert_eq!(method, "OPTIONS");
+    assert_eq!(fields["origin"], ORIGIN);
+    assert_eq!(fields["access-control-request-headers"], "x-flag");
+    assert!(history.try_recv().is_err());
+    for (mode, cookie) in [
+        ("include", None),
+        ("same-origin", None),
+        ("include", Some("known=1")),
+    ] {
+        let result = run("ok", mode)?;
+        assert_eq!(result.kind, "cors");
+        assert_eq!(
+            result.response.headers,
+            [("x-visible".into(), b"1".to_vec())]
+        );
+        let (method, fields) = history.try_recv()?;
+        assert_eq!(method, "OPTIONS");
+        assert!(!fields.contains_key("cookie"));
+        let (method, fields) = history.try_recv()?;
+        assert_eq!(method, "POST");
+        assert_eq!(fields.get("cookie").map(String::as_str), cookie);
+    }
+    Ok(())
+}

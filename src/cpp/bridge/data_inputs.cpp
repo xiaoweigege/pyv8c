@@ -60,12 +60,15 @@ class Arguments {
   bool Root(Local<Value> value) {
     return roots_->CreateDataProperty(ctx_, roots_->Length(), value).FromMaybe(false);
   }
-  bool Text(Local<Value> input) {
+  bool Text(Local<Value> input, bool byte_string = false) {
     Local<String> s;
     if (!input->ToString(ctx_).ToLocal(&s)) return false;
     const auto n = static_cast<Id>(s->Length());
     auto& text = strings_.emplace_back(n);
     if (n) s->Write(vm_, 0, n, text.data());
+    if (byte_string) {
+      for (const auto unit : text) if (unit > 255) return Invalid(vm_, "Expected a ByteString");
+    }
     args.push_back({DataArg::Text, n, 0, text.data()});
     return true;
   }
@@ -120,7 +123,7 @@ bool Arguments::Record(const P& p, Local<Object> object) {
 bool Arguments::Choice(const P& p, Local<Value> value) {
   const P* fallback = nullptr;
   for (auto& arm : Children(p)) {
-    if (arm.kind == P::Text) fallback = &arm;
+    if (arm.kind == P::Text || arm.kind == P::ByteString) fallback = &arm;
     if (!value->IsObject()) continue;
     auto object = value.As<Object>();
     switch (arm.kind) {
@@ -153,7 +156,22 @@ bool Arguments::Choice(const P& p, Local<Value> value) {
 }
 
 bool Arguments::Convert(const P& p, Local<Value> value) {
+  if ((p.flags & P::Nullable) && p.kind == P::Native && value->IsNull()) {
+    Push(DataArg::Handle);
+    return true;
+  }
+  if (((p.flags & P::Missing) && value->IsUndefined()) ||
+      ((p.flags & P::Nullable) && value->IsNullOrUndefined())) {
+    Push(DataArg::Missing);
+    return true;
+  }
   switch (p.kind) {
+    case P::Json: {
+      Local<String> text;
+      if (!JSON::Stringify(ctx_, value).ToLocal(&text)) return false;
+      if (text->StringEquals(Key(vm_, "undefined"))) return Invalid(vm_, "Expected a JSON value");
+      return Text(text);
+    }
     case P::Dictionary: {
       if (!value->IsNullOrUndefined() && !value->IsObject()) return Invalid(vm_, "Expected a dictionary");
       for (auto& field : Children(p)) {
@@ -181,6 +199,7 @@ bool Arguments::Convert(const P& p, Local<Value> value) {
     case P::Record:
       return value->IsObject() ? Record(p, value.As<Object>()) : Invalid(vm_, "Expected a record");
     case P::Number:
+    case P::ByteString:
     case P::Text: {
       if (value->IsUndefined()) {
         if (p.reserved_field != absent) value = state_.Text(p.reserved_field);
@@ -189,13 +208,15 @@ bool Arguments::Convert(const P& p, Local<Value> value) {
           return true;
         }
       }
-      if (p.kind == P::Text) return Text(value);
+      if (p.kind != P::Number) return Text(value, p.kind == P::ByteString);
       double n;
       if (!value->NumberValue(ctx_).To(&n)) return false;
       Push(DataArg::Number, std::bit_cast<std::uint64_t>(n));
       return true;
     }
-    case P::Boolean: Push(DataArg::Boolean, value->BooleanValue(vm_)); return true;
+    case P::Boolean:
+      Push(DataArg::Boolean, value->BooleanValue(vm_));
+      return true;
     case P::ArrayBuffer:
     case P::View: {
       if (p.kind == P::View ? !value->IsArrayBufferView() : !value->IsArrayBuffer())
@@ -250,7 +271,9 @@ bool Arguments::Read(std::span<const P> params, const Info& info, LocalVector<Va
     // The root array must live outside the nested HandleScopes of JS iterators.
     if (roots_.IsEmpty() && (p.flags >> 16 || p.kind == P::Native || p.kind == P::View || p.kind == P::ArrayBuffer))
       roots_ = Array::New(vm_);
-    if (!Convert(p, info[i])) return false;
+    if (i >= static_cast<Id>(info.Length()) && (p.flags & P::ShortOverload)) {
+      Push(DataArg::Missing);
+    } else if (!Convert(p, info[i])) return false;
   }
   if (!params.empty() && params.front().kind == P::Serialize) {
     for (Id i = 0; i < roots_->Length(); ++i) {

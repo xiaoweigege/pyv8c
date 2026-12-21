@@ -1,0 +1,459 @@
+//! XMLHttpRequest actions run one at a time: an event can abort/reopen the
+//! receiver, invalidating the rest of the original delivery before reentry.
+use super::{
+    Action, Arg, Input, Inputs, Return, Session, http,
+    network::{self, Outcome, Reply, Resources},
+};
+use pyv8c_web::{
+    events,
+    http::{Headers, Request, method, resolve, token},
+};
+use std::{
+    collections::VecDeque,
+    ffi::{CStr, c_char},
+};
+
+const TYPES: &[&str] = &["", "arraybuffer", "blob", "document", "json", "text"];
+pub(super) fn signature(key: &str, action: Action) -> Option<Inputs> {
+    use Action::*;
+    use Input::*;
+    const CREDENTIAL: Input = Optional(&Nullable(&Text), Some("null"));
+    const BODY: Input = Union(&[
+        Native("Document"),
+        Union(&[
+            Native("Blob"),
+            Union(&[Buffer, View]),
+            Native("FormData"),
+            Native("URLSearchParams"),
+            Text,
+        ]),
+    ]);
+    Some(match (key, action) {
+        ("constructor", Construct)
+        | ("abort" | "getAllResponseHeaders", Method)
+        | (
+            "readyState" | "response" | "responseText" | "responseType" | "responseURL" | "status"
+            | "statusText" | "timeout" | "withCredentials",
+            Get,
+        ) => &[],
+        ("open", Method) => &[ByteString, Text, Overload(&Boolean), CREDENTIAL, CREDENTIAL],
+        ("send", Method) => &[Optional(&Nullable(&BODY), Some("null"))],
+        ("setRequestHeader", Method) => &[ByteString, ByteString],
+        ("getResponseHeader", Method) => &[ByteString],
+        ("responseType", Set) => &[Enum("XMLHttpRequestResponseType", TYPES)],
+        ("withCredentials", Set) => &[Boolean],
+        ("timeout", Set) => &[Unsigned],
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Client {
+    epoch: u64,
+    state: u8,
+    ticket: Option<u64>,
+    request: Option<Request>,
+    reply: Option<Reply>,
+    timeout: u32,
+    credentials: bool,
+    kind: &'static str,
+    cached_blob: Option<u64>,
+}
+impl Client {
+    pub(super) fn interrupt(&mut self) {
+        if self.ticket.take().is_some() {
+            self.clear();
+        }
+    }
+    fn clear(&mut self) {
+        self.state = 0;
+        self.reply = None;
+        self.request = None;
+        self.cached_blob = None;
+    }
+    fn busy(&self) -> bool {
+        self.ticket.is_some() || matches!(self.state, 2 | 3)
+    }
+    fn response(&mut self, s: &mut Session, key: &str) -> Return {
+        if key == "responseText" && !matches!(self.kind, "" | "text") {
+            return invalid();
+        }
+        if matches!(self.kind, "" | "text") {
+            let bytes = self
+                .reply
+                .as_ref()
+                .filter(|_| self.state >= 3)
+                .map_or(&[][..], |r| r.body.as_slice());
+            return text(&String::from_utf8_lossy(
+                bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
+            ));
+        }
+        let Some(reply) = self.reply.as_ref().filter(|_| self.state == 4) else {
+            return Return::Null;
+        };
+        let result = match self.kind {
+            "arraybuffer" => Return::Buffer(reply.body.clone()),
+            "json" => {
+                let bytes = reply
+                    .body
+                    .strip_prefix(&[0xef, 0xbb, 0xbf])
+                    .unwrap_or(&reply.body);
+                let decoded = String::from_utf8_lossy(bytes);
+                if serde_json::from_str::<serde::de::IgnoredAny>(&decoded).is_err() {
+                    return Return::Null;
+                }
+                // Chrome materializes a fresh JSON result on each read.
+                return Return::Json(decoded.encode_utf16().collect());
+            }
+            "blob" => {
+                let id = *self.cached_blob.get_or_insert_with(|| {
+                    let headers = Headers::network(reply.headers.clone());
+                    let mime = headers.get("content-type").unwrap_or("text/xml");
+                    s.insert(pyv8c_web::http::blob(&reply.body, mime).into_object())
+                });
+                return Return::SameObject(id);
+            }
+            _ => return Return::Null,
+        };
+        Return::Cached(self.epoch, Box::new(result))
+    }
+}
+
+pub(crate) fn progress(s: &Session, id: u64) -> Option<(u64, Option<u64>)> {
+    let c = s
+        .timelines
+        .values()
+        .find_map(|t| t.resources.clients.get(&id))?;
+    let Some(reply) = &c.reply else {
+        return Some((0, None));
+    };
+    let loaded = if c.state >= 3 {
+        reply.body.len() as u64
+    } else {
+        0
+    };
+    let total = reply
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
+        .filter(|&n| n > 0);
+    Some((loaded, total))
+}
+fn invalid() -> Return {
+    Return::Exception("InvalidStateError", "Invalid request state")
+}
+fn text(v: &str) -> Return {
+    Return::Text(v.encode_utf16().collect())
+}
+fn resources(s: &mut Session, realm: u32) -> Option<&mut Resources> {
+    Some(&mut s.timelines.get_mut(&realm)?.resources)
+}
+
+pub(super) fn execute(
+    s: &mut Session,
+    key: &str,
+    action: Action,
+    id: u64,
+    realm: u32,
+    args: &[Arg<'_>],
+) -> Option<Return> {
+    if action == Action::Construct {
+        return Some(Return::Bind(events::target_for("XMLHttpRequest")));
+    }
+    let mut client = resources(s, realm)?.clients.remove(&id).unwrap_or_default();
+    let result = operate(s, realm, id, &mut client, key, args);
+    resources(s, realm)?.clients.insert(id, client);
+    result
+}
+
+fn operate(
+    s: &mut Session,
+    realm: u32,
+    id: u64,
+    c: &mut Client,
+    key: &str,
+    args: &[Arg<'_>],
+) -> Option<Return> {
+    let mut steps = VecDeque::new();
+    match (key, args) {
+        ("open", [Arg::Text(raw), Arg::Text(url), async_mode, user, password]) => {
+            let raw = String::from_utf16_lossy(raw);
+            if !token(&raw) {
+                return Some(Return::Exception("SyntaxError", "Invalid HTTP method"));
+            }
+            let Ok(method) = method(&raw) else {
+                return Some(Return::Exception("SecurityError", "Forbidden HTTP method"));
+            };
+            let base = s
+                .timelines
+                .get(&realm)?
+                .window
+                .and_then(|(_, doc)| s.services.document_url(doc));
+            let Ok(mut url) = resolve(&String::from_utf16_lossy(url), base) else {
+                return Some(Return::Exception("SyntaxError", "Invalid URL"));
+            };
+            if matches!(async_mode, Arg::Boolean(false))
+                || !matches!((user, password), (Arg::Missing, Arg::Missing))
+            {
+                return Some(Return::Exception(
+                    "NotSupportedError",
+                    "Synchronous requests and URL credentials are not supported",
+                ));
+            }
+            url.set_fragment(None);
+            let mut request = Request::new(url.into());
+            request.method = method;
+            if let Some(ticket) = c.ticket.take() {
+                resources(s, realm)?.cancel(ticket);
+                steps.push_back(Step::Release(ticket));
+            }
+            if c.state != 1 {
+                steps.push_back(Step::State(1));
+            }
+            c.epoch = s.allocate_id();
+            c.state = 1;
+            c.request = Some(request);
+            c.reply = None;
+            c.cached_blob = None;
+        }
+        ("setRequestHeader", [Arg::Text(key), Arg::Text(value)]) => {
+            if c.busy() || c.state != 1 {
+                return Some(invalid());
+            }
+            if let Err(message) = c.request.as_mut()?.headers.append(
+                &String::from_utf16_lossy(key),
+                &String::from_utf16_lossy(value),
+            ) {
+                return Some(Return::Exception("SyntaxError", message));
+            }
+        }
+        ("send", [input]) => {
+            if c.busy() || c.state != 1 {
+                return Some(invalid());
+            }
+            let mut request = c.request.as_ref()?.clone();
+            if c.credentials {
+                request.credentials = "include";
+            }
+            if !matches!(request.method.as_str(), "GET" | "HEAD") {
+                match http::body(s, input) {
+                    Ok(Some(body)) => {
+                        if let Err(e) = http::infer_type(s, &mut request.headers, &body, input) {
+                            return Some(e);
+                        }
+                        request.body = Some(body);
+                    }
+                    Err(e) => return Some(e),
+                    _ => {}
+                }
+            }
+            let ticket = network::send(s, realm, id, request, c.timeout)?;
+            c.request = None;
+            c.ticket = Some(ticket);
+            steps.extend([Step::Retain(ticket), Step::Event(c"loadstart")]);
+        }
+        ("abort", []) => {
+            let active = c.busy();
+            if let Some(ticket) = c.ticket.take() {
+                resources(s, realm)?.cancel(ticket);
+                steps.push_back(Step::Release(ticket));
+            }
+            c.epoch = s.allocate_id();
+            if active {
+                c.reply = None;
+                steps.extend([
+                    Step::State(4),
+                    Step::Event(c"abort"),
+                    Step::Event(c"loadend"),
+                    Step::Reset,
+                ]);
+            } else if c.state == 4 {
+                c.clear();
+            }
+        }
+        ("readyState", []) => return Some(Return::Number(c.state.into())),
+        ("responseType", []) => return Some(text(c.kind)),
+        ("responseType", [Arg::Enum(index)]) => {
+            if c.state >= 3 {
+                return Some(invalid());
+            }
+            c.kind = *TYPES.get(*index as usize)?;
+        }
+        ("timeout", []) => return Some(Return::Number(c.timeout.into())),
+        ("timeout", [Arg::Number(value)]) => {
+            c.timeout = (value.trunc() % 4294967296.0) as i64 as u32
+        }
+        ("withCredentials", []) => return Some(Return::Boolean(c.credentials)),
+        ("withCredentials", [Arg::Boolean(value)]) => {
+            if c.busy() || c.state > 1 {
+                return Some(invalid());
+            }
+            c.credentials = *value;
+        }
+        ("response" | "responseText", []) => return Some(c.response(s, key)),
+        ("status", []) => {
+            return Some(Return::Number(
+                c.reply.as_ref().map_or(0, |r| r.status).into(),
+            ));
+        }
+        ("responseURL", []) => return Some(text(c.reply.as_ref().map_or("", |r| &r.url))),
+        ("statusText", []) => return Some(text(c.reply.as_ref().map_or("", |r| &r.status_text))),
+        ("getResponseHeader", [Arg::Text(name)]) => {
+            let name = String::from_utf16_lossy(name);
+            let headers = c
+                .reply
+                .as_ref()
+                .map(|r| Headers::network(r.headers.clone()));
+            return Some(
+                headers
+                    .as_ref()
+                    .and_then(|h| h.get(&name))
+                    .map_or(Return::Null, text),
+            );
+        }
+        ("getAllResponseHeaders", []) => {
+            let Some(reply) = &c.reply else {
+                return Some(text(""));
+            };
+            let mut result = String::new();
+            for (name, value) in Headers::network(reply.headers.clone()).entries() {
+                result.push_str(name);
+                result.push_str(": ");
+                result.push_str(value);
+                result.push_str("\r\n");
+            }
+            return Some(text(&result));
+        }
+        _ => return None,
+    }
+    dispatch(s, realm, id, c.epoch, steps)
+}
+
+enum Step {
+    Retain(u64),
+    Release(u64),
+    State(u8),
+    Event(&'static CStr),
+    Reset,
+}
+pub(super) struct Dispatch {
+    target: u64,
+    epoch: u64,
+    steps: VecDeque<Step>,
+}
+fn dispatch(
+    s: &mut Session,
+    realm: u32,
+    target: u64,
+    epoch: u64,
+    steps: VecDeque<Step>,
+) -> Option<Return> {
+    if steps.is_empty() {
+        return Some(Return::Undefined);
+    }
+    let id = s.allocate_id();
+    resources(s, realm)?.actions.insert(
+        id,
+        Dispatch {
+            target,
+            epoch,
+            steps,
+        },
+    );
+    Some(Return::Actions(id))
+}
+
+pub(super) fn complete(
+    s: &mut Session,
+    realm: u32,
+    target: u64,
+    ticket: u64,
+    outcome: Outcome,
+) -> Option<Return> {
+    let c = resources(s, realm)?.clients.get_mut(&target)?;
+    if c.ticket.take() != Some(ticket) {
+        return None;
+    }
+    let mut steps = VecDeque::from([Step::Release(ticket)]);
+    let event = match outcome {
+        Ok(reply) => {
+            steps.push_back(Step::State(2));
+            if !reply.body.is_empty() {
+                steps.extend([Step::State(3), Step::Event(c"progress")]);
+            }
+            c.reply = Some(reply);
+            c"load"
+        }
+        Err(network::Failure::Timeout) => c"timeout",
+        Err(_) => c"error",
+    };
+    steps.extend([Step::State(4), Step::Event(event), Step::Event(c"loadend")]);
+    let epoch = c.epoch;
+    dispatch(s, realm, target, epoch, steps)
+}
+
+#[derive(Default)]
+#[repr(u32)]
+enum Kind {
+    #[default]
+    Done,
+    Retain,
+    Release,
+    Dispatch,
+}
+#[derive(Default)]
+#[repr(C)]
+struct EngineAction {
+    kind: Kind,
+    target: u64,
+    ticket: u64,
+    name: *const c_char,
+}
+const _: () = assert!(size_of::<EngineAction>() == 32);
+
+#[unsafe(no_mangle)]
+extern "C" fn bindings_next_action(
+    s: &mut Session,
+    realm: u32,
+    sequence: u64,
+    out: *mut EngineAction,
+) -> bool {
+    crate::reply(out, || {
+        let resources = resources(s, realm)?;
+        let mut next = EngineAction::default();
+        let Some(dispatch) = resources.actions.get_mut(&sequence) else {
+            return Some(next);
+        };
+        let c = resources.clients.get_mut(&dispatch.target)?;
+        if dispatch.epoch == c.epoch
+            && let Some(step) = dispatch.steps.pop_front()
+        {
+            next.target = dispatch.target;
+            match step {
+                Step::Retain(ticket) => {
+                    next.kind = Kind::Retain;
+                    next.ticket = ticket;
+                }
+                Step::Release(ticket) => {
+                    next.kind = Kind::Release;
+                    next.ticket = ticket;
+                }
+                Step::Event(name) => {
+                    next.kind = Kind::Dispatch;
+                    next.name = name.as_ptr();
+                }
+                Step::State(state) => {
+                    c.state = state;
+                    next.kind = Kind::Dispatch;
+                    next.name = c"readystatechange".as_ptr();
+                }
+                Step::Reset => c.clear(),
+            }
+        }
+        if matches!(next.kind, Kind::Done) || dispatch.steps.is_empty() {
+            resources.actions.remove(&sequence);
+        }
+        Some(next)
+    })
+}

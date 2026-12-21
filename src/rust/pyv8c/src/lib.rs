@@ -199,12 +199,13 @@ fn operation_error(error: Error) -> PyErr {
 #[pymethods]
 impl NativePage {
     #[new]
-    #[pyo3(signature=(idl,environment,entries,trace=None))]
+    #[pyo3(signature=(idl,environment,entries,network,trace=None))]
     fn new(
         py: Python<'_>,
         idl: &FrozenIdl,
         environment: String,
         entries: Vec<Input>,
+        network: Option<&Bound<'_, PyAny>>,
         trace: Option<String>,
     ) -> PyResult<Self> {
         guard()?;
@@ -215,7 +216,19 @@ impl NativePage {
             .map(process_override)
             .collect::<PyResult<Vec<_>>>()?;
         let bytes = idl.0.bytes();
-        py.detach(move || Owner::start(bytes, environment, overrides, trace))
+        #[cfg(feature = "navigation")]
+        let network = network
+            .ok_or_else(|| NativeError::new_err("Profile network is required"))?
+            .extract::<PyRef<'_, navigation::Network>>()?
+            .session();
+        #[cfg(feature = "navigation")]
+        let network = Some(network);
+        #[cfg(not(feature = "navigation"))]
+        let network = match network {
+            None => None,
+            Some(_) => return Err(NativeError::new_err("Network support was not built")),
+        };
+        py.detach(move || Owner::start(bytes, environment, overrides, trace, network))
             .map(|owner| Self(Some(owner)))
             .map_err(NativeError::new_err)
     }
@@ -260,17 +273,10 @@ impl NativePage {
             .map_err(operation_error)
     }
     #[cfg(feature = "navigation")]
-    fn goto(
-        &self,
-        py: Python<'_>,
-        network: &navigation::Network,
-        url: String,
-        timeout: f64,
-    ) -> PyResult<String> {
+    fn goto(&self, py: Python<'_>, url: String, timeout: f64) -> PyResult<String> {
         let end = deadline(timeout)?;
         guard()?;
-        let net = network.session();
-        py.detach(|| self.owner().goto(&net, &url, end))
+        py.detach(|| self.owner().goto(&url, end))
             .map_err(operation_error)
     }
     fn diagnostics(&self, py: Python<'_>, reset: bool) -> PyResult<String> {
@@ -296,17 +302,11 @@ impl NativePage {
             .map_err(NativeError::new_err)
     }
     #[cfg(feature = "navigation")]
-    fn submit_navigation(
-        &self,
-        py: Python<'_>,
-        network: &navigation::Network,
-        url: String,
-        timeout: f64,
-    ) -> PyResult<Pending> {
+    fn submit_navigation(&self, py: Python<'_>, url: String, timeout: f64) -> PyResult<Pending> {
         guard()?;
         let end = deadline(timeout)?;
         let op = py
-            .detach(|| self.owner().submit_navigation(&network.session(), url, end))
+            .detach(|| self.owner().submit_navigation(url, end))
             .map_err(operation_error)?;
         Ok(Pending(Kind::Script(op)))
     }
@@ -319,14 +319,13 @@ impl NativePage {
     fn request(
         &self,
         py: Python<'_>,
-        network: &navigation::Network,
         request: navigation::Input,
         timeout: f64,
     ) -> PyResult<navigation::Output> {
         guard()?;
         let end = deadline(timeout)?;
         let request = navigation::input(request);
-        py.detach(|| self.owner().request(&network.session(), request, end))
+        py.detach(|| self.owner().request(request, end))
             .map(navigation::output)
             .map_err(operation_error)
     }
@@ -334,7 +333,6 @@ impl NativePage {
     fn submit_request(
         &self,
         py: Python<'_>,
-        network: &navigation::Network,
         request: navigation::Input,
         timeout: f64,
     ) -> PyResult<Pending> {
@@ -342,10 +340,7 @@ impl NativePage {
         let end = deadline(timeout)?;
         let request = navigation::input(request);
         let op = py
-            .detach(|| {
-                self.owner()
-                    .submit_request(&network.session(), request, end)
-            })
+            .detach(|| self.owner().submit_request(request, end))
             .map_err(operation_error)?;
         Ok(Pending(Kind::Request(op)))
     }

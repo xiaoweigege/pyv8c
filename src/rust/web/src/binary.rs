@@ -90,6 +90,15 @@ impl BlobBuilder {
 }
 
 impl Blob {
+    /// Adopt an owned byte snapshot (e.g. a completed response) without a copy.
+    pub fn from_bytes(data: Vec<u8>, mime: &str) -> Self {
+        BlobBuilder {
+            data,
+            native_endings: false,
+        }
+        .finish(&mime.encode_utf16().collect::<Vec<_>>(), None)
+    }
+
     pub fn get(object: &Object) -> Option<&Self> {
         object.data.downcast_ref()
     }

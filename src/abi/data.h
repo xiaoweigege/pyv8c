@@ -25,26 +25,35 @@ struct Iteration {
 struct DataReply {
   enum Kind : Id {
     Undefined, Null, Boolean, Number, Text, Strings, Bind, Object, SameObject,
-    TypeError, RangeError, Throw, Iterator, ForEach, Bytes, Encoded, Date, Deferred, Buffer
+    TypeError, RangeError, Throw, Iterator, ForEach, Bytes, Encoded, Date, Deferred, Buffer,
+    Json, RejectReason, Actions, Deadline
   } kind;
   Id brand;
   std::uint64_t handle;
   double number;
+  std::uint64_t related;  // Related wrapper, resolver root or value cache token by kind.
   const void* data;
   std::size_t size;
   void* storage;
 };
-static_assert(sizeof(DataArg) == 24 && sizeof(DataObject) == 16 && sizeof(DataReply) == 48);
+static_assert(sizeof(DataArg) == 24 && sizeof(DataObject) == 16 && sizeof(DataReply) == 56);
 static_assert(sizeof(Slice) == 16 && sizeof(Iteration) == 40);
+struct EngineAction {
+  enum Kind : Id { Done, Retain, Release, Dispatch } kind;
+  std::uint64_t target, ticket;
+  const char* name;
+};
+static_assert(sizeof(EngineAction) == 32);
 enum class CloneStage : Id { Prepare, Serialized, Shared, Wasm, Failed };
 enum TransferFact : Id { Duplicate = 1, Other = 2, Detached = 4, NotDetachable = 8 };
 extern "C" {
 bool bindings_data(Session*, Id slot, Id realm, std::uint64_t receiver, const DataArg*, std::size_t, DataReply*) noexcept;
-void bindings_cancel_reads(Session*, Id realm) noexcept;
+bool bindings_next_action(Session*, Id realm, std::uint64_t sequence, EngineAction*) noexcept;
+void bindings_cancel_deliveries(Session*, Id realm) noexcept;
 void bindings_data_drop(void*) noexcept;
 bool bindings_clone_object(Session*, std::uint64_t, DataObject*) noexcept;
 bool bindings_clone_step(Session*, CloneStage, Id facts, const char* reason, std::size_t length, DataReply*) noexcept;
 bool bindings_next(Session*, std::uint64_t source, std::uint64_t cursor, Iteration*) noexcept;
-void bindings_discard_read(Session*, Id realm, std::uint64_t ticket) noexcept;
+void bindings_discard_delivery(Session*, Id realm, std::uint64_t ticket) noexcept;
 }
 }  // namespace pyv8c::bridge

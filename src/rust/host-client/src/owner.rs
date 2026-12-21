@@ -1,14 +1,18 @@
 //! One page owner. The active interrupt is published and retired under the
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
+mod resources;
+
 use crate::{
     Override,
-    engine::{Interrupt, Session, TaskError},
+    engine::{Interrupt, Session, TaskError, TaskWait},
     in_callback,
     operation::{Operation, Slot},
     platform::{Clock, Watch},
 };
 #[cfg(feature = "navigation")]
 use pyv8c_core::{Cancel, Document, Request, Response, Session as Network};
+#[cfg(not(feature = "navigation"))]
+type Network = std::convert::Infallible;
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -27,6 +31,11 @@ pub enum Error {
 }
 type Reply = Result<String, Error>;
 type Shared = Arc<Mutex<State>>;
+enum Message {
+    Job(Job),
+    #[cfg(feature = "navigation")]
+    Resource(resources::Delivery),
+}
 struct Job {
     id: u64,
     work: Work,
@@ -72,7 +81,7 @@ impl RequestTicket {
 }
 #[derive(Default)]
 pub(crate) struct State {
-    pending: Option<mpsc::Sender<Job>>,
+    pending: Option<mpsc::Sender<Message>>,
     active: Option<(u64, Interrupt)>,
     next: u64,
     jobs: HashMap<u64, Waiting>,
@@ -83,6 +92,8 @@ pub(crate) struct State {
     requests: HashMap<u64, RequestTicket>,
     #[cfg(feature = "navigation")]
     generation: u64,
+    #[cfg(feature = "navigation")]
+    resources: HashMap<u64, Cancel>,
 }
 impl State {
     #[cfg(feature = "navigation")]
@@ -92,6 +103,7 @@ impl State {
         let mut state = shared.lock().unwrap();
         state.generation += 1;
         let generation = state.generation;
+        state.retire_resources();
         let stale = std::mem::take(&mut state.requests);
         drop(state);
         RequestTicket::retire(stale, Error::StaleDocument);
@@ -185,7 +197,10 @@ impl State {
         }
         let jobs = std::mem::take(&mut state.jobs);
         #[cfg(feature = "navigation")]
-        let requests = std::mem::take(&mut state.requests);
+        let requests = {
+            state.retire_resources();
+            std::mem::take(&mut state.requests)
+        };
         drop(state);
         #[cfg(feature = "navigation")]
         RequestTicket::retire(requests, Error::Closed);
@@ -198,15 +213,24 @@ impl State {
 // Engine tasks are local to this thread. New host work and shutdown wake the
 // existing channel; no helper thread posts engine jobs or stale wakeups.
 fn next_job(
-    receive: &mpsc::Receiver<Job>,
+    receive: &mpsc::Receiver<Message>,
     session: &Session,
     shared: &Shared,
     clock: &Clock,
-) -> Option<Job> {
+    network: Option<&Network>,
+) -> Option<Message> {
     let mut ran_task = false;
     loop {
-        let Some(delay) = session.task_wait() else {
-            return receive.recv().ok();
+        let delay = match session.task_wait() {
+            TaskWait::Idle => return receive.recv().ok(),
+            TaskWait::Resources => {
+                if !resources::drain(session, shared, network) {
+                    State::stop(shared);
+                    return None;
+                }
+                continue;
+            }
+            TaskWait::Deadline(delay) => delay,
         };
         if !delay.is_zero() {
             match receive.recv_timeout(delay) {
@@ -278,6 +302,8 @@ impl Drop for Finished {
 
 pub struct Owner {
     state: Shared,
+    #[cfg(feature = "navigation")]
+    network: Network,
     thread: Mutex<Result<Option<JoinHandle<()>>, String>>,
     stopped: Arc<Slot<()>>,
     clock: Clock,
@@ -288,15 +314,18 @@ impl Owner {
         environment: Option<CString>,
         overrides: Vec<Override>,
         trace: Option<String>,
+        network: Option<Network>,
     ) -> Result<Self, String> {
         if in_callback() {
             return Err("Cannot start a page from an owner callback".into());
         }
+        #[cfg(feature = "navigation")]
+        let profile = network.clone().ok_or("Missing Profile network")?;
         let clock = Clock::get()?;
         let task_clock = clock.clone();
         let stopped = Slot::new();
         let signal = stopped.clone();
-        let (send, receive) = mpsc::channel::<Job>();
+        let (send, receive) = mpsc::channel::<Message>();
         let state = Arc::new(Mutex::new(State {
             pending: Some(send),
             #[cfg(feature = "navigation")]
@@ -336,7 +365,20 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = next_job(&receive, &session, &shared, &task_clock) {
+                while let Some(message) =
+                    next_job(&receive, &session, &shared, &task_clock, network.as_ref())
+                {
+                    let job = match message {
+                        Message::Job(job) => job,
+                        #[cfg(feature = "navigation")]
+                        Message::Resource(delivery) => {
+                            if !delivery.finish(&session, &shared) {
+                                State::stop(&shared);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     let trace_waiter = {
                         let mut state = shared.lock().unwrap();
                         if state.pending.is_none() {
@@ -436,6 +478,8 @@ impl Owner {
             .map_err(|e| e.to_string())?;
         let owner = Self {
             state,
+            #[cfg(feature = "navigation")]
+            network: profile,
             thread: Mutex::new(Ok(Some(thread))),
             clock,
             stopped,
@@ -484,18 +528,12 @@ impl Owner {
             .map_err(|_| Error::Failed("Invalid document generation".to_owned()))
     }
     #[cfg(feature = "navigation")]
-    pub fn request(
-        &self,
-        net: &Network,
-        request: Request,
-        deadline: Instant,
-    ) -> Result<Response, Error> {
-        self.submit_request(net, request, deadline)?.result(None)
+    pub fn request(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
+        self.submit_request(request, deadline)?.result(None)
     }
     #[cfg(feature = "navigation")]
     pub fn submit_request(
         &self,
-        net: &Network,
         request: Request,
         deadline: Instant,
     ) -> Result<Operation<Response>, Error> {
@@ -515,15 +553,17 @@ impl Owner {
             id
         };
         let weak = Arc::downgrade(&self.state);
-        let result = net.submit(request, deadline, cancel, move |result| {
-            let Some(shared) = weak.upgrade() else {
-                return;
-            };
-            let pending = shared.lock().unwrap().requests.remove(&id);
-            if let Some(ticket) = pending {
-                ticket.finish(result.map_err(|e| Error::Failed(e.to_string())));
-            }
-        });
+        let result = self
+            .network
+            .submit(request, deadline, cancel, move |result| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let pending = shared.lock().unwrap().requests.remove(&id);
+                if let Some(ticket) = pending {
+                    ticket.finish(result.map_err(|e| Error::Failed(e.to_string())));
+                }
+            });
         if let Err(error) = result {
             State::abort(&self.state, id, Error::Failed(error.to_string()));
         }
@@ -534,17 +574,12 @@ impl Owner {
         })
     }
     #[cfg(feature = "navigation")]
-    pub fn goto(&self, net: &Network, url: &str, deadline: Instant) -> Reply {
-        self.submit_navigation(net, url.to_owned(), deadline)?
+    pub fn goto(&self, url: &str, deadline: Instant) -> Reply {
+        self.submit_navigation(url.to_owned(), deadline)?
             .result(None)
     }
     #[cfg(feature = "navigation")]
-    pub fn submit_navigation(
-        &self,
-        net: &Network,
-        url: String,
-        deadline: Instant,
-    ) -> Result<Operation, Error> {
+    pub fn submit_navigation(&self, url: String, deadline: Instant) -> Result<Operation, Error> {
         let started = Instant::now();
         let cancel = Cancel::new();
         let mut state = self.state.lock().unwrap();
@@ -560,7 +595,7 @@ impl Owner {
         // and their completion notifications remain on the owning thread.
         let weak = Arc::downgrade(&self.state);
         let token = cancel.clone();
-        let submission = Document::submit(net, url, deadline, cancel, move |result| {
+        let submission = Document::submit(&self.network, url, deadline, cancel, move |result| {
             let Some(shared) = weak.upgrade() else {
                 return;
             };
@@ -580,7 +615,7 @@ impl Owner {
                     if state
                         .pending
                         .as_ref()
-                        .is_some_and(|send| send.send(job).is_ok())
+                        .is_some_and(|send| send.send(Message::Job(job)).is_ok())
                     {
                         return;
                     }
@@ -625,7 +660,7 @@ impl Owner {
         let sent = state
             .pending
             .as_ref()
-            .is_some_and(|send| send.send(job).is_ok());
+            .is_some_and(|send| send.send(Message::Job(job)).is_ok());
         drop(state);
         if !sent {
             op.cancel();

@@ -43,7 +43,7 @@ struct Member {
 };
 enum class ShapeIn : std::uint16_t {
   Empty, TextOptions, CallbackOptions, Wrapped, Function, Timer, TimerId, RealmFunction,
-  NodeOptions, Flag
+  NodeOptions, Flag, Handler, Value, NativeSequence, Scalar
 };
 struct Slot {
   Id owner, member;
@@ -59,9 +59,9 @@ struct Parameter {
   enum Kind : Id {
     Text, Boolean, Node, NodeOrText, Index, NullToEmpty,
     Number, Sequence, Record, Dictionary, Union, Enumeration, ArrayBuffer, View, Native,
-    WriteBack, Callable, Serialize, Object, AnyNull
+    WriteBack, Callable, Serialize, Object, AnyNull, Json, ByteString
   } kind;
-  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16 };
+  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16, Missing = 32, ShortOverload = 64 };
   Id flags;
   Id name, reserved_field;
 };

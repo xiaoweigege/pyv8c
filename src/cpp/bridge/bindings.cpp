@@ -18,6 +18,7 @@ std::string_view Bindings::Diagnostics(bool reset) {
   return {bytes, size};
 }
 Bindings::~Bindings() = default;
+bridge::Session* Bindings::session() const noexcept { return state_->session; }
 Realm::Installer Bindings::installer(std::uint64_t elapsed_ns) {
   return [this, elapsed_ns](v8::Isolate* vm, v8::MicrotaskQueue* queue) {
     if (vm != state_->vm) throw std::logic_error("binding plan belongs to another isolate");
@@ -43,7 +44,7 @@ State& Current(v8::Local<v8::Context> ctx) {
 
 void ResetDelivery(v8::Local<v8::Context> ctx) noexcept {
   auto& state = Current(ctx);
-  bindings_cancel_reads(state.session, state.RealmId(ctx));
+  bindings_cancel_deliveries(state.session, state.RealmId(ctx));
   ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
   ResetObservers(state, ctx, false);
 }
@@ -60,7 +61,7 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 9 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 10 || view.size != sizeof(View) || view.window >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }

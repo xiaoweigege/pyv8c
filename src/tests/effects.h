@@ -134,7 +134,7 @@ inline void TestTimers(pyv8c::Agent& agent, pyv8c::Bindings& bindings, pyv8c::Re
 
 inline void TestGc(pyv8c::Realm& realm, pyv8c::Bindings& bindings, v8::Isolate* vm) {
   v8::Isolate::Scope entered(vm);
-  v8::Global<v8::Object> weak;
+  v8::Global<v8::Object> weak, dependent, detached;
   {
     v8::HandleScope handles(vm);
     auto ctx = realm.context();
@@ -152,6 +152,27 @@ inline void TestGc(pyv8c::Realm& realm, pyv8c::Bindings& bindings, v8::Isolate* 
         !target->IsObject()) throw std::runtime_error("unable to create listener cycle");
     weak.Reset(vm, target.As<v8::Object>());
     weak.SetWeak();
+    // Composite signals have no strong native roots. A live subscription
+    // must keep its wrapper reachable only until cancellation or removal.
+    auto signals = v8::String::NewFromUtf8Literal(vm, R"JS((() => {
+      globalThis.sourceController = new AbortController();
+      globalThis.compositeReason = null;
+      const a = AbortSignal.any([sourceController.signal]);
+      const b = AbortSignal.any([sourceController.signal]);
+      a.addEventListener('abort', e => { compositeReason = e.target.reason; });
+      b.onabort = () => { throw Error('detached observer'); };
+      b.onabort = null;
+      return [a, b];
+    })())JS");
+    v8::Local<v8::Value> pair, a, b;
+    if (!v8::Script::Compile(ctx, signals).ToLocal(&script) || !script->Run(ctx).ToLocal(&pair) ||
+        !pair->IsArray() || !pair.As<v8::Array>()->Get(ctx, 0).ToLocal(&a) ||
+        !pair.As<v8::Array>()->Get(ctx, 1).ToLocal(&b) || !a->IsObject() || !b->IsObject())
+      throw std::runtime_error("unable to create signal lifetime probes");
+    dependent.Reset(vm, a.As<v8::Object>());
+    detached.Reset(vm, b.As<v8::Object>());
+    dependent.SetWeak();
+    detached.SetWeak();
     auto stop = [](const v8::FunctionCallbackInfo<v8::Value>& info) { info.GetIsolate()->TerminateExecution(); };
     v8::Local<v8::Function> interrupt;
     if (!v8::Function::New(ctx, stop).ToLocal(&interrupt) ||
@@ -160,6 +181,12 @@ inline void TestGc(pyv8c::Realm& realm, pyv8c::Bindings& bindings, v8::Isolate* 
   }
   vm->LowMemoryNotification();
   if (!weak.IsEmpty()) throw std::runtime_error("listener cycle has a native strong root");
+  if (dependent.IsEmpty() || !detached.IsEmpty()) throw std::runtime_error("invalid signal lifetime");
+  auto cancelled = realm.Evaluate("sourceController.abort(42); compositeReason");
+  if (cancelled.status != pyv8c::Result::Ok || cancelled.text != "42")
+    throw std::runtime_error("missing dependent notification after collection");
+  vm->LowMemoryNotification();
+  if (!dependent.IsEmpty()) throw std::runtime_error("source retained settled dependent signal");
   auto result = realm.Evaluate(R"JS(
     const interruptedTarget = new EventTarget(), interruptedEvent = new Event('stop');
     let followingCalls = 0;

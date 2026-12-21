@@ -27,6 +27,8 @@ pub(crate) enum Conversion {
     Serialize,
     Object,
     AnyNull,
+    Json,
+    ByteString,
 }
 
 #[repr(C)]
@@ -38,7 +40,7 @@ pub(crate) struct Parameter {
 }
 const _: () = assert!(size_of::<Parameter>() == 16);
 pub(super) const OPTIONAL: u32 = 1;
-const NULLABLE: u32 = 2;
+pub(super) const NULLABLE: u32 = 2;
 const VARIADIC: u32 = 4;
 const SKIP_NULL: u32 = 8;
 impl Parameter {

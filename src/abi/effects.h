@@ -7,6 +7,8 @@ struct EffectArgs {
   const std::uint16_t* text;
   std::size_t length;
   Id bits, present;
+  const std::uint64_t* values;  // Borrowed native IDs or IEEE-754 number bits after conversion.
+  std::size_t count;
 };
 struct Effect {
   enum Kind : Id {
@@ -29,21 +31,38 @@ struct Effect {
     Observer,
     Watch,
     Disconnect,
-    Take
+    Take,
+    Handler,
+    SetHandler,
+    Commands,
+    ThrowValue,
+    Number
   } kind;
-  bool release, checkpoint;
+  bool release, checkpoint, handler, refresh;
   std::uint64_t value;
   // Synchronous borrow. Text: UTF-16; Take/Sequence/observer Invoke: wrapper IDs;
   // Disconnect: ObserverRelease. Consume before calling JS or Rust again.
   const void* data;
   std::size_t length;
+  std::uint64_t related;
 };
+// Ordered V8 actions. Copy the borrowed array before calling back into Rust.
+struct EffectCommand {
+  enum Op : Id {
+    Create, Link, Unlink, StoreArgument, StoreObject, CopyValue,
+    Release, Reject, Dispatch, Hold, Subscribe, Unsubscribe
+  } op;
+  Id brand;
+  std::uint64_t object, value;
+  const char* name;  // Static string, only for Dispatch.
+};
+static_assert(sizeof(EffectCommand) == 32 && offsetof(EffectCommand, object) == 8);
 struct ObserverRelease {
   std::uint64_t observer, target;
   enum Kind : Id { Records, Target, Callback } kind;
 };
 static_assert(sizeof(ObserverRelease) == 24 && offsetof(Effect, value) == 8);
-static_assert(sizeof(EffectArgs) == 48 && sizeof(Effect) == 32);
+static_assert(sizeof(EffectArgs) == 64 && sizeof(Effect) == 40);
 struct DataReply;
 struct Task {
   Id timer;
@@ -65,6 +84,9 @@ bool bindings_observer_deliver(Session*, std::uint64_t observer, Effect*) noexce
 bool bindings_observer_reset(Session*, Id realm, bool retiring, Effect*) noexcept;
 bool bindings_event_path(const Session*, std::uint64_t event, const std::uint64_t** handles,
                          std::size_t* count, ServiceReply* links) noexcept;
+void bindings_handler_result(Session*, std::uint64_t event, bool returned_false) noexcept;
+bool bindings_related(Session*, std::uint64_t owner, Effect*) noexcept;
+bool bindings_deadline(Session*, std::uint64_t target, Effect*) noexcept;
 bool bindings_resume(Session*, std::uint64_t receiver, std::uint64_t argument, bool cancel, Effect*) noexcept;
 }
 }  // namespace pyv8c::bridge

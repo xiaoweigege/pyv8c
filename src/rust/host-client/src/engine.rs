@@ -41,6 +41,19 @@ unsafe extern "C" {
         data: *mut c_void,
     ) -> i32;
     fn nr_engine_task_wait(page: *mut c_void) -> u64;
+    fn nr_engine_resources(
+        page: *mut c_void,
+        emit: unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *const u8, usize),
+        data: *mut c_void,
+    ) -> bool;
+    fn nr_engine_resource_complete(
+        page: *mut c_void,
+        ticket: u64,
+        meta: *const u8,
+        meta_len: usize,
+        body: *const u8,
+        body_len: usize,
+    ) -> bool;
     fn nr_engine_task_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
     fn nr_engine_reset(page: *mut c_void);
@@ -83,6 +96,18 @@ pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size
         let output = unsafe { &mut *data.cast::<String>() };
         *output = String::from_utf8_lossy(bytes).into_owned();
     }
+}
+
+pub(crate) enum TaskWait {
+    Resources,
+    Deadline(Duration),
+    Idle,
+}
+
+pub(crate) struct Resource {
+    pub ticket: u64,
+    pub meta: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
 pub(crate) enum TaskError {
@@ -140,10 +165,54 @@ impl Session {
             nr_engine_trace(p, command.as_ptr(), command.len(), sink, data)
         })
     }
-    pub fn task_wait(&self) -> Option<Duration> {
+    pub fn task_wait(&self) -> TaskWait {
         match unsafe { nr_engine_task_wait(self.0.as_ptr()) } {
-            u64::MAX => None,
-            nanos => Some(Duration::from_nanos(nanos)),
+            u64::MAX => TaskWait::Idle,
+            n if n == u64::MAX - 1 => TaskWait::Resources,
+            nanos => TaskWait::Deadline(Duration::from_nanos(nanos)),
+        }
+    }
+    // Commands are borrowed only during emit. Never start I/O or call back
+    // into the engine with its pending command buffer still borrowed.
+    pub fn resources(&self) -> Option<Vec<Resource>> {
+        unsafe extern "C" fn emit(
+            data: *mut c_void,
+            ticket: u64,
+            meta: *const u8,
+            meta_len: usize,
+            body: *const u8,
+            body_len: usize,
+        ) {
+            let out = unsafe { &mut *data.cast::<Vec<Resource>>() };
+            let copy = |data: *const u8, len: usize| {
+                if len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+                }
+            };
+            out.push(Resource {
+                ticket,
+                meta: copy(meta, meta_len),
+                body: copy(body, body_len),
+            });
+        }
+        let mut batch = Vec::new();
+        let ok = unsafe {
+            nr_engine_resources(self.0.as_ptr(), emit, std::ptr::from_mut(&mut batch).cast())
+        };
+        ok.then_some(batch)
+    }
+    pub fn resource_complete(&self, ticket: u64, meta: &[u8], body: &[u8]) -> bool {
+        unsafe {
+            nr_engine_resource_complete(
+                self.0.as_ptr(),
+                ticket,
+                meta.as_ptr(),
+                meta.len(),
+                body.as_ptr(),
+                body.len(),
+            )
         }
     }
     pub fn run_task(&self) -> Result<(), TaskError> {

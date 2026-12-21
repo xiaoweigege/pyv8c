@@ -1,4 +1,5 @@
 #include "bridge/data.h"
+#include "bridge/effects.h"
 #include "bridge/clone.h"
 #include "bridge/collections.h"
 #include <cstring>
@@ -35,7 +36,7 @@ Local<Object> WriteResult(State& state, const DataResult& out) {
 }  // namespace
 
 Local<Value> DataValue(Isolate* vm, const DataReply& out) {
-  if (out.kind == DataReply::Text) {
+  if (out.kind == DataReply::Text || out.kind == DataReply::Json) {
     if (!out.size) return String::Empty(vm);
     Local<String> text;
     if (out.size > String::kMaxLength ||
@@ -49,7 +50,7 @@ Local<Value> DataValue(Isolate* vm, const DataReply& out) {
   return Uint8Array::New(buffer, 0, out.size);
 }
 
-void ExecuteData(State& state, Id index, const Info& info) {
+static void InvokeData(State& state, Id index, const Info& info) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
   const auto& slot = state.view.slots[index];
@@ -78,21 +79,60 @@ void ExecuteData(State& state, Id index, const Info& info) {
       if (Date::New(ctx, out.number).ToLocal(&date)) result.Set(date);
       return;
     }
+    case DataReply::Actions:
+      ApplyActions(state, out.handle, false);
+      return;
+    case DataReply::Deadline: throw std::logic_error("Unexpected timer result");
+    case DataReply::RejectReason: {
+      auto reason = RetainedValue(state, out.handle);
+      if (!reason.IsEmpty()) state.ReturnPromise(info, reason, true);
+      return;
+    }
     case DataReply::Encoded: return result.Set(WriteResult(state, out));
+    case DataReply::Json:
     case DataReply::Text:
     case DataReply::Buffer:
     case DataReply::Bytes:
     case DataReply::Strings: {
+      // Tokens are allocated by the Rust object owner. Keep only the most
+      // recent JS representation on this wrapper; do not root it globally.
+      Local<Private> cache;
+      if (out.related) {
+        cache = Private::ForApi(vm, String::NewFromUtf8Literal(vm, "pyv8c.value"));
+        Local<Value> entry;
+        if (!info.This()->GetPrivate(ctx, cache).ToLocal(&entry)) return;
+        if (entry->IsArray()) {
+          auto pair = entry.As<Array>();
+          Local<Value> tag, previous;
+          if (!pair->Get(ctx, 0).ToLocal(&tag)) return;
+          if (tag.As<BigInt>()->Uint64Value() == out.related) {
+            if (pair->Get(ctx, 1).ToLocal(&previous)) result.Set(previous);
+            return;
+          }
+        }
+      }
       auto value = out.kind == DataReply::Strings ? Strings(vm, out) : DataValue(vm, out);
       if (value.IsEmpty()) {
         if (!vm->IsExecutionTerminating())
           vm->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(vm, "Result is too large")));
         return;
       }
+      if (out.kind == DataReply::Json) {
+        Local<Value> parsed;
+        if (!JSON::Parse(ctx, value.As<String>()).ToLocal(&parsed)) return;
+        value = parsed;
+      }
+      if (out.related) {
+        Local<Value> pair[]{BigInt::NewFromUnsigned(vm, out.related), value};
+        if (!info.This()->SetPrivate(ctx, cache, Array::New(vm, pair, 2)).FromMaybe(false)) return;
+      }
       result.Set(value);
       return;
     }
-    case DataReply::Bind: return state.Bind(info.This(), out.handle, slot.owner);
+    case DataReply::Bind:
+      state.Bind(info.This(), out.handle, slot.owner);
+      if (out.related) RetainRelated(state, info.This(), out.handle);
+      return;
     case DataReply::Object:
     case DataReply::SameObject:
     case DataReply::Throw: {
@@ -100,6 +140,7 @@ void ExecuteData(State& state, Id index, const Info& info) {
       if (out.kind == DataReply::SameObject && !info.This()->GetCreationContext().ToLocal(&realm)) return;
       auto value = state.Wrap(realm, out.brand, out.handle);
       if (value.IsEmpty()) return;
+      if (out.related && !RetainRelated(state, value, out.handle)) return;
       if (out.kind == DataReply::Throw) {
         vm->ThrowException(value);
         return;
@@ -121,7 +162,23 @@ void ExecuteData(State& state, Id index, const Info& info) {
     }
     case DataReply::Iterator: return ReturnIterator(state, info, out);
     case DataReply::ForEach: return ForEach(state, info, out.handle);
-    case DataReply::Deferred: return ReturnPromise(state, info, out.handle);
+    case DataReply::Deferred: return ReturnPromise(state, info, out.handle, out.related);
   }
+}
+
+void ExecuteData(State& state, Id index, const Info& info) {
+  if (!state.view.slots[index].returns_promise) return InvokeData(state, index, info);
+  // Web IDL Promise operations reject conversion exceptions as well as
+  // domain errors. A deferred result already owns its resolver.
+  Local<Value> error;
+  {
+    TryCatch caught(state.vm);
+    InvokeData(state, index, info);
+    if (caught.HasTerminated() || state.vm->IsExecutionTerminating()) return;
+    if (caught.HasCaught()) error = caught.Exception();
+  }
+  if (!error.IsEmpty()) return state.ReturnPromise(info, error, true);
+  auto value = info.GetReturnValue().Get();
+  if (!value->IsPromise()) state.ReturnPromise(info, value, false);
 }
 }  // namespace pyv8c::bridge

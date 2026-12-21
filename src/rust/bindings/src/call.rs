@@ -205,7 +205,7 @@ unsafe extern "C" fn bindings_open(
         let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
             .context("Window binding plan")?;
         let view = View {
-            version: 9,
+            version: 10,
             size: size_of::<View>() as u32,
             window: p.window,
             count: p.interfaces.len().try_into()?,
@@ -366,9 +366,16 @@ unsafe extern "C" fn bindings_call(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_release(s: *mut Session, id: u64) {
     if let Some(s) = unsafe { s.as_mut() } {
-        s.objects.remove(&id);
+        let removed = s.objects.remove(&id);
         s.services.release(id);
         s.effects.release(id);
+        if let Some(obj) = removed
+            && obj.interface() == "XMLHttpRequest"
+        {
+            for timeline in s.timelines.values_mut() {
+                timeline.resources.release(id);
+            }
+        }
     }
 }
 #[unsafe(no_mangle)]

@@ -17,6 +17,10 @@ pub(crate) enum EffectInput {
     RealmFunction,
     NodeOptions,
     Flag,
+    Handler,
+    Value,
+    NativeSequence,
+    Scalar,
 }
 
 const FALSE: Input = Optional(&Boolean, Some("false"));
@@ -39,6 +43,43 @@ impl Builder<'_> {
         use EffectInput::*;
         let mut fields = Vec::new();
         let (input, required) = match (owner, key, action) {
+            ("AbortController", "constructor", Construct)
+            | ("AbortController" | "Request", "signal", Get)
+            | ("AbortSignal", "reason" | "aborted", Get)
+            | ("AbortSignal", "throwIfAborted", Method) => (Empty, 0),
+            ("AbortController", "abort", Method) | ("AbortSignal", "abort", Static) => (Value, 0),
+            ("AbortSignal", "any", Static) => {
+                let mut field = super::Parameter::leaf(super::Conversion::Native);
+                field.reserved_field = self.offset("AbortSignal")?;
+                fields.push(field);
+                (NativeSequence, 1)
+            }
+            ("AbortSignal", "timeout", Static) => (Scalar, 1),
+            ("AbortSignal", "onabort", Get | Set)
+            | ("XMLHttpRequest", "onreadystatechange", Get | Set)
+            | (
+                "XMLHttpRequestEventTarget",
+                "onabort" | "onerror" | "onload" | "onloadend" | "onloadstart" | "onprogress"
+                | "ontimeout",
+                Get | Set,
+            ) => (if action == Set { Handler } else { Empty }, 0),
+            ("ProgressEvent", "constructor", Construct) => {
+                fields = self.fields(
+                    "ProgressEventInit",
+                    &[
+                        EVENT[0],
+                        EVENT[1],
+                        EVENT[2],
+                        ("lengthComputable", FALSE),
+                        ("loaded", Optional(&Double, Some("0"))),
+                        ("total", Optional(&Double, Some("0"))),
+                    ],
+                )?;
+                (TextOptions, 1)
+            }
+            ("ProgressEvent", "lengthComputable" | "loaded" | "total" | "isTrusted", Get) => {
+                (Empty, 0)
+            }
             ("EventTarget", "constructor", Construct) => (Empty, 0),
             ("EventTarget", "addEventListener", Method) => {
                 fields = self.fields(

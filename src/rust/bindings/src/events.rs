@@ -1,19 +1,23 @@
 //! Effect adapters own no V8 values: callbacks and wrapper associations stay in V8.
+mod signals;
 use pyv8c_web::{
     Action,
     events::{Dispatch, Source, Step},
 };
+pub(crate) use signals::{aborted, attach, deadline, retire, take_due};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct Effects {
     next_callback: u64,
+    signals: signals::Signals,
     dispatches: HashMap<u64, Dispatch>,
 }
 
 impl Effects {
     pub(crate) fn release(&mut self, id: u64) {
         self.dispatches.remove(&id);
+        self.signals.release(id);
     }
 }
 
@@ -33,6 +37,8 @@ struct Args {
     length: usize,
     bits: u32,
     present: u32,
+    values: *const u64,
+    count: usize,
 }
 #[repr(u32)]
 #[derive(Default)]
@@ -58,6 +64,11 @@ pub(crate) enum Kind {
     Watch,
     Disconnect,
     Take,
+    Handler,
+    SetHandler,
+    Commands,
+    ThrowValue,
+    Number,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -65,11 +76,14 @@ pub(crate) struct Output {
     kind: Kind,
     release: bool,
     checkpoint: bool,
+    handler: bool,
+    refresh: bool,
     value: u64,
     data: *const std::ffi::c_void,
     length: usize,
+    related: u64,
 }
-const _: () = assert!(size_of::<Args>() == 48 && size_of::<Output>() == 32);
+const _: () = assert!(size_of::<Args>() == 64 && size_of::<Output>() == 40);
 
 impl Output {
     pub(crate) fn new(kind: Kind, value: u64) -> Self {
@@ -92,7 +106,53 @@ impl Output {
     }
 }
 
-fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<Output> {
+fn handler(s: &mut Session, receiver: u64, key: &str, action: Action, set: bool) -> Option<Output> {
+    let target = s.objects.get_mut(&receiver)?;
+    let kind = key.encode_utf16().collect::<Vec<_>>();
+    let old = events::handler(target, &kind);
+    if action == Action::Get {
+        return Some(Output::new(Kind::Handler, old.unwrap_or_default()));
+    }
+    let id = match (old, set) {
+        (None, false) => return Some(Output::default()),
+        (Some(id), false) => {
+            events::remove(target, &kind, id, false)?;
+            id
+        }
+        (Some(id), true) => id,
+        (None, true) => {
+            s.effects.next_callback = s.effects.next_callback.checked_add(1)?;
+            let callback = s.effects.next_callback;
+            if !events::add(
+                target,
+                &kind,
+                Listener {
+                    callback,
+                    capture: false,
+                    once: false,
+                    passive: false,
+                    handler: true,
+                    signal: 0,
+                },
+            ) {
+                return None;
+            }
+            callback
+        }
+    };
+    Some(Output {
+        refresh: s.effects.signals.changed(target, receiver),
+        ..Output::new(Kind::SetHandler, id)
+    })
+}
+
+fn begin(
+    session: &mut Session,
+    slot: u32,
+    args: &Args,
+    text: &[u16],
+    values: &[u64],
+) -> Option<Output> {
     let plan = session.plan.clone();
     let index = plan.slots.get(slot as usize)?;
     if index.kind != crate::plan::CALLBACK {
@@ -112,13 +172,41 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         );
     }
     let receiver = args.receiver;
+    if let Some(name) = key.strip_prefix("on") {
+        return handler(
+            session,
+            receiver,
+            name,
+            plan.actions[slot as usize],
+            args.present != 0,
+        );
+    }
+    if matches!(owner, "AbortController" | "AbortSignal" | "Request") {
+        return signals::operation(session, owner, key, args, values);
+    }
     let flag = |bit: u32| args.bits & (1 << bit) != 0;
     if key == "constructor" {
-        let object = if owner == "EventTarget" {
+        let mut object = if owner == "EventTarget" {
             events::target()
         } else {
             events::event(text, flag(0), flag(1), flag(2), owner == "CustomEvent")
         };
+        if owner == "ProgressEvent" {
+            let [loaded, total] = values else { return None };
+            let loaded = f64::from_bits(*loaded);
+            let total = f64::from_bits(*total);
+            if !loaded.is_finite() || !total.is_finite() {
+                return None;
+            }
+            object = events::progress(
+                object,
+                events::Progress {
+                    computable: flag(3),
+                    loaded,
+                    total,
+                },
+            );
+        }
         return Some(Output::new(Kind::Bind, session.insert(object)));
     }
     if owner == "Window" {
@@ -152,6 +240,9 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
         if args.present == 0 {
             return Some(Output::default());
         }
+        if add && args.argument != 0 && aborted(session, args.argument) {
+            return Some(Output::default());
+        }
         let target = session.objects.get_mut(&receiver)?;
         let callback = args.callback;
         if add {
@@ -166,15 +257,37 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
                 capture: flag(0),
                 once: flag(1),
                 passive: flag(2),
+                signal: args.argument,
+                handler: false,
             };
-            if events::add(target, text, listener) && args.callback == 0 {
-                return Some(Output::new(Kind::Retain, callback));
+            if events::add(target, text, listener) {
+                let mut out = if args.callback == 0 {
+                    Output::new(Kind::Retain, callback)
+                } else {
+                    Output::default()
+                };
+                out.refresh = session.effects.signals.changed(target, receiver);
+                if args.argument != 0 {
+                    session.effects.signals.watch(receiver, args.argument)?;
+                    out.related = args.argument;
+                }
+                return Some(out);
             }
         } else if callback != 0
-            && events::remove(target, text, callback, flag(0))
-            && !events::retained(target, callback)
+            && let Some(l) = events::remove(target, text, callback, flag(0))
         {
-            return Some(Output::new(Kind::Release, callback));
+            let mut out = if events::retained(target, callback) {
+                Output::default()
+            } else {
+                Output::new(Kind::Release, callback)
+            };
+            out.refresh = session.effects.signals.changed(target, receiver);
+            if l.signal != 0 && !events::observes(target, l.signal) {
+                session.effects.signals.unwatch(receiver, l.signal);
+                out.related = l.signal;
+                out.release = true;
+            }
+            return Some(out);
         }
         return Some(Output::default());
     }
@@ -210,6 +323,9 @@ fn begin(session: &mut Session, slot: u32, args: &Args, text: &[u16]) -> Option<
     let state = events::state(event)?;
     Some(match key {
         "detail" => Output::new(Kind::Detail, 0),
+        "lengthComputable" => Output::boolean(state.progress.as_ref()?.computable),
+        "loaded" => Output::new(Kind::Number, state.progress.as_ref()?.loaded.to_bits()),
+        "total" => Output::new(Kind::Number, state.progress.as_ref()?.total.to_bits()),
         "type" => Output::slice(Kind::Text, &state.kind),
         "target" | "srcElement" => Output::new(Kind::Reference, state.target),
         "currentTarget" => Output::new(Kind::Reference, state.current_target),
@@ -272,6 +388,13 @@ unsafe extern "C" fn bindings_event_path(
     true
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn bindings_handler_result(session: &mut Session, event: u64, returned_false: bool) {
+    if returned_false && let Some(event) = session.objects.get_mut(&event) {
+        events::prevent_default(event);
+    }
+}
+
 fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> Option<Output> {
     let calls = &mut session.effects.dispatches;
     let dispatch = calls.get_mut(&argument)?;
@@ -283,14 +406,23 @@ fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> 
             let index = dispatch.index();
             let current = dispatch.path()[index];
             let [target, event] = session.objects.get_disjoint_mut([&current, &argument]);
-            match dispatch.next(target?, event?)? {
+            let target = target?;
+            match dispatch.next(target, event?)? {
                 Step::Invoke {
                     callback,
                     release,
                     checkpoint,
+                    handler,
+                    detached,
                 } => {
+                    if detached != 0 {
+                        session.effects.signals.unwatch(current, detached);
+                    }
                     return Some(Output {
                         kind: Kind::Invoke,
+                        refresh: session.effects.signals.changed(target, current),
+                        handler,
+                        related: detached,
                         value: callback,
                         release,
                         checkpoint,
@@ -321,14 +453,26 @@ unsafe extern "C" fn bindings_lifecycle(
             return None;
         }
         let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
-        let interface = *session.plan.classes.get("Event")?;
-        let event = events::event(
+        let mut event = events::event(
             &name.encode_utf16().collect::<Vec<_>>(),
             bubbles,
             false,
             false,
             false,
         );
+        if name != "readystatechange"
+            && let Some((loaded, total)) = crate::data::xhr::progress(session, target)
+        {
+            event = events::progress(
+                event,
+                events::Progress {
+                    computable: total.is_some(),
+                    loaded: loaded as f64,
+                    total: total.unwrap_or_default() as f64,
+                },
+            );
+        }
+        let interface = *session.plan.classes.get(event.interface())?;
         let id = session.insert(event);
         let Some(mut result) = dispatch(session, target, id, Source::Host) else {
             session.objects.remove(&id);
@@ -363,7 +507,14 @@ unsafe extern "C" fn bindings_effect(
         } else {
             unsafe { slice::from_raw_parts(args.text, args.length) }
         };
-        begin(unsafe { session.as_mut() }?, slot, args, text)
+        let values = if args.count == 0 {
+            &[][..]
+        } else if args.values.is_null() {
+            return None;
+        } else {
+            unsafe { slice::from_raw_parts(args.values, args.count) }
+        };
+        begin(unsafe { session.as_mut() }?, slot, args, text, values)
     })
 }
 #[unsafe(no_mangle)]

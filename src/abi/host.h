@@ -5,6 +5,8 @@
 // Engine primitives shared by all owner threads. Calls never transfer allocator
 // ownership; the sink copies the borrowed bytes before the call returns.
 struct EngineSession;
+using ResourceSink = void (*)(void*, std::uint64_t, const std::uint8_t*, std::size_t,
+                              const std::uint8_t*, std::size_t);
 using Sink = void (*)(void*, const char*, std::size_t);
 using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
 struct OverrideEntry {
@@ -28,7 +30,11 @@ __declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,st
 __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,
                                                   const char* filename, std::size_t filename_len,
                                                   Sink sink, void* data) noexcept;
-// Owner only. UINT64_MAX means no deadline. Run at most one due task.
+// Owner only. UINT64_MAX means no deadline; UINT64_MAX-1 requests a drain.
+// Synchronous spans; empty metadata cancels a ticket. No V8 entry during drain/completion.
+__declspec(dllexport) bool nr_engine_resources(EngineSession*, ResourceSink, void*) noexcept;
+__declspec(dllexport) bool nr_engine_resource_complete(EngineSession*, std::uint64_t, const std::uint8_t*,
+    std::size_t, const std::uint8_t*, std::size_t) noexcept;
 __declspec(dllexport) std::uint64_t nr_engine_task_wait(EngineSession*) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_task_run(EngineSession*, Sink, void*) noexcept;
 __declspec(dllexport) void nr_engine_interrupt(EngineSession*) noexcept;

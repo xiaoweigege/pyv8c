@@ -487,11 +487,143 @@ PROBE_DEEP = """(() => {
 })()"""
 
 
+PROBE_NETWORK = r"""void (async () => {
+  const out = {}, signals = [];
+  const fail = async f => {try { await f(); return 'fulfilled' } catch (e) {return e.name}};
+  const h = new Headers([['Z',' a '],['z','b'],['X','c']]);
+  const rows=[]; h.forEach(function(v,k,o){rows.push([k,v,o===h,this===out])},out);
+  out.headers = [[...h],rows,h.get('z'),await fail(()=>h.set('a b','bad'))];
+  const control = new AbortController(), reason = {why: 'done'};
+  const combined = AbortSignal.any([control.signal]), t = new EventTarget();
+  const dependent = new Request('/dir/data', {signal:combined});
+  t.addEventListener('x', () => signals.push('stale'), {signal:combined});
+  control.signal.onabort = () => signals.push(combined.aborted,dependent.signal.aborted,
+                                             dependent.signal.reason===reason);
+  combined.onabort = () => signals.push('any');
+  dependent.signal.onabort = () => signals.push('request');
+  control.abort(reason); control.abort(); t.dispatchEvent(new Event('x'));
+  try { dependent.signal.throwIfAborted() } catch (e) { signals.push(e===reason) }
+  signals.push(await fetch(dependent).catch(e=>e===reason), AbortSignal.abort().reason.name);
+  const deadline=AbortSignal.timeout(0);
+  await new Promise(resolve=>deadline.onabort=()=>{signals.push(deadline.reason.name);resolve()});
+  out.signals=signals;
+  const data = new Uint8Array([9,65,66,8]);
+  const req = new Request('echo', {method:'post',headers:{'X-Fixture':'ok'},
+                                  body:new DataView(data.buffer,1,2)});
+  const copy = req.clone(), response = fetch(req); data.fill(0);
+  const r = await response, second = r.clone();
+  out.request=[req.method,req.headers===req.headers,req.bodyUsed,await copy.text(),copy.bodyUsed];
+  out.reply=[r.status,r.statusText,r.ok,r.type,r.url.endsWith('/dir/echo'),
+    r.headers===r.headers,r.headers.get('x-reply'),r.headers.get('set-cookie'),
+    await fail(()=>r.headers.set('x','bad')),r.bodyUsed,await r.json(),r.bodyUsed,
+    await fail(()=>r.text()),(await second.blob()).type];
+  const value=Response.json({answer:42},{status:201});
+  out.local=[value.status,value.headers.get('content-type'), (await value.json()).answer,
+    await fail(()=>new Response('bad').json()),await fail(()=>new Response('',{status:204})),
+    await fail(()=>fetch('/dir/data',{method:'GET',body:'bad'})),Response.error().type];
+  const follow=await fetch('jump'), manual=await fetch('jump',{redirect:'manual'});
+  out.redirect=[follow.redirected,follow.url.endsWith('/dir/data'),await follow.text(),
+    manual.status,manual.type, await fail(()=>fetch('jump',{redirect:'error'}))];
+  const blobUrl=URL.createObjectURL(new Blob(['local'],{type:'text/plain'}));
+  const read=fetch(blobUrl); URL.revokeObjectURL(blobUrl);
+  const blob=await read;
+  out.blob=[blob.status,blob.headers.get('content-type'),await blob.text(),await fail(()=>fetch(blobUrl))];
+  const x = new XMLHttpRequest(), log=[];
+  x.onreadystatechange=()=>log.push(x.readyState);
+  x.onloadstart=()=>log.push('start');
+  x.onload=e=>log.push('load',e instanceof ProgressEvent,e.target===x,e.loaded,e.total,e.lengthComputable);
+  await new Promise((resolve,reject)=>{
+    x.onloadend=()=>{log.push('end');resolve()};x.onerror=()=>reject(Error('XHR failed'));
+    x.open('GET','data');x.responseType='json';x.send();
+  });
+  out.xhr=[log,x.status,x.statusText,x.responseURL.endsWith('/dir/data'),x.getResponseHeader('X-reply'),
+    x.response===x.response,x.response,await fail(()=>x.responseText)];
+  const y=new XMLHttpRequest(), stopped=[];
+  y.onreadystatechange=()=>stopped.push(y.readyState);
+  for(const name of ['loadstart','load','abort','loadend'])y.addEventListener(name,()=>stopped.push(name));
+  const pendingUrl=URL.createObjectURL(new Blob(['pending']));
+  y.open('GET',pendingUrl);y.send();y.abort(); URL.revokeObjectURL(pendingUrl);
+  stopped.push(y.readyState); out.abort=stopped;
+  const z = new XMLHttpRequest(), nested=[];
+  await new Promise(resolve=>{
+    z.onreadystatechange=()=>{nested.push(z.readyState);if(z.readyState===2)z.abort()};
+    z.onload=()=>nested.push('stale');z.onabort=()=>nested.push('abort');z.onloadend=()=>resolve();
+    z.open('GET','data');z.send();
+  });
+  out.nested=nested;
+  const bytes=new XMLHttpRequest(); bytes.open('GET','data'); bytes.responseType='arraybuffer';
+  await new Promise(resolve=>{bytes.onloadend=resolve;bytes.send()});
+  out.bytes=[bytes.response===bytes.response,bytes.response.byteLength];
+  const peer=(await (await fetch('peer')).json()).origin;
+  const other=await fetch(peer+'/cors',{headers:{'X-Mode':'ok'},credentials:'include'});
+  const denied=await fail(()=>fetch(peer+'/deny',{headers:{'X-Mode':'ok'}}));
+  const opaque=await fetch(peer+'/cors',{mode:'no-cors'});
+  out.cors=[other.type,other.headers.get('x-public'),other.headers.get('x-private'),
+    await other.json(),denied,opaque.type,opaque.status,await opaque.text(),
+    await fail(()=>fetch(peer+'/cors',{mode:'same-origin'}))];
+  globalThis.w6Network=out;
+})().catch(e=>{globalThis.w6Network={error:String(e),stack:e.stack}})"""
+
+
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def json_reply(self, value):
+        data = json.dumps(value, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        if self.path == "/cors" and self.headers.get("Origin"):
+            self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Access-Control-Expose-Headers", "X-Public")
+            self.send_header("X-Public", "visible")
+            self.send_header("X-Private", "hidden")
+        self.send_header("X-Reply", "test")
+        self.send_header("Set-Cookie", "internal=1; Path=/; HttpOnly")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.path != "/dir/echo":
+            self.send_error(404)
+            return
+        self.json_reply(
+            [
+                list(self.rfile.read(int(self.headers["Content-Length"]))),
+                self.headers.get("X-Fixture"),
+                "internal=1" in self.headers.get("Cookie", ""),
+            ]
+        )
+
+    def do_OPTIONS(self):
+        if self.path != "/cors" or self.headers.get("Access-Control-Request-Headers") != "x-mode":
+            self.send_error(403)
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+        self.send_header("Access-Control-Allow-Credentials", "true")
+        self.send_header("Access-Control-Allow-Headers", "X-Mode")
+        self.end_headers()
+
     def do_GET(self):
+        if self.path == "/dir/peer":
+            self.json_reply({"origin": self.server.peer})
+            return
+        if self.path == "/cors":
+            self.json_reply(
+                [self.headers.get("X-Mode"), "internal=1" in self.headers.get("Cookie", "")]
+            )
+            return
+        if self.path == "/dir/data":
+            self.json_reply({"value": 42})
+            return
+        if self.path == "/dir/jump":
+            self.send_response(302)
+            self.send_header("Location", "data")
+            self.end_headers()
+            return
         if self.path == "/start":
             self.send_response(302)
             self.send_header("Location", "/dir/page")
@@ -521,15 +653,22 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def fixture():
+def local_server():
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         runner = threading.Thread(target=server.serve_forever)
         runner.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}/start"
+            yield server
         finally:
             server.shutdown()
             runner.join()
+
+
+@contextmanager
+def fixture():
+    with local_server() as server, local_server() as peer:
+        server.peer = f"http://127.0.0.1:{peer.server_port}"
+        yield f"http://127.0.0.1:{server.server_port}/start"
 
 
 def probe(page, url, reflection, deep_fixture=False):
@@ -569,8 +708,20 @@ def probe(page, url, reflection, deep_fixture=False):
         if monotonic() >= deadline:
             raise TimeoutError("Blob and File reads did not complete")
         sleep(0.01)
+    page.evaluate(PROBE_NETWORK)
+    deadline = monotonic() + 5
+    while True:
+        network = json.loads(page.evaluate("JSON.stringify(globalThis.w6Network ?? null)"))
+        if network is not None:
+            if "error" in network:
+                raise RuntimeError(f"Network probe failed: {network}")
+            break
+        if monotonic() >= deadline:
+            raise TimeoutError("Network probe did not complete")
+        sleep(0.01)
     return {
         **extra,
+        "network": network,
         "page": result,
         "timers": timers,
         "dispatch": dispatch,
@@ -713,7 +864,7 @@ def main():
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(
         f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events, timers, "
-        "mutations and data objects matched"
+        "mutations, data objects and networking matched"
     )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")

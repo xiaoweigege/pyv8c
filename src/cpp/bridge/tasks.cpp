@@ -4,44 +4,107 @@
 #include <stdexcept>
 
 namespace pyv8c::bridge {
-void ReturnPromise(State& state, const Info& info, std::uint64_t ticket) {
+namespace {
+using namespace v8;
+Local<Map> Pending(State& state, Local<Context> ctx) {
+  auto value = ctx->GetEmbedderData(state.ResolverKey());
+  if (value->IsMap()) return value.As<Map>();
+  auto table = Map::New(state.vm);
+  ctx->SetEmbedderData(state.ResolverKey(), table);
+  return table;
+}
+
+Local<Promise::Resolver> Take(State& state, std::uint64_t ticket) {
+  auto ctx = state.vm->GetCurrentContext();
+  auto table = Pending(state, ctx);
+  auto key = BigInt::NewFromUnsigned(state.vm, ticket);
+  Local<Value> entry;
+  if (!table->Get(ctx, key).ToLocal(&entry) || !entry->IsObject() ||
+      !table->Delete(ctx, key).FromMaybe(false)) return {};
+  return entry.As<Promise::Resolver>();
+}
+}  // namespace
+
+void ReturnPromise(State& state, const Info& info, std::uint64_t ticket, std::uint64_t root) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
-  v8::Local<v8::Promise::Resolver> resolver;
-  if (!v8::Promise::Resolver::New(ctx).ToLocal(&resolver)) {
-    bindings_discard_read(state.session, state.RealmId(ctx), ticket);
+  Local<Promise::Resolver> resolver;
+  if (!Promise::Resolver::New(ctx).ToLocal(&resolver)) {
+    bindings_discard_delivery(state.session, state.RealmId(ctx), ticket);
     return;
   }
   if (ticket) {
-    const auto value = ctx->GetEmbedderData(state.ResolverKey());
-    auto table = value->IsMap() ? value.As<v8::Map>() : v8::Map::New(vm);
-    if (!value->IsMap()) ctx->SetEmbedderData(state.ResolverKey(), table);
-    if (table->Set(ctx, v8::BigInt::NewFromUnsigned(vm, ticket), resolver).IsEmpty()) {
-      bindings_discard_read(state.session, state.RealmId(ctx), ticket);
+    auto keep = state.Lookup(root);
+    if ((!keep.IsEmpty() && !resolver->SetPrivate(ctx, Private::New(vm), keep).FromMaybe(false)) ||
+        Pending(state, ctx)->Set(ctx, BigInt::NewFromUnsigned(vm, ticket), resolver).IsEmpty()) {
+      bindings_discard_delivery(state.session, state.RealmId(ctx), ticket);
       return;
     }
   }
   info.GetReturnValue().Set(resolver->GetPromise());
 }
+
+bool RejectPending(State& state, std::uint64_t ticket, Local<Value> reason) {
+  auto resolver = Take(state, ticket);
+  return !resolver.IsEmpty() && resolver->Reject(state.vm->GetCurrentContext(), reason).FromMaybe(false);
+}
+
+bool ApplyActions(State& state, std::uint64_t sequence, bool top_level) {
+  auto* vm = state.vm;
+  auto ctx = vm->GetCurrentContext();
+  while (!vm->IsExecutionTerminating()) {
+    EngineAction step{};
+    if (!bindings_next_action(state.session, state.RealmId(ctx), sequence, &step))
+      throw std::logic_error("Invalid engine action");
+    switch (step.kind) {
+      case EngineAction::Done: return true;
+      case EngineAction::Retain: {
+        auto object = state.Lookup(step.target);
+        if (object.IsEmpty() || Pending(state, ctx)->Set(ctx, BigInt::NewFromUnsigned(vm, step.ticket), object).IsEmpty())
+          return false;
+        break;
+      }
+      case EngineAction::Release: {
+        // A local handle keeps the receiver alive for the remaining callbacks.
+        auto target = state.Lookup(step.target);
+        if (target.IsEmpty() || !Pending(state, ctx)->Delete(ctx, BigInt::NewFromUnsigned(vm, step.ticket)).FromMaybe(false))
+          return false;
+        break;
+      }
+      case EngineAction::Dispatch:
+        if (!DispatchTrusted(state, step.target, step.name, top_level)) return false;
+        break;
+    }
+  }
+  return false;
+}
+
+bool Settle(State& state, Local<Context> ctx, std::uint64_t ticket, const DataReply& out) {
+  auto* vm = state.vm;
+  auto resolver = Take(state, ticket);
+  if (resolver.IsEmpty()) return false;
+  Local<Value> value;
+  if (out.kind == DataReply::Object) {
+    auto wrapper = state.Wrap(ctx, out.brand, out.handle);
+    if (wrapper.IsEmpty() || (out.related && !RetainRelated(state, wrapper, out.handle))) return false;
+    value = wrapper;
+  } else if (out.kind == DataReply::TypeError) {
+    Local<String> message;
+    if (!String::NewFromUtf8(vm, static_cast<const char*>(out.data), NewStringType::kNormal,
+                             static_cast<int>(out.size)).ToLocal(&message)) return false;
+    return resolver->Reject(ctx, Exception::TypeError(message)).FromMaybe(false);
+  } else {
+    value = DataValue(vm, out);
+  }
+  if (!value.IsEmpty()) return resolver->Resolve(ctx, value).FromMaybe(false);
+  if (vm->IsExecutionTerminating()) return false;
+  auto error = Exception::RangeError(String::NewFromUtf8Literal(vm, "Result is too large"));
+  return resolver->Reject(ctx, error).FromMaybe(false);
+}
 }  // namespace pyv8c::bridge
 
 namespace pyv8c {
 namespace {
-bool Settle(bridge::State& state, v8::Local<v8::Context> ctx, std::uint64_t ticket,
-            const bridge::DataReply& output) {
-  auto* vm = state.vm;
-  auto table = ctx->GetEmbedderData(state.ResolverKey()).As<v8::Map>();
-  auto key = v8::BigInt::NewFromUnsigned(vm, ticket);
-  v8::Local<v8::Value> entry;
-  if (!table->Get(ctx, key).ToLocal(&entry) || !table->Delete(ctx, key).FromMaybe(false)) return false;
-  auto resolver = entry.As<v8::Promise::Resolver>();
-  auto value = bridge::DataValue(vm, output);
-  if (!value.IsEmpty()) return resolver->Resolve(ctx, value).FromMaybe(false);
-  if (vm->IsExecutionTerminating()) return false;
-  auto error = v8::Exception::RangeError(v8::String::NewFromUtf8Literal(vm, "Result is too large"));
-  return resolver->Reject(ctx, error).FromMaybe(false);
-}
-
 struct Firing {
   bridge::Session* session;
   bridge::Id realm;
@@ -86,7 +149,7 @@ Result Bindings::RunTask(Realm& realm) {
   if (!bridge::bindings_begin_task(state_->session, realm.id(), &payload, &task))
     throw std::logic_error("Invalid task destination");
   const auto id = task.timer;
-  if (!id && !task.resolver) return {Result::Ok, {}};
+  if (!id && !task.resolver && payload.kind == bridge::DataReply::Undefined) return {Result::Ok, {}};
   Firing firing{id ? state_->session : nullptr, realm.id()};
   auto* vm = state_->vm;
   v8::Isolate::Scope entered(vm);
@@ -97,8 +160,12 @@ Result Bindings::RunTask(Realm& realm) {
   v8::Local<v8::Map> table;
   v8::Local<v8::Value> callback, key;
   bool ok;
-  if (task.resolver) {
-    ok = Settle(*state_, ctx, task.resolver, payload);
+  if (payload.kind == bridge::DataReply::Actions) {
+    ok = bridge::ApplyActions(*state_, payload.handle, true);
+  } else if (payload.kind == bridge::DataReply::Deadline) {
+    ok = bridge::DeliverDeadline(*state_, payload.handle);
+  } else if (task.resolver) {
+    ok = bridge::Settle(*state_, ctx, task.resolver, payload);
   } else {
     table = ctx->GetEmbedderData(state_->TimerKey()).As<v8::Map>();
     key = v8::Integer::NewFromUnsigned(vm, id);

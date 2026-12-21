@@ -38,7 +38,10 @@ unsafe extern "C" fn bindings_next(
         let [source, cursor] = unsafe { session.as_mut() }?
             .objects
             .get_disjoint_mut([&source, &cursor]);
-        Some(match values::next(source?, cursor?)? {
+        let (source, cursor) = (source?, cursor?);
+        let item =
+            values::next(source, cursor).or_else(|| pyv8c_web::http::next(source, cursor))?;
+        Some(match item {
             Item::End => Iteration::default(),
             Item::Single(item) => Iteration {
                 items: [item.into(), Slice::default()],

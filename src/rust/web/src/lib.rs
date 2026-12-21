@@ -7,6 +7,7 @@ pub mod encoding;
 pub mod environment;
 pub mod events;
 pub mod exception;
+pub mod http;
 pub mod observers;
 mod point;
 mod rect;

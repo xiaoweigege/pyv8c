@@ -257,6 +257,7 @@ class Page:
             profile.browser._idl,
             profile._environment.json,
             profile.web_api_overrides._snapshot(),
+            profile._network,
             self._trace._command() if self._trace is not None else None,
         )
 
@@ -284,20 +285,18 @@ class Page:
         return self.read_trace()
 
     def goto(self, url: str, timeout: float = 30) -> str:
-        network = self._network()
-        return self._page.goto(network, url, timeout)
+        self._check_network()
+        return self._page.goto(url, timeout)
 
     def _navigate(self, url: str, timeout: float) -> OperationHandle[str]:
-        network = self._network()
-        return OperationHandle(self, self._page.submit_navigation(network, url, timeout))
+        self._check_network()
+        return OperationHandle(self, self._page.submit_navigation(url, timeout))
 
-    def _network(self):
-        network = self.profile._network
+    def _check_network(self) -> None:
         if self.profile._closed:
             raise _closed("Profile")
-        if network is None:
+        if self.profile._network is None:
             raise _pyv8c.NativeError("Network support was not built into this wheel")
-        return network
 
     def evaluate(
         self, source: str, timeout: float | None = 30, *, filename: str | None = None
@@ -310,7 +309,7 @@ class Page:
         return OperationHandle(self, self._page.submit(source, timeout, filename))
 
     def replace_document(self) -> int:
-        self._network()
+        self._check_network()
         return self._page.replace_document()
 
     @staticmethod
@@ -332,9 +331,9 @@ class Page:
     ):
         if cors_origin is not None or credentials != "include":
             raise NotImplementedError("CORS and custom credentials modes are not available")
-        network = self._network()
+        self._check_network()
         request = Request(url, method, tuple(headers or ()), b"" if body is None else body)
-        return network, request, timeout
+        return request, timeout
 
     def request(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response:
         return self._response(*self._page.request(*self._request(url, **kwargs)))

@@ -75,6 +75,7 @@ struct Plan {
     args: Vec<Arg>,
     parameters: Vec<plan::Parameter>,
     functions: Vec<Option<pyv8c_web::Capability>>,
+    domains: Vec<Option<data::Domain>>,
     window: u32,
 }
 pub use plan::coverage::coverage;

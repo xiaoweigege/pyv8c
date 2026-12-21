@@ -11,6 +11,7 @@ extern "C" int bindings_catalog(const std::uint8_t*,std::size_t,pyv8c::bridge::B
 namespace pyv8c {
 namespace bridge {
 struct State;
+struct Session;
 }
 class Bindings final {
  public:
@@ -24,6 +25,7 @@ class Bindings final {
   Realm::Installer installer(std::uint64_t elapsed_ns = 0);
   std::uint64_t TaskWait(const Realm&) const noexcept;
   Result RunTask(Realm&);
+  bridge::Session* session() const noexcept;
   using Fn = int (*)(void*, const char*, std::size_t, void (*)(void*, const char*, std::size_t), void*);
   void Override(const char* interface_name, const char* key, const char* kind, const char* fixed_json,
                 Fn callback, void* data);

@@ -412,12 +412,15 @@ impl Builder<'_> {
             member,
             ..Default::default()
         };
+        let mut domain = None;
         slot.kind = match capability {
             Some(cap) => self.arguments(owner, declaration, cap)?,
             None => {
                 if self.effect_parameters(&mut slot, &owner.name, name, action)? {
                     CALLBACK
-                } else if let Some(input) = crate::data::signature(&owner.name, name, action) {
+                } else if let Some((executor, input)) = crate::data::link(&owner.name, name, action)
+                {
+                    domain = Some(executor);
                     self.data_parameters(&mut slot, owner, declaration, action, input)?;
                     DATA
                 } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
@@ -439,6 +442,7 @@ impl Builder<'_> {
         self.plan.slots.push(slot);
         self.plan.actions.push(action);
         self.plan.functions.push(capability);
+        self.plan.domains.push(domain);
         Ok(index)
     }
 

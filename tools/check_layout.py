@@ -98,7 +98,8 @@ def sources():
         r"\b(?:DOMRect(?:ReadOnly|Init)?|DOMPoint(?:ReadOnly|Init)?|fromRect|fromPoint|"
         r"DataShape|PromiseStub|URLSearchParams|TextDecoder|TextEncoder|BlobPropertyBag|"
         r"FilePropertyBag|ImportNodeOptions|ElementCreationOptions|customElementRegistry|"
-        r"encodeInto|ignoreBOM|selfOnly|attributeFilter|attributeOldValue|CustomOptions|EffectSpec)\b"
+        r"XMLHttpRequest|AbortController|AbortSignal|ProgressEvent|Headers|RequestInit|ResponseInit|"
+        r"onreadystatechange|encodeInto|ignoreBOM|selfOnly|attributeFilter|attributeOldValue|CustomOptions|EffectSpec)\b"
     )
     count = 0
     for folder in ("abi", "cpp", "rust", "cmake", "pyv8c"):

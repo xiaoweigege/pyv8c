@@ -15,9 +15,18 @@ pub struct Listener {
     pub capture: bool,
     pub once: bool,
     pub passive: bool,
+    pub handler: bool,
+    pub signal: u64,
+}
+
+pub struct Progress {
+    pub computable: bool,
+    pub loaded: f64,
+    pub total: f64,
 }
 
 pub struct Event {
+    pub progress: Option<Progress>,
     pub kind: Vec<u16>,
     pub bubbles: bool,
     pub cancelable: bool,
@@ -30,6 +39,11 @@ pub struct Event {
     immediate: bool,
     pub stopped: bool,
     passive: bool,
+}
+
+/// The controller owns no V8 values. Its signal identity is session-scoped.
+pub fn controller() -> Object {
+    Object::new("AbortController", None, ())
 }
 
 pub fn target() -> Object {
@@ -51,6 +65,7 @@ pub fn event(
         if custom { "CustomEvent" } else { "Event" },
         custom.then_some("Event"),
         Event {
+            progress: None,
             kind: kind.into(),
             bubbles,
             cancelable,
@@ -65,6 +80,15 @@ pub fn event(
             passive: false,
         },
     )
+}
+
+pub fn progress(mut event: Object, values: Progress) -> Object {
+    if let Some(state) = event.borrow::<Event>("Event") {
+        state.progress = Some(values);
+        event.interface = "ProgressEvent".into();
+        event.base = Some("Event");
+    }
+    event
 }
 
 pub fn state(event: &Object) -> Option<&Event> {
@@ -88,14 +112,58 @@ pub fn add(target: &mut Object, kind: &[u16], listener: Listener) -> bool {
     true
 }
 
-pub fn remove(target: &mut Object, kind: &[u16], callback: u64, capture: bool) -> bool {
-    let Some(data) = target.borrow::<Target>("EventTarget") else {
-        return false;
-    };
+/// Handler attributes occupy one distinct listener position, independent of
+/// addEventListener even when the same JavaScript function is used for both.
+pub fn handler(target: &Object, kind: &[u16]) -> Option<u64> {
+    target
+        .data
+        .downcast_ref::<Target>()?
+        .listeners
+        .values()
+        .find_map(|(name, l)| (name == kind && l.handler).then_some(l.callback))
+}
+
+pub fn remove(target: &mut Object, kind: &[u16], callback: u64, capture: bool) -> Option<Listener> {
+    let data = target.borrow::<Target>("EventTarget")?;
     let id = data.listeners.iter().find_map(|(&id, (key, current))| {
         (key == kind && current.callback == callback && current.capture == capture).then_some(id)
     });
-    id.is_some_and(|id| data.listeners.remove(&id).is_some())
+    data.listeners.remove(&id?).map(|(_, entry)| entry)
+}
+
+pub fn has_abort_listener(target: &Object) -> bool {
+    target.data.downcast_ref::<Target>().is_some_and(|data| {
+        data.listeners
+            .values()
+            .any(|(name, _)| name.iter().copied().eq("abort".encode_utf16()))
+    })
+}
+
+pub fn observes(target: &Object, signal: u64) -> bool {
+    target.data.downcast_ref::<Target>().is_some_and(|data| {
+        data.listeners
+            .values()
+            .any(|(_, entry)| entry.signal == signal)
+    })
+}
+
+/// Removing one registration need not release a callback used by another.
+pub fn detach(target: &mut Object, signal: u64) -> Vec<u64> {
+    let Some(data) = target.borrow::<Target>("EventTarget") else {
+        return vec![];
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    data.listeners.retain(|_, (_, entry)| {
+        if entry.signal != signal {
+            return true;
+        }
+        ids.insert(entry.callback);
+        false
+    });
+    for (_, entry) in data.listeners.values() {
+        ids.remove(&entry.callback);
+    }
+    ids.into_iter().collect()
 }
 
 pub fn retained(target: &Object, callback: u64) -> bool {
@@ -147,6 +215,8 @@ pub enum Step {
         callback: u64,
         release: bool,
         checkpoint: bool,
+        handler: bool,
+        detached: u64,
     },
     Advance,
     Done,
@@ -243,6 +313,18 @@ impl Dispatch {
             }
             return Some(Step::Invoke {
                 callback: entry.callback,
+                handler: entry.handler,
+                detached: if entry.once
+                    && entry.signal != 0
+                    && !target
+                        .listeners
+                        .values()
+                        .any(|(_, l)| l.signal == entry.signal)
+                {
+                    entry.signal
+                } else {
+                    0
+                },
                 // Script dispatchEvent retains its caller's JS stack. Only
                 // a host invocation can return to an empty stack here.
                 checkpoint: matches!(self.source, Source::Host),

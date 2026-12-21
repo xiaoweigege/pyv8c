@@ -34,7 +34,6 @@ struct Profile {
 }
 pub(super) struct Page {
     pub owner: Arc<Owner>,
-    pub network: Network,
     pub id: Id,
     profile: Id,
 }
@@ -246,16 +245,12 @@ unsafe extern "C" fn nr_page_create(
                 Some(settings),
                 overrides,
                 None,
+                Some(target.network.clone()),
             )
             .map_err(|_| INVALID)?,
         );
         target.pages.insert(id, owner.clone());
-        *endpoint = Box::into_raw(Box::new(Page {
-            owner,
-            network: target.network.clone(),
-            id,
-            profile,
-        }));
+        *endpoint = Box::into_raw(Box::new(Page { owner, id, profile }));
         *out = Reply::new(0, id, vec![]);
         Ok(())
     })
