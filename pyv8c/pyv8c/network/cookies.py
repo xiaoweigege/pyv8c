@@ -247,7 +247,8 @@ class CookieJar:
     def _for_url(self, url, *, include_http_only, site_for_cookies=None, top_level_navigation=False, method='GET'):
         parsed = urlsplit(url)
         if not self._allows_cookies(parsed): return ""
-        host, path, secure = _canonical_host(parsed.hostname), parsed.path or "/", parsed.scheme in ("https", "wss")
+        host, path = _canonical_host(parsed.hostname), parsed.path or "/"
+        secure = parsed.scheme in ("https", "wss") or host in ("localhost", "127.0.0.1", "::1")
         same_site = True
         if site_for_cookies is not None:
             source = urlsplit(str(site_for_cookies))

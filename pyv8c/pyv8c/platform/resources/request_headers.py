@@ -46,6 +46,8 @@ _HINT_TAIL = (
     "sec-ch-ua-bitness",
     "sec-ch-ua-wow64",
     "sec-ch-ua-full-version-list",
+    "sec-ch-device-memory",
+    "sec-ch-ua-form-factors",
 )
 _NAVIGATION_ORDER = (
     "Connection",
@@ -60,6 +62,8 @@ _NAVIGATION_ORDER = (
     "sec-ch-ua-bitness",
     "sec-ch-ua-wow64",
     "sec-ch-ua-full-version-list",
+    "sec-ch-device-memory",
+    "sec-ch-ua-form-factors",
     "Upgrade-Insecure-Requests",
     "Content-Type",
     "User-Agent",
@@ -132,7 +136,7 @@ def accept_language(languages) -> str:
     return ",".join(parts)
 
 
-def client_hint_headers(client_hints, accepted=()) -> dict:
+def client_hint_headers(client_hints, accepted=(), device_memory=None) -> dict:
     """The three low-entropy hints Chrome sends by default, plus the ones a server asked for.
 
     Chrome adds a high-entropy hint to later requests to an origin only after that
@@ -166,6 +170,13 @@ def client_hint_headers(client_hints, accepted=()) -> dict:
             headers[name] = f'"{value}"'
     if "sec-ch-ua-wow64" in wanted:
         headers["sec-ch-ua-wow64"] = "?1" if getattr(client_hints, "wow64", False) else "?0"
+    if "sec-ch-device-memory" in wanted and device_memory is not None:
+        memory = float(device_memory)
+        headers["sec-ch-device-memory"] = str(int(memory)) if memory.is_integer() else f"{memory:g}"
+    if "sec-ch-ua-form-factors" in wanted:
+        factors = getattr(client_hints, "form_factors", None) or ()
+        if factors:
+            headers["sec-ch-ua-form-factors"] = ", ".join(f'"{factor}"' for factor in factors)
     return headers
 
 
@@ -275,11 +286,20 @@ def include_origin(url, current_url, mode, method, current_origin=None) -> bool:
     return mode == "cors" and origin_string(url) != (current_origin if current_origin is not None else origin_string(current_url))
 
 
+def includes_credentials(destination, mode, stated=None) -> bool:
+    """Whether the request's credentials mode includes cookies (``include``)."""
+    if stated is not None:
+        return str(stated) == "include"
+    if mode == "navigate":
+        return True
+    return mode == "no-cors" and destination in ("script", "style", "image", "audio", "video")
+
+
 def browser_headers(environment, *, destination="empty", mode=None, method="GET",
                     url="", current_url="", browser_initiated=False,
                     user_activated=False, content_type=None, http_version=1,
                     extra=None, current_origin=None, accepted_hints=(), referrer_policy='strict-origin-when-cross-origin',
-                    third_party=False) -> dict:
+                    third_party=False, credentials=None) -> dict:
     """The headers Chromium would send for one request, in Chromium's order.
 
     ``browser_initiated`` marks a browser-started navigation, which has no
@@ -289,7 +309,8 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
     ``extra`` replaces defaults and is spliced where Chrome puts a script-set
     header.
     """
-    hints = client_hint_headers(environment.client_hints, accepted_hints)
+    hints = client_hint_headers(environment.client_hints, accepted_hints,
+                                device_memory=getattr(environment, "device_memory", None))
     referer = "" if browser_initiated else referer_for(url, current_url, referrer_policy)
     origin = origin_string(current_url) if current_origin is None else current_origin
     site = "none" if browser_initiated else site_relation(url, origin if current_origin is not None else current_url)
@@ -305,7 +326,12 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
             priority = "u=1, i"
         elif destination == "image":
             priority = "i"
-    storage_access = "active" if third_party else ""
+    # Chrome sends Sec-Fetch-Storage-Access only for cross-origin requests whose
+    # credentials mode includes cookies, and only when the request is cross-site
+    # or made inside a third-party (cross-site) frame.
+    cross_origin = bool(origin_string(url)) and origin_string(url) != origin
+    storage_access = ("active" if cross_origin and (third_party or site == "cross-site")
+                      and includes_credentials(destination, resolved_mode, credentials) else "")
     values = {
         "Accept": ACCEPT_BY_DESTINATION.get(destination, DEFAULT_ACCEPT),
         "Accept-Encoding": MEDIA_ACCEPT_ENCODING if media else ACCEPT_ENCODING,
@@ -365,5 +391,5 @@ __all__ = [
     "MEDIA_ACCEPT_ENCODING", "MEDIA_DESTINATIONS", "MEDIA_RANGE",
     "NAVIGATION_ACCEPT", "NAVIGATION_DESTINATIONS",
     "accept_language", "browser_headers", "client_hint_headers", "fetch_mode",
-    "include_origin", "referer_for", "same_site", "site_relation",
+    "include_origin", "includes_credentials", "referer_for", "same_site", "site_relation",
 ]

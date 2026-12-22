@@ -92,10 +92,10 @@ async def test_document_cookie_honors_path_httponly_and_deletion(browser, local_
     page.evaluate("document.cookie = 'nested=2; Path=/app' ")
     context.cookies.add_from_response(f"{local_server}/app/index.html", "secret=3; HttpOnly")
     page.evaluate("document.cookie = 'secure=4; Secure'")
-    assert page.evaluate("document.cookie") == "nested=2; root=1"
-    assert context.cookies.header_for(f"{local_server}/app/index.html") == "nested=2; secret=3; root=1"
+    assert page.evaluate("document.cookie") == "nested=2; secure=4; root=1"
+    assert context.cookies.header_for(f"{local_server}/app/index.html") == "nested=2; secret=3; secure=4; root=1"
     page.evaluate("document.cookie = 'nested=; Max-Age=0; Path=/app'")
-    assert page.evaluate("document.cookie") == "root=1"
+    assert page.evaluate("document.cookie") == "secure=4; root=1"
 
 
 async def test_document_cookie_ignores_invalid_script_assignments_and_logs_changes(browser, local_server, monkeypatch):

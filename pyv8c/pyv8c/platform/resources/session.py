@@ -83,6 +83,7 @@ class ResourceRequestSession:
             content_type=options.get('content_type'),
             http_version=2 if urlsplit(url).scheme == 'https' else 1,
             extra=extra, accepted_hints=accepted, third_party=third_party,
+            credentials=options.get('credentials'),
         )}
 
     def prepare(self, url, options, *, initiator_url=None):

@@ -217,3 +217,36 @@ def test_referer_and_site_relations_come_from_the_initiator():
     assert same_site("https://a.github.io/", "https://b.github.io/") is False
     assert same_site("https://a.example.co.uk/", "https://b.example.co.uk/") is True
     assert same_site("http://127.0.0.1/", "http://127.0.0.2/") is False
+
+
+def test_storage_access_header_only_rides_cross_site_requests_with_credentials():
+    cross_site_script = headers(destination="script", url="https://cdn.example.com/a.js",
+                                current_url="https://norauto.fr/")
+    assert cross_site_script["Sec-Fetch-Site"] == "cross-site"
+    assert cross_site_script["Sec-Fetch-Storage-Access"] == "active"
+    # A same-origin fetch inside a third-party frame carries no storage-access hint.
+    same_origin_fetch = headers(destination="empty", mode="cors",
+                                url="https://geo.captcha-delivery.com/captcha/check",
+                                current_url="https://geo.captcha-delivery.com/captcha/",
+                                third_party=True)
+    assert "Sec-Fetch-Storage-Access" not in same_origin_fetch
+    # Default fetch credentials are same-origin, so a cross-site fetch omits it too.
+    cross_site_fetch = headers(destination="empty", mode="cors",
+                               url="https://cdn.example.com/data",
+                               current_url="https://norauto.fr/")
+    assert "Sec-Fetch-Storage-Access" not in cross_site_fetch
+    with_credentials = headers(destination="empty", mode="cors", credentials="include",
+                               url="https://cdn.example.com/data",
+                               current_url="https://norauto.fr/")
+    assert with_credentials["Sec-Fetch-Storage-Access"] == "active"
+
+
+def test_accepted_client_hints_include_device_memory_and_form_factors():
+    accepted = ("sec-ch-device-memory", "sec-ch-ua-form-factors")
+    sent = headers(destination="document", browser_initiated=True, http_version=2,
+                   accepted_hints=accepted)
+    assert sent["sec-ch-device-memory"] == "16"
+    assert sent["sec-ch-ua-form-factors"] == '"Desktop"'
+    plain = headers(destination="document", browser_initiated=True, http_version=2)
+    assert "sec-ch-device-memory" not in plain
+    assert "sec-ch-ua-form-factors" not in plain
