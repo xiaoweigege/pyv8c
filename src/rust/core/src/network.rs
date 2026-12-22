@@ -1,7 +1,10 @@
 //! Per-profile HTTP client and cookie store. All public entry points take plain
 //! data; a navigation never borrows an engine, page or Python object.
 use crate::cookies::{CookieJar, same_site};
-use crate::{Environment, FetchOptions, FetchResponse, Hook, Request, Response, request::Hooks};
+use crate::{
+    Environment, FetchOptions, FetchResponse, Hook, Request, Response, TransportConfig,
+    request::Hooks,
+};
 use anyhow::{Context, Result, bail, ensure};
 use http::header::{LOCATION, SET_COOKIE};
 use http_body_util::BodyExt;
@@ -11,7 +14,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::watch};
 use url::Url;
-use wreq::{Client, redirect::Policy};
+use wreq::Client;
 
 #[derive(Clone)]
 pub struct Cancel(watch::Sender<bool>);
@@ -44,6 +47,7 @@ pub struct Session(Arc<Profile>);
 #[derive(Default)]
 struct Profile {
     environment: Environment,
+    config: TransportConfig,
     closed: Cancel,
     jar: Arc<CookieJar>,
     hooks: Option<Hooks>,
@@ -79,17 +83,19 @@ impl Session {
     }
 
     pub fn with_environment(environment: Environment) -> Result<Self> {
-        Self::with_hooks(environment, None, None)
+        Self::with_transport(environment, TransportConfig::default(), None, None)
     }
 
-    pub fn with_hooks(
+    pub fn with_transport(
         environment: Environment,
+        config: TransportConfig,
         interceptor: Option<Hook>,
         loader: Option<Hook>,
     ) -> Result<Self> {
         Ok(Self(Arc::new(Profile {
             hooks: Hooks::new(interceptor, loader)?,
             environment,
+            config,
             closed: Cancel::default(),
             jar: Arc::default(),
             io: Mutex::default(),
@@ -122,10 +128,7 @@ impl Session {
             .thread_name("pyv8c-http")
             .enable_all()
             .build()?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .build()?;
+        let client = self.0.config.client()?;
         let transport = Arc::new(Transport {
             client,
             runtime: Some(runtime),
@@ -379,7 +382,14 @@ impl Session {
             let mut remaining = 32usize * 1024 * 1024;
             let mut bytes = Vec::new();
             while let Some(frame) = response.frame().await {
-                if let Ok(chunk) = frame?.into_data() {
+                let frame = frame.map_err(|error| {
+                    if error.is_timeout() {
+                        anyhow::Error::new(error).context("timed out reading response body")
+                    } else {
+                        error.into()
+                    }
+                })?;
+                if let Ok(chunk) = frame.into_data() {
                     remaining = remaining
                         .checked_sub(chunk.len())
                         .context("navigation body limit exceeded")?;

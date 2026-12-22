@@ -18,7 +18,9 @@
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 已完成（常用 CSSOM 与布局） |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 已完成（DedicatedWorker 常用范围） |
 | W10 | Web Storage、Canvas 2D、SVG 几何和媒体查询。验证跨页隔离、像素、矩阵和视口变化 | 已完成（常用范围） |
-| [N0](#n0-网络传输能力审查) | 审查 wreq 的配置能力、编译边界和升级成本 | 已完成，保留现版；正式配置入口待实现 |
+| [N0–N10](#n0n10-独立传输与-clienthello-配置) | 独立于 IDL 和 Environment 的传输策略，含 ClientHello 受支持字段的显式配置 | N0–N10 已完成 |
+| [U0–U7](#u0u7-仅使用-wreq) | 固定最新 wreq 的 Git 修订，Rust 管理传输配置、预设与会话，验证协议互操作和升级成本 | U0–U7 已完成 |
+| [T1–T9](#t1t9-tls-协议能力与互操作) | 分离 TLS 能力、策略与预设，验证真实握手、证书及连接行为 | T1–T4 已完成，下一步 T5 |
 
 **阶段复核：** [W0–W10 架构审查与性能复测](W0-W10-REVIEW.md) 记录整改前的复现与测量。下表记录修复和验收，不把旧报告中的失败当作当前结论。
 
@@ -83,13 +85,31 @@ W10 使用整改前留存并按 staging 摘要核对的 wheel，R9 使用本轮 
 
 本机证据：`build/r1-r9/` 下的 `full3.log`、`pytest3.log`、`audit3.log`、`comparison/`、`coverage-*.json` 及 `review/` 的 `summary.json`、`images.json`、`realm-*.csv`、`gc-*.csv`、`r3-*.json`、`parity-*.json`。R9 wheel SHA-256：`8e89b3b9cebda2e620b2d502979b64e8ce985dc451adb3abaa82e3bdbb4eb9d0`。构建目录不随 Git 发布。
 
-## N0 网络传输能力审查
+## N0–N10 独立传输与 ClientHello 配置
 
-**决策：保留 [wreq 6.0.0-rc.31](../src/rust/core/Cargo.toml)，不引入 wreq-util，不跟随 Git 主分支构建。** 当前后端可以在创建客户端时应用外部数据。凡是模型已经支持、后端已经编译的策略，后续只需更新配置。新协议、缺少的底层能力和安全修复仍要单独评估升级。N0 只做隔离验证，尚未向 Browser 或 Profile 开放新参数。
+目标是用外部数据选择后端支持的标准传输策略。配置在 Browser / Profile 创建时解析，不在请求时读文件或回调 Python。已有连接不重新协商，变更新建 Profile。默认沿用现有网络行为，不更换后端、不引入预设库，不改变 C++、V8 或 SDK ABI。公开配置只有当前结构，不保留 schema 历史版本字段或兼容校验。
+
+| 批次 | 交付与验收 | 状态 |
+|---|---|---|
+| N0 | 对照两个 wreq 版本的编译特性、运行时协议能力与升级成本 | 已完成 |
+| N1 | Rust 定义 Transport、严格输入校验和不可变有效快照；拒绝未知字段、重复键、类型及范围错误 | 已完成 |
+| N2 | 同步和异步 Browser / Profile 支持字典、JSON 路径和只读快照；按字段继承、独立冻结 | 已完成 |
+| N3 | 在 Profile 的惰性 Client 创建点应用配置；复用请求、逐跳策略与取消链路，环境覆盖后保留配置 | 已完成 |
+| N4 | TLS 1.2 / 1.3 版本区间及独立信任根；验证协商、证书与主机名失败 | 已完成 |
+| N5 | HTTP 自动协商、HTTP/1.1、HTTP/2 与 gzip，核对服务端协议和客户端正文 | 已完成；HTTP 与 gzip 沿用 wreq 默认值 |
+| N6 | 显式代理、连接池、建连和读取超时；操作绝对截止时间与关闭优先 | 已完成；连接池沿用 wreq 默认值 |
+| N7 | 公布运行时能力与配置格式，确保不支持的选项明确失败，外部配置可以独立更新 | 已完成 |
+| N8 | 本机回环验收正式 wheel，覆盖多 Profile 隔离、导航、Fetch、XHR、Worker、hook、超时、取消与关闭 | 已完成，3.15 / 3.15t |
+| N9 | 收尾审查、增量构建、双 Python 全量、双版本 Chrome 行为对照、性能和资源复测、更新文档 | 已完成 |
+| N10 | 精简 Transport 公共配置，公开 wreq/BoringSSL 支持的 cipher、curve、sigalg、key share 和扩展顺序设置；读取 ClientHello 验证实发内容 | 已完成 |
+
+### N0 网络传输能力审查
+
+**N0–N10 历史基线：wreq 6.0.0-rc.31。** 下表是当时两个发布版本的对照。当前生产版本和验收结果见 [U0–U7](#u0u7-仅使用-wreq)，不能用发布版的版本号或测试结果推断该修订的能力。
 
 ### 后端差异
 
-| 对照项 | [当前版 6.0.0-rc.31](https://docs.rs/wreq/6.0.0-rc.31/wreq/struct.ClientBuilder.html) | [候选发布版 0.16.5](https://docs.rs/wreq/0.16.5/wreq/struct.ClientBuilder.html) |
+| 对照项 | [N0 基线 6.0.0-rc.31](https://docs.rs/wreq/6.0.0-rc.31/wreq/struct.ClientBuilder.html) | [候选发布版 0.16.5](https://docs.rs/wreq/0.16.5/wreq/struct.ClientBuilder.html) |
 |---|---|---|
 | wreq 声明的最低 Rust / 本机实测 | 1.85 / 1.97.1 | 1.98 / 1.98.0 |
 | 两份隔离锁文件的依赖差异 | lru 0.18.5 | lru 0.19.2；除 wreq、lru 外，依赖包名和版本相同 |
@@ -102,8 +122,8 @@ W10 使用整改前留存并按 staging 摘要核对的 wheel，R9 使用本轮 
 
 | 层级 | 结论 |
 |---|---|
-| 构建时 | 正式工作区和两个实验都启用 default、tokio-rt、webpki-roots、gzip。HTTP/2 已可用。ws、brotli、deflate、zstd、socks、system-proxy 未启用，配置文件不能开启缺失的 Cargo 特性。 |
-| Profile 客户端 | [Session::transport](../src/rust/core/src/network.rs) 按 Profile 延迟创建 Client 与连接池。TLS 版本区间、HTTP 协议偏好、连接池和压缩可在创建时设定。两版还有显式代理、建连超时及 HTTP 细项配置接口，N0 未验证这些细项。不能通过改文件使已有连接重新协商。 |
+| 构建时 | N0 工作区和两个实验都启用 default、tokio-rt、webpki-roots、gzip。HTTP/2 已可用。ws、brotli、deflate、zstd、socks、system-proxy 未启用，配置文件不能开启缺失的 Cargo 特性。 |
+| Profile 客户端 | [Session::transport](../src/rust/core/src/network.rs) 按 Profile 延迟创建 Client 与连接池。N10 将代理、建连/读取超时作为扁平通用项；HTTP 自动协商、压缩和池设置用 wreq 默认值。已存在连接不会因配置变更重新协商。 |
 | 单次请求 | [Request::send](../src/rust/core/src/request.rs) 先询问显式 interceptor / loader，直接返回响应时不经过网络握手。请求头、Cookie、CORS、逐跳重定向仍由 Rust 请求策略负责；读取超时不替代 Session 的绝对截止时间和取消协议。 |
 | 预设与配置 | [独立原型](../tools/network-probe/README.md) 的依赖和特性不同。wreq-util 的预设及枚举序列化只能选择已有选项，不能靠增加一个版本名称安装新协议行为。JA3 / JA4 是观测摘要，不能当作完整传输配置。 |
 
@@ -121,9 +141,178 @@ W10 使用整改前留存并按 staging 摘要核对的 wheel，R9 使用本轮 
 
 每组独立 Client 均使用不同连接。只支持 TLS 1.2 的服务在允许区间内协商成功，限定 TLS 1.3 时失败；未受信证书、主机名不匹配均被拒绝。响应头和正文分别停滞，设置 200 ms 读取超时，两轮实测在 212–216 ms 返回超时，随后同一 Client 请求成功。探针自行拒绝 7 类非法输入；这还不是生产校验器。两版探针均通过 Clippy。没有执行新 wheel 全量或 Chrome 对照，本轮结论限于 Rust 后端和本地协议互操作。
 
-**下一步 N1（未实施）。** 在 Rust 定义独立、带版本的 Transport 输入与不可变有效配置，Browser 提供默认值，Profile 创建时合并并冻结。严格校验类型、范围、未知项与编译能力，保留证书和主机名校验。Environment 继续管理设备、语言及相关请求头；[重建 Network](../src/pyv8c/sync_api.py) 时应沿用该 Profile 的传输策略。不要把后端的 Builder 或预设枚举当作公开数据格式。
+**接入边界。** Environment 继续管理设备、语言及相关请求头；[重建 Network](../src/pyv8c/sync_api.py) 时沿用该 Profile 的传输策略。不要把后端的 Builder 或预设枚举当作公开数据格式。
 
 本机证据：`build/n0/` 下的 `capabilities.json`、`current-test.log`、`candidate-test.log`、`profiles.json`、`verified.json`。在仓库根目录运行 `build/visit315/Scripts/python.exe -X utf8 build/n0/verify.py` 可用保留的两个探针重测，结果另存为 `repeat.json`。构建目录不随 Git 发布。
+
+### N1–N9 实施与验收
+
+- Rust Transport 只保存经严格 serde 校验的不可变设置，Arc 快照在 Browser 与 Profile 间共享；重复对象键由 visitor 拒绝。Profile 可空字段用 `null` 恢复该字段的 wreq 默认值。CA PEM 必须由完整证书块组成，显式代理被约束为无认证的 HTTP(S) origin，坏路由不会退回直连。
+- 同步、异步入口统一为 `Browser(transport=...)` 和 `browser.new_profile(transport=...)`。字典在 Rust 立即序列化，JSON 文件立即读取；配置会按字段继承并冻结。`browser.transport` 与 Profile 的返回字典是独立副本，修改它不改变有效状态。`transport_capabilities` 来自 Rust 后端能力表，TLS 字段和算法列表有唯一来源；HTTP 协商、gzip 和连接池沿用 wreq 默认值。
+- 每个 Profile 的 `Session` 持有同一个快照，第一次建立 Client 时应用 TLS、信任根、代理和超时。导航、文档子资源、Worker、Fetch、XHR、CORS 预检及宿主请求无独立直连。环境请求头发生变化重建 Network 时沿用 Transport；已有连接不变更策略。
+- 正式 wheel 的 Node HTTPS 回环测试在两个 clean Python 环境各通过。5 组外部配置核验 TLS 1.2/1.3、HTTP/1.1/2、gzip、复用与 Profile 隔离；HTTP 和 HTTPS 代理、TLS/主机名/证书失败、连接及读取超时、Fetch/XHR/Worker 与真实取消和 close 均通过。对应结果在 `build/n1-n9/transport-315.json` 和 `transport-315t.json`。
+- 双解释器各有 24 个 Python 测试通过；Rust workspace、原生 3 组、SDK 2 组和 Clippy、Wheel 审计及布局检查通过。匹配 IDL 的 Chrome 145 / 154 对照在两种解释器、关闭 Trace / bindings / deep 三种模式下通过，共 16 份结果文件。
+- R9 → N9 本地整页测试按相反次序 4 轮交替，1 Browser / 4 Profile / 64 Page，每进程核对 4,224 请求（总计 67,584）。中位数如下；单轮差值处于运行波动范围，不宣称吞吐提升或性能无回退。
+
+| 解释器 | build | 建页 ms | 页 / s | CPU ms/页 | P95 ms | 私有内存 MiB | 关闭后 MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 3.15 | R9 | 8.69 | 759.20 | 18.26 | 156.60 | 1,115.07 | 51.62 |
+| 3.15 | R9 | 8.64 | 748.56 | 18.13 | 158.99 | 1,188.17 | 53.27 |
+| 3.15 | N9 | 8.64 | 767.54 | 17.95 | 158.19 | 1,189.21 | 53.09 |
+| 3.15t | R9 | 8.69 | 747.06 | 18.43 | 161.49 | 1,411.54 | 169.08 |
+| 3.15t | N9 | 8.65 | 740.33 | 18.33 | 164.16 | 1,364.54 | 172.54 |
+
+N8 完整本机 fixture 可由 `build/visit315/Scripts/python.exe -X utf8 tools/network-probe/verify_transport.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/n1-n9/transport-315.json` 重跑；解释器改为 `verify-315t` 生成第二份。Chrome 及整页性能数据来自 `build/n1-n9/compare.log` 和 `review/nav-summary.json`。N0 双版本编译与协议证据在 `build/n0/`。
+
+最终 wheel SHA-256：`53d84f283f53027e656e7d68c9e2ef1822eba00a5a551da4372483f21f8c43f8`。最终 Python 验证是 `build/runtime-ninja/python-verification.json`；3.15 / 3.15t 各通过 24 项。表中是 R9/N9 各四个进程结果的中位数，运行内存与关闭后内存的波动来自同机页面生命周期，不据单轮值断言内存优化。
+
+### N10 Transport 与 ClientHello（升级前记录）
+
+N10 精简了公开 Transport：通用配置只有 proxy 和可选 connect/read timeout，TLS 高级字段按需设置。HTTP 版本偏好、gzip 和 idle pool 不再重复暴露为应用策略。Browser/Profile 继承与快照仍由 Rust 完成；已有 Client 和连接不会热更新。
+
+- 当时的 Rust Client 将命名选项传入 rc.31 及配套 BoringSSL。cipher_suites 分 TLS 1.2、TLS 1.3 两份有序列表；当时自定义时 tls12 必须非空，tls13 可空以保持 BoringSSL 默认值。当时指定 TLS 1.3 suites 依赖 TLS 1.2 基础列表。该限制已在 U3 移除。
+- curves 控制支持组顺序；sigalgs 控制签名算法顺序；key_shares 控制 TLS 1.3 初始 key share 组。key share 必须是 curves 的有序子序列；对 TLS 1.2-only 不开放 key share，TLS 1.3-only 配置也不能仅用 RSA PKCS#1 签名方案。
+- extension_order 只接受此 BoringSSL 构建提供的扩展名，表达已知扩展的优先顺序。它不会注入或删除扩展；没列出的扩展仍依协议和 BoringSSL 设置发送，尾部顺序可能随机。GREASE 只提供开关，不能指定任意值。
+- 命名值、重复条目和组合约束在 Rust 快照创建时校验。证书链和 hostname 校验保持开启。
+
+日常与高级设置示例见 docs/NETWORK.md。tools/network-probe/client_hello.py 只监听回环地址，服务端解析 ClientHello 并仅回传算法编号，不保存随机数和密钥交换字节。两种解释器都实测 TLS 1.3 suites [0x1301, 0x1303]、groups [0x0017, 0x001d]、sigalgs [0x0804, 0x0403]、key share [0x0017]、扩展顺序前三项 [10, 13, 16]；TLS 1.2-only 配置实发 [0xc02f]。本机分别协商到 TLS_CHACHA20_POLY1305_SHA256 和 ECDHE-RSA-AES128-GCM-SHA256。未列出的扩展尾部在握手间可能变化，符合底层排序规则。
+
+复用同一 wheel，对 Python 3.15 和 3.15t clean interpreter 各跑完整 24 项 Python suite，ClientHello TLS 1.2/1.3、HTTP/2、gzip、代理 CONNECT、证书和 hostname 拒绝、超时、页面资源、Fetch、XHR、Worker 及取消关闭均通过；Rust/Clippy、原生 3 组、SDK 2 组和 wheel smoke 通过。PyO3 wheel/ABI 审计和 Rust 源码布局检查通过。证据在 build/n10/transport-315.json 与 transport-315t.json。最终 wheel SHA-256：72beb195173fc98423dc9a4d17551ae00b43ca98abf3114b9021d117c97c20ab。本批没有升级 wreq、BoringSSL、C++ 或 ABI，也没有运行 Chrome 或整页性能基准；结论只覆盖本机 Transport 回环验收。
+
+## U0–U7 仅使用 wreq
+
+**生产选择**：[core 清单](../src/rust/core/Cargo.toml) 只使用 [wreq `db2e54eb`](https://github.com/0x676e67/wreq/tree/db2e54ebe13d9d26545f11502cc50e3c16922b29)（该提交自报 0.16.1）。没有 wreq-util、第二套生产后端或旧版本分支。见[网络配置](../docs/NETWORK.md)及[依赖准备](../docs/DEVELOPMENT.md#依赖准备)。
+
+### 依赖与交付
+
+- “最新”指选型时已核对的 main 提交。wreq 固定到完整 `rev`，关闭默认特性，显式启用 `tokio-rt`、`webpki-roots`、`http2`、`gzip`。沿用 Tokio；不启用 wreq 自带 Cookie 存储或系统代理。当前修订未提供内置 WebSocket，本轮不扩展 WS，也不因此新增其他 HTTP 客户端。
+- 配套库按[上游锁文件](https://github.com/0x676e67/wreq/blob/db2e54ebe13d9d26545f11502cc50e3c16922b29/Cargo.lock)选择。根 workspace 固定必要的 `[patch.crates-io]`，下游的 patch 不会自动继承。`btls`、`btls-sys`、`tokio-btls` 统一 `bfa08724cc51908c0697129ae73951361ec1a662`，`http2` 用 `ddb99c6db7222b1c3b9c72d1286b22b1dfb32918`，`netty` 用 `921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f`。这些是 wreq 依赖，core 不直接调用 btls 或 BoringSSL FFI。
+- Rust 1.100、MSVC x64、Ninja。正式构建提交锁文件，用 `--locked` 和依赖图审计实际修订；不得依赖开发机 `build/` 路径或浮动分支。更新时整组复核，重跑 U4–U6。新版本依赖不符合要求就阻止升级，运行时不做版本探测或回退。
+
+### 状态与调用边界
+
+```mermaid
+flowchart TD
+    Input[Python Browser / Profile 输入] --> Resolve[Rust TransportConfig 合并及校验]
+    Presets[项目自有 TLS 预设数据] --> Resolve
+    Resolve --> Frozen[不可变有效配置]
+    Frozen --> Client[Profile 首次请求创建 wreq Client]
+    Env[Environment] --> Policy[Session 请求策略]
+    Requests[导航 / 子资源 / Worker / Fetch / XHR / 宿主请求] --> Policy
+    Policy -->|逐跳发送| Client
+    Client -->|响应帧与错误| Policy
+```
+
+- [Python](../src/pyv8c/network.py) 保留 `Browser(transport=...)`、`new_profile(transport=...)`、`transport`、`transport_capabilities`。字典或 JSON 文件只在创建时读一次；同步与异步共用 [PyO3 入口](../src/rust/pyv8c/src/navigation.rs)。不暴露上游 Builder，不在 Python 合并字段。
+- [transport.rs](../src/rust/core/src/transport.rs) 负责解析、继承、冻结和对外快照。`transport/` 下的 `capabilities.rs`、`policy.rs`、`presets.rs` 分别维护后端映射、项目策略和预设。`client.rs` 只将一份最终 `TlsOptions` 交给 wreq，协议上下限也只在其中设置。TLS 1.2 和 1.3 套件分别转换，扩展排序仅限后端已有的扩展。
+- [network.rs](../src/rust/core/src/network.rs) 的 Session 继续拥有逐跳策略、Cookie、CORS、重定向、取消和截止时间。请求头来自 Environment 及请求本身，保持 `redirect(Policy::none())`、默认直连和证书链/主机名校验。预设不能修改信任根、请求头、代理或超时。不使用整组 `emulation()` 覆盖请求策略。
+- 配置可以共享，Client、池、Cookie 和关闭状态只在同一 Profile 内共享。首次联网延迟创建；环境请求头变更重建 Network 时复用已冻结的传输配置。继续使用现有资源票据和任务租约，关闭拒绝新请求、取消在途请求，迟到结果只释放资源。无新增 C++ 或 ABI 路由。
+
+### 配置与预设
+
+默认省略 `transport` 即可联网。保留 `proxy`、`connect_timeout_ms`、`read_timeout_ms`，高级配置仍用 `tls_profile` 和 `tls`。预设只提供 TLS 默认项，不与 IDL、Environment 或 UA 版本自动联动。`chrome145` 与 `chrome154` 的签名偏好不同，详见[当前预设](../docs/NETWORK-TLS-PRESETS.md)。只收录本地互操作验证过的选项；同名版本不承诺与 Chrome 网络栈等价。用户可直接传 JSON 文件组合已有能力，不必为配置值更新重发 wheel；新增底层能力仍要升级并验证。
+
+**合并顺序**：先按叶子字段合并 Browser 和 Profile 显式输入，Profile 优先。`presets::apply` 根据最终预设和协议范围补齐缺项，再统一校验。Browser 保存显式输入及有效快照，Profile 无覆盖时复用快照。不能把补齐后的 Settings 或 `compact()` 输出当作下一层输入。切换预设时排除旧预设派生值，保留用户明确指定的策略。
+
+| 输入 | 目标语义 |
+|---|---|
+| 省略字段、空对象 | 继承；`transport=None` 表示本层没有覆盖 |
+| `tls_profile: null` | 取消预设，保留显式 TLS 设置 |
+| 可清除标量为 `null` | 恢复该项的后端默认；`proxy: null` 明确直连，`ca_pem: null` 恢复默认信任根 |
+| 列表为 `[]` | 清除该列表的继承及预设值，恢复后端默认；非空列表整份替换，不追加。两代 cipher 列表独立 |
+| `false` | 有效的显式布尔值，不等于缺省 |
+
+Rust 在创建时检查重复键、未知项、类型、协议上下限和跨字段约束；无效组合报完整字段路径，不改变已有对象，不自动丢弃冲突项。公开快照只展示有效策略的副本；能力表、解析器和类型声明保持一致。
+
+```python
+from pyv8c import Browser
+
+with Browser(transport={"proxy": "http://127.0.0.1:7890", "connect_timeout_ms": 5000}) as browser:
+    inherited = browser.new_profile()
+    direct = browser.new_profile(transport={"proxy": None, "read_timeout_ms": 15000})
+    # direct 继承 5000 ms 建连预算，独立设置读取预算，不使用代理。
+```
+
+### 实施与验收
+
+| 阶段 | 交付与通过条件 | 状态 |
+|---|---|---|
+| U0 | 独立工程只使用最新 wreq，核对实际依赖、原生链接和本机 HTTPS 回环 | 已完成 |
+| U1 | 隔离副本编译当前 core，验证根 patch、工具链、BoringSSL 准备、全新缓存构建与增量复建；列出必要的源码改动 | 已完成 |
+| U2 | 实现显式输入与快照，验证覆盖、切换、清除、出错原子性及多 Profile 隔离；同步 Python 类型 | 已完成 |
+| U3 | 在隔离候选中接入单一 Client 构造入口与项目预设；验证 TLS 1.3 可独立设置、信任根与协议上下限只有一个来源 | 已完成 |
+| U4 | 用本地页面和服务验证证书/主机名拒绝、HTTP/2、gzip、代理 CONNECT、连接池隔离及取消关闭；覆盖慢消费者、停顿响应帧和绝对截止时间。串行对照 Chrome 145/154 的可观察行为 | 已完成 |
+| U5 | 将通过验证的修订和适配一次切入生产，移除 rc.31 专用逻辑。Rust、原生和 SDK 增量验收，同一 wheel 跑 Python 3.15/3.15t 全量及 ABI 审计 | 已完成 |
+| U6 | 与 N10 同机交替复测整页吞吐、CPU、P95、内存、关闭释放、构建耗时与 wheel 体积，不重录基线 | 已完成 |
+| U7 | 审计生产依赖和交付包，不含 wreq-util 或重复网络栈，更新使用文档、能力边界和升级步骤 | 已完成 |
+
+### U0 Windows 独立验证结果
+
+本机 `build/u0/only` 使用上述六个库对应的固定 Git 源码、独立清单、锁文件和目标目录，应用仅直接依赖 wreq 和 Tokio。Rust 1.100.0 / MSVC x64 下 `cargo build --release --locked --offline` 用时 61 秒（已备好源码及依赖，空目标目录）。`cargo metadata` 确认每个配套包各一份，`wreq-util` 为零。验证时原生产工程和旧探针的 12 份 Cargo 文件摘要未变。
+
+- BoringSSL 子模块是 `427ec40cc8edc545253289232e885708c409e5ea`。完整下载中断后，对该提交用 Git HTTP/1.1 单独浅拉，核对上游 tree 和 `git fsck --strict`。Windows 默认复制源码曾报 OS error 5，改用 `git checkout-index` 导出独立工作副本，`BORING_BSSL_SOURCE_PATH` 交给 btls-sys 按原流程打补丁并编译。该目录会被修改，不能在不同构建之间共用。U1 已在空 Cargo 缓存中复验。
+- 复用 [本地服务](../tools/network-probe/transport.cjs)，未信任临时证书时连接失败；显式信任后，TLS 1.3 两次请求复用连接 1，TLS 1.2 服务使用连接 2。三次均协商 `h2`、返回 HTTP 200 并成功解压 gzip。记录：`build/u0/only/result.json`。这是独立客户端验收，尚未验证生产 wheel、Profile 隔离或完整浏览器行为。
+- 先前两套含 wreq-util 的实验只验证了客户端构造，资料保留在 `build/u0/latest` 和 `build/u0/pinned100`，不作为本方案的依赖或验收依据。
+
+### U1–U5 实现与验证
+
+- **构建。** 原 core 直接换依赖时，唯一的 wreq 编译错误来自旧版 `preserve_tls13_cipher_list`。已移除该分支，使用独立的两代套件配置。Rust 1.100 的严格检查还要求把两处定长分块读取改成数组切片，把一个原子计数器调用改为 `try_update`；内存序、溢出及输入长度处理不变。没有修改 C++、ABI、IDL 或环境档案。
+- **Windows。** [准备脚本](../tools/fetch_rust.py)在临时 Git 仓库浅拉指定提交，只给下载的子进程设置镜像。全新 Cargo 缓存与空目标目录完成离线候选编译和 11 项测试，含直接消费响应帧的补测。Windows 复制整个 BoringSSL 子模块可能在文档文件处报错误 5。[构建脚本](../tools/boringssl.py)校对 btls-sys HEAD 和 gitlink，导出独立源树，保留上游补丁和编译选项，检查并缓存两个静态库及头文件。根工作区构建均使用锁文件和离线模式。
+- **配置。** [Rust 入口](../src/rust/core/src/transport.rs)保留显式输入及最终快照，预设只填省略的字段。回归覆盖跨 Profile 继承、切换及撤销预设、空列表、显式 false、无效合并的原子性。单独指定 TLS 1.3 套件可正常协商，在允许 TLS 1.2 时也能连接只支持 1.2 的本地服务。证书、主机名及协议不兼容仍拒绝，HTTP 和 HTTPS 代理、CONNECT、同 Profile 连接复用及不同 Profile 隔离均通过。
+- **交付。** 通过 Clippy、28 项 Rust 测试、3 项原生测试、2 项 SDK 测试。Python 3.15、3.15t 各通过 25 项公开 API 测试，GIL 分别开启和关闭。两种解释器加载同一份 `_pyv8c.pyd`，PyO3 审计核对了 30 个 wheel 文件及 203 个 SDK 源清单项。wheel SHA-256：`a75b80a96c261b1f85e880ec73792d93a34fd32ab45c310894b95ce876c61df8`。
+- **Chrome。** 本机 Chrome 145.0.7632.162 / 154.0.8030.0（896 / 917 个接口）串行采集，两个 ABI 的 off、bindings、deep 共 12 组对照通过。另用同一份本地 HTTPS 服务做 2 个 Chrome 版本 × 2 个 ABI × 2 个 TLS 版本的 8 组检查。主文档、Fetch、XHR、Worker 的 TLS 版本和 HTTP/2 一致，gzip 解压成功，UA 分别与各自环境一致。Chrome 只在测试进程信任本次临时证书的公钥，生产客户端单独验证证书错误路径。观测范围不包含逐字节的握手等价性。
+
+### U6 整页复测
+
+升级前使用切换时保存的 N10 产物（SHA-256 前缀 `047fa279a354`，包含预设，区别于 N10 初次报告的 `72beb195`）。升级后使用上面的生产 wheel。每次启动校验实际加载的扩展与清单。单进程、1 个 Browser、4 个 Profile、64 个 Page，本地 HTTP/1.1 文档加两个脚本，每页预热两次，5 轮 × 每页 4 次正式导航并校验计算结果。每个组合取 4 个独立进程的中位数，正反交替；16 个进程共校验 67,584 个请求。运行内存为各轮结束的私有内存中位数，非峰值。
+
+| 解释器 / 产物 | 建页 ms/页 | 吞吐 页/s | CPU ms/页 | P95 ms | 运行 MiB | 关闭后 250 ms MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 3.15 N10 | 8.26 | 787.52 | 17.74 | 148.43 | 1177.65 | 52.37 |
+| 3.15 U5 | 8.32 | 789.29 | 17.59 | 153.27 | 1169.71 | 52.69 |
+| 3.15t N10 | 8.48 | 759.23 | 18.42 | 165.76 | 1460.22 | 177.80 |
+| 3.15t U5 | 8.17 | 774.79 | 18.16 | 159.65 | 1319.30 | 168.95 |
+
+3.15 吞吐 +0.23%，P95 +3.26%；3.15t 吞吐 +2.05%，P95 −3.69%。每页 CPU 分别 −0.83% 和 −1.42%。不同进程结果有重叠，前后还包含 Rust 工具链变化。仅报告本机观测，不能据此推断 TLS 握手速度或普遍性能收益。
+
+**关闭与释放。** 64 页实验中，关闭 250 ms 后相对进程初始状态，四个组合的中位数均为 +3 线程、+12 句柄。另在同一进程做 5 轮 Browser 创建和关闭（4 Profile、16 页），4 个组合每次关闭后均未检出 `pyv8c-http`、`pyv8c-page` 线程。额外线程为 asyncio 和 `pyv8c-close` 工作池；事件循环退出后只保留一个关闭池线程。服务端确认操作取消、Page 和 Profile 关闭均断开在途请求。3.15t 的进程私有内存仍高于 3.15，数据不能证明所有堆内存均已返还系统。
+
+**构建与体积。** 同机、离线、8 个编译任务、每版独立空 target，计时包含 release 下的 core 编译和测试。旧清单和锁文件按升级前摘要核对。N10（Rust 1.97.1，8 项）冷 / 热 116.53 / 0.65 秒，U5（Rust 1.100.0，10 项）129.60 / 0.80 秒，其中 BoringSSL 准备 77.49 / 0.34 秒。单次测量，冷构建多 13.07 秒。复用 `build/runtime-ninja` 后完整 `build.ps1 -Wheel` 热验收 17.76 秒，另跑双 ABI 公开 API 全量 13.86 秒。wheel 从 21.38 增至 21.50 MiB（+121,851 字节），扩展从 6.95 增至 7.19 MiB。
+
+### U7 依赖与交付审计
+
+[布局检查](../tools/check_layout.py)核对解析后的工作区依赖，不只读清单。wreq、http2、netty 各一份，btls、btls-sys、tokio-btls 各一份且同源同修订，wreq-util 为零；仅启用上述四项 wreq 特性。wheel 只含一个 Python 扩展和一个引擎 DLL，没有额外 TLS DLL。独立的 `tools/network-probe/Cargo.toml` 留作历史实验，不进根工作区或 wheel。
+
+双版本预设均经实际握手验证，能分别连接本地 TLS 1.3、仅 1.2 的服务。配置 200 ms 时，建连及停顿响应头、正文的失败用时 204–217 ms；持续收到帧可完成，操作绝对截止时间仍生效。该范围不包括 WebSocket 或完整 Chrome 网络行为。
+
+本机记录在 `build/u1-u7/`：`cold-fetch.log`、`first-test.log`、`build-pair.json`、`hotFull.log`、`python.log`、`transport-315*.json`、`compare.log`；`bench/` 下的 `transport-comparison.json`、`images.json`、`nav-summary.json` 和 `retirement-*.json` 记录对照、产物及资源样本。冷下载时 Git 曾提示浅仓库引用未更新；撤去临时镜像后，锁定的对象仍可离线读取、校验和构建。缓存只用于锁定版本，不提供完整上游历史。
+
+## T1–T9 TLS 协议能力与互操作
+
+本轮只实施 T1–T4。保持 U7 锁定的 wreq、btls 与 BoringSSL 修订和既有 Transport、Profile、Session 所有权。Python 负责公开类型和传入配置；Rust 校验并冻结有效策略，首次联网才构造 Client。证书链与主机名校验保持开启，不为追求与某次采样相同而启用旧式 TLS 套件。分别记录本端声明、对端选择、实际处理结果和错误路径。
+
+| 阶段 | 交付与验收 | 状态 |
+|---|---|---|
+| T1 | 将后端可表达能力、项目允许范围、版本预设与有效配置分开。校验不同 Profile 覆盖、清除和出错原子性 | 已完成 |
+| T2 | 细化算法组合校验，区分一般 GREASE、签名算法 GREASE、扩展排列和扩展功能。显式输入优先，保持现有安全套件范围 | 已完成 |
+| T3 | 使用真实 ML-DSA 证书和仅允许对应签名的 TLS 1.3 本地服务，验证三种算法、信任失败与普通证书回归；不混淆签名与验签策略 | 已完成（服务端认证） |
+| T4 | 通过 wreq 的证书编解码器接入 RFC 8879 Brotli，限制解压输出。验证压缩证书、普通证书、损坏数据和长度错误 | 已完成 |
+| T5 | 分开管理 OCSP/SCT 请求、响应获取及实际验证；核实握手期验证入口，覆盖缺失、过期和非法响应 | 待实施 |
+| T6 | 使 Trust Anchor ID 元数据与有效根库同源，处理根库覆盖、更新和缺失映射，验证服务端选链与受控重试 | 待实施 |
+| T7 | 将 ALPS 对端设置交给 HTTP/2 会话校验和应用，验证协商、非法设置及普通 ALPN 回退，评估 wreq 接口缺口 | 待实施 |
+| T8 | 评估 DNS HTTPS 记录、逐端点 ECH 配置、接受状态与认证重试。复用截止时间和取消机制，禁止重复提交请求 | 待实施 |
+| T9 | 完成全链路能力审计、双 ABI 全量、匹配版本 Chrome 对照及性能和关闭释放复测，明确未实现项 | 待实施 |
+
+### T1–T4 验收
+
+- **配置与边界。** [Rust 快照](../src/rust/core/src/transport.rs)保留显式字段，新 Profile 重新按最终预设补缺。分离 `grease`、`grease_sigalgs`、`permute_extensions`、`extension_order` 和 `certificate_compression`；排序不启用扩展。显式顺序与显式随机排列冲突时在创建阶段报错。两种预设在 TLS 1.2 下不派生 ML-DSA 和证书压缩。保持 wreq `db2e54eb`、btls `bfa08724`、BoringSSL `427ec40c`，相对 U7 锁文件只新增 Brotli 及其三项依赖，许可证随 wheel 分发。
+- **签名。** [本地服务](../tools/network-probe/verify_mldsa.py)使用 OpenSSL 3.5.9、临时 CA 和独立叶证书。`chrome154` 与 Chrome 154 在三种单算法服务上分别完成 `CertificateVerify` 0x0904、0x0905、0x0906 并返回 HTTP 200；`chrome145` 与 Chrome 145 均因无共同签名算法被拒。两版 RSA-PSS 正常。wreq 目前共用签名与验签偏好，未验证客户端证书认证。
+- **证书。** [RFC 8879 编解码器](../src/rust/core/src/transport/certificate.rs)限制解压输出为 100 KiB，拒绝截断、尾随及超限数据，btls 校验声明长度。[独立回环服务](../tools/network-probe/verify_certificate.py)记录握手类型 25、Brotli 编号 2；清除配置或对端未启用时使用普通证书（11）。两版 Chrome 和两种 Python 模式遇到截断、解压偏短、偏长均回送 `decode_error`（50）。按服务端握手记录判断；单次服务结束后 Chrome 重试的网络错误不作为证据。
+- **Windows 复测。** 最初 3.15t 的 200 次签名场景中有 4 次 ML-DSA-87 不受信证书的具体警报被 TCP 重置遮蔽。拒绝用例改由 OpenSSL 将完整记录发送至 `CertificateVerify`，在发出 `Finished` 前要求收到预期的未知 CA 或错误主机名警报。成功路径仍执行完整握手。两种模式各重跑 200 次全部通过，不把超时或断连计为通过。
+- **增量构建。** 复用 `build/runtime-ninja`，最后一次 `build.ps1 -Repeat 1 -Wheel` 约 45.36 秒（不含后续独立测试）。Clippy、Rust 30、原生 3、SDK 2 全通过。3.15 和 3.15t 使用同一 `_pyv8c.pyd`，各通过 pytest 25、签名与证书链 23、压缩证书 8 和通用网络回环。PyO3、源码布局、依赖图与 Ruff 检查通过。wheel SHA-256：`041332f62c45397598e55fa4206943d8041a7c3fdee712bfc29ea1dce9b3f127`。
+- **Chrome 对照。** 本机 145.0.7632.162 和 154.0.8030.0，双 ABI 的 off / bindings / deep 共 12 组，TLS 1.2/1.3 页面网络共 8 组。另对 3.15 和 Chrome 分别按版本、域名与 IP 采样，共 48 次成功首握手；剔除随机保留值后签名列表与顺序分别一致（8 / 11 项），签名 GREASE 只在 154 出现，两版均协商 HTTP/2 并声明 Brotli。Chrome 测试进程仅对临时测试公钥设置例外，不据此判断系统根库；pyv8c 独立验证了拒绝路径。未覆盖 T5–T9，未声明整个 ClientHello 相同。
+
+复现命令见 [TLS 本地验证](../docs/NETWORK-TLS-PRESETS.md#本地-https-互操作验证)。本机汇总 `build/t1-t4/verification.json`；对应 `chrome-handshakes.json`、`chrome145-negative.json`、`145/`、`154/`、`mldsa/`、`cert/` 和 `transport-comparison.json` 保存协议证据。
 
 ## W0 已完成：普通 DOM 成员调用协议
 

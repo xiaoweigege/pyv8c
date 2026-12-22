@@ -12,7 +12,7 @@ with Browser() as browser:
     print(page.evaluate("1 + 1"))  # 返回字符串 "2"
 ```
 
-异步入口为 `pyv8c.async_api.Browser`，使用 `async with` 和 `await page.evaluate(...)`。Browser 可用 `idl_path` 选择 Chromium 145 或 154 的运行包，默认 154；环境设置按 Browser 和 Profile 分层覆盖。
+异步入口为 `pyv8c.async_api.Browser`，使用 `async with` 和 `await page.evaluate(...)`。Browser 可用 `idl_path` 选择 Chromium 145 或 154 的运行包，默认 154；环境设置按 Browser 和 Profile 分层覆盖。网络策略可通过 `Browser(transport=...)` 与 `new_profile(transport=...)` 分层配置，见[网络传输](docs/NETWORK.md)。
 
 遇到 IDL 已暴露但尚未实现的 Web API 时，默认在标准错误流提醒一次，脚本继续执行。普通方法和 getter 返回 `undefined`，setter 忽略写入；Promise 接口兑现为 `undefined`，可构造接口保留空实例。每页按成员和操作去重，调用次数可通过 `profile.web_api_overrides.diagnostics()` 查看。占位值不代表功能可用，例如继续对 `undefined` 取属性仍会触发 JS 的 TypeError。详见[占位行为](docs/IDL.md#未实现成员)。
 
@@ -20,13 +20,14 @@ with Browser() as browser:
 
 ## 构建和验收
 
-准备 MSVC x64、CMake、Ninja、Rust、V8 SDK 15.4.68、Python 3.15 和 3.15t、Maturin 与 uv。离线构建需要本地 Cargo 依赖缓存。在仓库根目录执行：
+准备 MSVC x64、CMake、Ninja、LLVM/Clang、Git、Perl、rustup、V8 SDK 15.4.68、Python 3.15 和 3.15t、Maturin 与 uv。仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 1.100.0。首次构建或更新依赖时先联网准备 Cargo 缓存，之后可跳过第一条命令：
 
 ```powershell
-pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThreaded build/visit315t/Scripts/python.exe
+python tools/fetch_rust.py
+pwsh -File ./build.ps1 -BuildDirectory build/runtime-ninja -Wheel -Python build/visit315/Scripts/python.exe -FreeThreaded build/visit315t/Scripts/python.exe
 ```
 
-`-V8Root` 默认指向 `build/v8-sdk/versions/15.4.68/v8`。重复构建复用 `build/runtime`。省略 `-Wheel` 时只构建和验证原生 SDK；带上该参数会在 `build/runtime/wheels/` 生成一个适用于两种解释器的 wheel，并分别安装验收。构建清单见 `build/runtime/staging.json`。
+`-V8Root` 默认指向 `build/v8-sdk/versions/15.4.68/v8`。以上命令复用 `build/runtime-ninja`。省略 `-Wheel` 时只构建和验证原生 SDK；带上该参数会在 `build/runtime-ninja/wheels/` 生成一个适用于两种解释器的 wheel，并分别安装验收。构建清单见 `build/runtime-ninja/staging.json`。
 
 与本机 Chrome 对照时使用 build/verification/chrome145/chrome-win64/chrome.exe 和 build/verification/chrome154/chrome-win64/chrome.exe。两份浏览器用于版本匹配的反射与本地行为 fixture 复核，不是构建依赖，详见 [IDL 对照说明](docs/IDL.md)。
 
@@ -40,7 +41,7 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 数据对象支持 `URL`、`URLSearchParams`、`Blob`、`File`、文本和 Base64 编解码，以及带 ArrayBuffer 转移的 `structuredClone()`。`Blob.text()`、`arrayBuffer()`、`bytes()` 返回 Promise。同一文档中，Blob URL 支持创建、读取和撤销。
 
-页面可使用 `Headers`、`Request`、`Response`、`fetch()`、异步 `XMLHttpRequest` 和 `AbortController`。它们复用 Profile 的网络和 Cookie，默认由 Rust 执行。HTTP 响应完整缓冲后才交付，支持文本、JSON、Blob 和二进制读取；暂不支持 Streams、FormData、同步 XHR 和 XML 文档解析。`page.request()` 是宿主接口，不套用脚本发起请求的 CORS 规则。详见[页面网络与取消](docs/ARCHITECTURE.md#页面网络与取消)。
+页面可使用 `Headers`、`Request`、`Response`、`fetch()`、异步 `XMLHttpRequest` 和 `AbortController`。它们复用 Profile 的网络和 Cookie，默认由 Rust 执行。每个 Profile 的 TLS、HTTP 版本、连接池、超时和显式代理策略在创建时冻结，见[网络传输](docs/NETWORK.md)。HTTP 响应完整缓冲后才交付，支持文本、JSON、Blob 和二进制读取；暂不支持 Streams、FormData、同步 XHR 和 XML 文档解析。`page.request()` 是宿主接口，不套用脚本发起请求的 CORS 规则。详见[页面网络与取消](docs/ARCHITECTURE.md#页面网络与取消)。
 
 动态 DOM 支持普通节点创建、移动、替换、克隆和跨文档收养。`querySelectorAll()` 返回静态列表，`children`、`childNodes`、`getElementsBy*` 会跟随树和相关属性变化。示例：
 

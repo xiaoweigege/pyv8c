@@ -9,7 +9,17 @@ from os import PathLike
 from typing import Any, Coroutine, Self, Unpack
 
 from . import _pyv8c, sync_api
-from .network import Hook, Request, RequestOptions, Response
+from .network import (
+    CipherSuites,
+    Hook,
+    Request,
+    RequestOptions,
+    Response,
+    TLSOptions,
+    Transport,
+    TransportCapabilities,
+    TransportInput,
+)
 from .operation import OperationHandle
 from .trace import (
     TraceBatch,
@@ -31,6 +41,9 @@ __all__ = [
     "run",
     "Request",
     "Response",
+    "Transport",
+    "TLSOptions",
+    "CipherSuites",
     "WebAPIOverrides",
     "TraceBatch",
     "TraceConfig",
@@ -100,9 +113,14 @@ class Browser(_Closable[sync_api.Browser]):
         *,
         idl_path: str | PathLike[str] | None = None,
         environment: sync_api.Input = None,
+        transport: TransportInput = None,
         trace: bool | TraceConfig = False,
     ):
-        super().__init__(sync_api.Browser(idl_path=idl_path, environment=environment, trace=trace))
+        super().__init__(
+            sync_api.Browser(
+                idl_path=idl_path, environment=environment, transport=transport, trace=trace
+            )
+        )
         self._default: Profile | None = None
 
     @property
@@ -110,13 +128,22 @@ class Browser(_Closable[sync_api.Browser]):
         return self._native.idl_version
 
     @property
+    def transport_capabilities(self) -> TransportCapabilities | None:
+        return self._native.transport_capabilities
+
+    @property
     def environment(self) -> sync_api.Environment:
         return self._native.environment
+
+    @property
+    def transport(self) -> Transport | None:
+        return self._native.transport
 
     async def new_profile(
         self,
         *,
         environment: sync_api.Input = None,
+        transport: TransportInput = None,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
         trace: bool | TraceConfig | None = None,
@@ -124,6 +151,7 @@ class Browser(_Closable[sync_api.Browser]):
         profile = await _create(
             self._native.new_profile,
             environment=environment,
+            transport=transport,
             loader=loader,
             interceptor=interceptor,
             trace=trace,
@@ -145,6 +173,10 @@ class Profile(_Closable[sync_api.Profile]):
     @property
     def environment(self) -> sync_api.Environment:
         return self._native.environment
+
+    @property
+    def transport(self) -> Transport | None:
+        return self._native.transport
 
     @property
     def web_api_overrides(self) -> WebAPIOverrides:

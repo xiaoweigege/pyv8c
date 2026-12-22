@@ -2,7 +2,7 @@
 //! into the request data or V8; Rust owns both snapshots and cancellation.
 use crate::{CallbackId, NativeError};
 use pyo3::prelude::*;
-use pyv8c_core::{Hook, HttpError, Request, Response, Session};
+use pyv8c_core::{Hook, HttpError, Request, Response, Session, TransportConfig};
 use std::{cell::Cell, sync::Arc};
 
 pub type Input = (String, String, Vec<(String, String)>, Vec<u8>);
@@ -44,6 +44,37 @@ fn hook(callback: Py<PyAny>) -> PyResult<Hook> {
 }
 
 #[pyclass(frozen)]
+pub struct Transport(TransportConfig);
+
+#[pymethods]
+impl Transport {
+    #[staticmethod]
+    fn capabilities() -> String {
+        TransportConfig::capabilities().to_string()
+    }
+
+    #[new]
+    #[pyo3(signature=(patch=None,base=None))]
+    fn new(patch: Option<&str>, base: Option<&Self>) -> PyResult<Self> {
+        let config = base.map(|base| base.0.clone()).unwrap_or_default();
+        match patch {
+            None => Ok(Self(config)),
+            Some(patch) => config
+                .with_patch(patch)
+                .map(Self)
+                .map_err(|e| NativeError::new_err(format!("invalid transport: {e}"))),
+        }
+    }
+
+    #[getter]
+    fn json(&self) -> PyResult<String> {
+        self.0
+            .json()
+            .map_err(|e| NativeError::new_err(e.to_string()))
+    }
+}
+
+#[pyclass(frozen)]
 pub struct Network {
     transport: Session,
     pub profile: Arc<crate::host::ProfileState>,
@@ -51,18 +82,20 @@ pub struct Network {
 #[pymethods]
 impl Network {
     #[new]
-    #[pyo3(signature=(env,interceptor=None,loader=None))]
+    #[pyo3(signature=(env,config,interceptor=None,loader=None))]
     fn new(
         py: Python<'_>,
         env: &crate::Environment,
+        config: &Transport,
         interceptor: Option<Py<PyAny>>,
         loader: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let env = env.0.clone();
+        let config = config.0.clone();
         let interceptor = interceptor.map(hook).transpose()?;
         let loader = loader.map(hook).transpose()?;
         let transport = py
-            .detach(move || Session::with_hooks(env, interceptor, loader))
+            .detach(move || Session::with_transport(env, config, interceptor, loader))
             .map_err(|e| NativeError::new_err(e.to_string()))?;
         let profile = crate::host::ProfileState::new(&transport).map_err(NativeError::new_err)?;
         Ok(Self { transport, profile })

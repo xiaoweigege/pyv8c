@@ -12,7 +12,7 @@ add_custom_command(OUTPUT "${rust_lib}"
   COMMAND "${CMAKE_COMMAND}" "-DINPUT=${rust_target}/x86_64-pc-windows-msvc/release/pyv8c_bindings.lib"
     "-DOUTPUT=${rust_lib}" "-DAR=${LLVM_AR}" "-DOBJCOPY=${LLVM_OBJCOPY}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/../tools/isolate_std.cmake"
-  DEPENDS ${rust_inputs} ../Cargo.lock ../Cargo.toml ../tools/isolate_std.cmake
+  DEPENDS ${rust_inputs} ../Cargo.lock ../Cargo.toml ../rust-toolchain.toml ../tools/isolate_std.cmake
     ../envs/145.0.7632.162.json ../envs/154.0.8030.0.json
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(bindings_archive DEPENDS "${rust_lib}")

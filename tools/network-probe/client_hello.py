@@ -1,0 +1,111 @@
+"""Loopback TLS interop fixture. Expose algorithm IDs, never raw handshake data."""
+
+import json
+import ssl
+import struct
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+
+
+class _Reader:
+    def __init__(self, data):
+        self.data = memoryview(data)
+
+    def take(self, count):
+        if count > len(self.data):
+            raise ValueError("Truncated TLS vector")
+        field, self.data = self.data[:count], self.data[count:]
+        return field
+
+    def number(self, size=2):
+        return int.from_bytes(self.take(size), "big")
+
+    def vector(self, size=2):
+        return self.take(self.number(size))
+
+    def ids(self):
+        return [n for (n,) in struct.iter_unpack("!H", self.vector())]
+
+
+def _capture(sock, direction, version, content_type, msg_type, data):
+    # OpenSSL supplies an entire handshake message after TCP and record
+    # reassembly. Ignore the second ClientHello after a HelloRetryRequest.
+    if direction != "read" or content_type != 22 or msg_type != 1 or hasattr(sock, "hello"):
+        return
+    hello = _Reader(data)
+    hello.take(4 + 2 + 32)  # Handshake header, legacy version and random.
+    hello.vector(1)  # Legacy session ID.
+    info = dict(cipher=hello.ids(), curves=[], sigalgs=[], key_shares=[], extensions=[])
+    hello.vector(1)  # Legacy compression methods.
+    extensions = _Reader(hello.vector() if hello.data else b"")
+    while extensions.data:
+        kind = extensions.number()
+        info["extensions"].append(kind)
+        payload = _Reader(extensions.vector())
+        if kind == 10:
+            info["curves"] = payload.ids()
+        elif kind == 13:
+            info["sigalgs"] = payload.ids()
+        elif kind == 51:
+            shares = _Reader(payload.vector())
+            while shares.data:
+                info["key_shares"].append(shares.number())
+                shares.vector()  # Skip the key exchange bytes.
+    sock.hello = info
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.close_connection = True
+        body = json.dumps(
+            {
+                **self.connection.hello,
+                "version": self.connection.version(),
+                "negotiated_cipher": self.connection.cipher()[0],
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class HelloServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, cert, key, timeout=3):
+        self.handshake_timeout = timeout
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(cert, key)
+        self.context.set_alpn_protocols(["http/1.1"])
+        self.context._msg_callback = _capture
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.url = f"https://127.0.0.1:{self.server_port}/"
+        self.thread = threading.Thread(target=self.serve_forever, args=(0.05,))
+
+    def process_request_thread(self, request, client_address):
+        with request:
+            request.settimeout(self.handshake_timeout)
+            try:
+                stream = self.context.wrap_socket(request, server_side=True)
+            except ConnectionError, ssl.SSLError, TimeoutError:
+                return  # Includes expected certificate or protocol rejection.
+            super().process_request_thread(stream, client_address)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.shutdown()
+        self.thread.join()
+        self.server_close()

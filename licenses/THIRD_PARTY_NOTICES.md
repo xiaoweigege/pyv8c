@@ -7,7 +7,9 @@
 - MIT 只要求保留版权与许可声明；但 **V8 与 Chromium 的 BSD-3-Clause 明确要求二进制分发时在随附文档或其他材料中复制版权声明、条件列表与免责声明**，因此本文件必须随 wheel 一同分发，不可只放在网页上。
 - 下文的版本号来自归档的 `legacy/CHROMIUM_VERSION` 与 `legacy/pyv8/V8_VERSION`；使用外部 V8 或自定义 ICU 数据构建时，必须另行核对实际版本及其许可。Python 依赖以实际安装环境为准。
 
-新工程以根目录 Cargo.lock 为 Rust 依赖版本依据，包括 PyO3、wreq、wreq-util 和 Tokio。公开发布前需核对实际静态链接依赖、V8 SDK 和 ICU 数据的声明。
+Rust 依赖版本以根目录 Cargo.lock 为准，包括 PyO3、wreq、btls、http2、netty 和 Tokio。btls-sys 使用其 Git 子模块指定的 BoringSSL。公开发布前需核对实际静态链接依赖、V8 SDK 和 ICU 数据的声明。
+
+TLS 证书压缩（RFC 8879）使用 `brotli` 9.1.3（BSD-3-Clause AND MIT）、`brotli-decompressor` 6.3.2（清单标注 BSD-3-Clause/MIT）、`alloc-no-stdlib` 3.0.0 和 `alloc-stdlib` 0.3.0（均为 BSD-3-Clause）。上游来源、版权声明及许可原文见 [BROTLI-RUST-CRATES-LICENSES.txt](third_party_licenses/BROTLI-RUST-CRATES-LICENSES.txt)。
 
 > 本文件用于履行署名与告知义务，不构成法律意见。
 

@@ -11,7 +11,18 @@ from pathlib import Path
 from typing import Self, Unpack
 
 from . import _pyv8c
-from .network import Hook, Request, RequestOptions, Response, _bind
+from .network import (
+    CipherSuites,
+    Hook,
+    Request,
+    RequestOptions,
+    Response,
+    TLSOptions,
+    Transport,
+    TransportCapabilities,
+    TransportInput,
+    _bind,
+)
 from .operation import OperationHandle
 from .trace import (
     TraceBatch,
@@ -34,6 +45,9 @@ __all__ = [
     "Page",
     "Request",
     "Response",
+    "Transport",
+    "TLSOptions",
+    "CipherSuites",
     "WebAPIOverrides",
     "TraceBatch",
     "TraceConfig",
@@ -72,12 +86,24 @@ type Environment = dict[str, dict[str, object]]
 type Input = str | PathLike[str] | Environment | None
 
 
-def _input(value: Input) -> str | None:
+def _input(value: Input | TransportInput) -> str | None:
     if value is None:
         return None
     if isinstance(value, dict):
         return json.dumps(value, allow_nan=False)
     return Path(value).read_text(encoding="utf-8")
+
+
+def _transport(
+    value: TransportInput, base: _pyv8c.Transport | None = None
+) -> _pyv8c.Transport | None:
+    if value is None and base is not None:
+        return base
+    if hasattr(_pyv8c, "Transport"):
+        return _pyv8c.Transport(_input(value), base)
+    if value is not None:
+        raise _pyv8c.NativeError("Network support was not built into this wheel")
+    return None
 
 
 class Browser:
@@ -86,10 +112,12 @@ class Browser:
         *,
         idl_path: str | PathLike[str] | None = None,
         environment: Input = None,
+        transport: TransportInput = None,
         trace: bool | TraceConfig = False,
     ):
         _pyv8c.guard()
         self._trace = _resolve(trace)
+        self._transport = _transport(transport)
         default = Path(__file__).parent / "idl" / "idl.zip"
         raw = (default if idl_path is None else Path(idl_path)).read_bytes()
         self._idl = _pyv8c.FrozenIdl(raw)
@@ -108,8 +136,16 @@ class Browser:
         return self._version
 
     @property
+    def transport_capabilities(self) -> TransportCapabilities | None:
+        return None if self._transport is None else json.loads(self._transport.capabilities())
+
+    @property
     def environment(self) -> Environment:
         return json.loads(self._environment.json)
+
+    @property
+    def transport(self) -> Transport | None:
+        return None if self._transport is None else json.loads(self._transport.json)
 
     def __enter__(self) -> Self:
         return self
@@ -121,6 +157,7 @@ class Browser:
         self,
         *,
         environment: Input = None,
+        transport: TransportInput = None,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
         trace: bool | TraceConfig | None = None,
@@ -130,7 +167,12 @@ class Browser:
             if self._closed:
                 raise _closed("Browser")
             profile = Profile(
-                self, environment, loader=loader, interceptor=interceptor, trace=trace
+                self,
+                environment,
+                transport=transport,
+                loader=loader,
+                interceptor=interceptor,
+                trace=trace,
             )
             self._profiles.add(profile)
             return profile
@@ -161,12 +203,14 @@ class Profile:
         browser: Browser,
         environment: Input = None,
         *,
+        transport: TransportInput = None,
         loader: Hook | None = None,
         interceptor: Hook | None = None,
         trace: bool | TraceConfig | None = None,
     ):
         self.browser = browser
         self._trace = _resolve(trace, browser._trace)
+        self._transport = _transport(transport, browser._transport)
         self._environment = (
             browser._environment
             if environment is None
@@ -174,11 +218,9 @@ class Profile:
         )
         self._lock = threading.RLock()
         self._network: _pyv8c.Network | None
-        if hasattr(_pyv8c, "Network"):
+        if self._transport is not None:
             self._hooks = (_bind(interceptor), _bind(loader))
-            self._network = _pyv8c.Network(
-                self._environment, *(weakref.proxy(fn) if fn else None for fn in self._hooks)
-            )
+            self._network = self._make_network(self._environment)
         elif interceptor is not None or loader is not None:
             raise _pyv8c.NativeError("Network support was not built into this wheel")
         else:
@@ -187,25 +229,28 @@ class Profile:
         self._closed = False
         self._pages: weakref.WeakSet[Page] = weakref.WeakSet()
 
+    def _make_network(self, environment: _pyv8c.Environment) -> _pyv8c.Network:
+        assert self._transport is not None
+        return _pyv8c.Network(
+            environment, self._transport, *(weakref.proxy(fn) if fn else None for fn in self._hooks)
+        )
+
     def _apply_override_environment(
         self, environment: _pyv8c.Environment, headers_changed: bool
     ) -> None:
-        network = None
         if headers_changed and self._network is not None:
-            interceptor, loader = self._hooks
-            network = _pyv8c.Network(
-                environment,
-                weakref.proxy(interceptor) if interceptor else None,
-                weakref.proxy(loader) if loader else None,
-            )
+            network = self._make_network(environment)
             self._network.close()
-        self._environment = environment
-        if network is not None:
             self._network = network
+        self._environment = environment
 
     @property
     def environment(self) -> Environment:
         return json.loads(self._environment.json)
+
+    @property
+    def transport(self) -> Transport | None:
+        return None if self._transport is None else json.loads(self._transport.json)
 
     def __enter__(self) -> Self:
         return self

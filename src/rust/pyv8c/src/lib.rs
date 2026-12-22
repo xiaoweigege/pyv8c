@@ -354,7 +354,10 @@ fn _pyv8c(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Environment>()?;
     module.add_function(wrap_pyfunction!(guard, module)?)?;
     #[cfg(feature = "navigation")]
-    module.add_class::<navigation::Network>()?;
+    {
+        module.add_class::<navigation::Transport>()?;
+        module.add_class::<navigation::Network>()?;
+    }
     let error = module.py().get_type::<NativeError>();
     error.setattr("status", 15)?;
     module.add("NativeError", error)?;

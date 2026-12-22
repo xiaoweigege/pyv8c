@@ -72,6 +72,7 @@ def verify_native(native_dir: Path, source_root: Path, staging):
         for name in (
             "Cargo.toml",
             "Cargo.lock",
+            "rust-toolchain.toml",
             "CMakeLists.txt",
             "pyproject.toml",
             "tools/isolate_std.cmake",

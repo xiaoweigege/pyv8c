@@ -6,3 +6,10 @@ default-members = ["src/rust/idl", "src/rust/web", "src/rust/bindings"]
 
 [profile.release]
 panic = "unwind"
+
+[patch.crates-io]
+btls = { git = "https://github.com/0x676e67/btls", rev = "bfa08724cc51908c0697129ae73951361ec1a662" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "bfa08724cc51908c0697129ae73951361ec1a662" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "bfa08724cc51908c0697129ae73951361ec1a662" }
+http2 = { git = "https://github.com/0x676e67/http2", rev = "ddb99c6db7222b1c3b9c72d1286b22b1dfb32918" }
+netty = { git = "https://github.com/0x676e67/netty", rev = "921432bf5d3a7531d9764c4c0e81f9e5a29e5d0f" }

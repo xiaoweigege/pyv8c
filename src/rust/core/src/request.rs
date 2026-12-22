@@ -185,9 +185,14 @@ impl Request {
         if !self.body.is_empty() {
             request = request.body(self.body.clone());
         }
-        request
-            .send()
-            .await
-            .with_context(|| format!("{} {url}", self.method))
+        request.send().await.map_err(|error| {
+            let phase = match (error.is_timeout(), error.is_connect()) {
+                (true, true) => "connection timed out",
+                (true, false) => "timed out waiting for response headers",
+                (false, true) => "connection failed",
+                (false, false) => "request failed",
+            };
+            anyhow::Error::new(error).context(format!("{} {url}: {phase}", self.method))
+        })
     }
 }

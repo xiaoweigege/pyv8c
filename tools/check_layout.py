@@ -30,6 +30,38 @@ HEAVY = {
 }
 
 
+def check_transport(packages, nodes):
+    # Validate the resolved production workspace, not the standalone network probe.
+    expected = {"wreq", "btls", "btls-sys", "tokio-btls", "http2", "netty"}
+    found = {}
+    for node in nodes:
+        package = packages[node["id"]]
+        name = package["name"]
+        if name in {"wreq-util", "reqwest", "hyper", "rustls", "native-tls", "openssl", "h2"}:
+            raise ValueError(f"Unexpected transport dependency: {name}")
+        if name not in expected:
+            continue
+        repo = "btls" if name in {"btls-sys", "tokio-btls"} else name
+        source = package["source"] or ""
+        prefix = f"git+https://github.com/0x676e67/{repo}?rev="
+        if name in found or not re.fullmatch(re.escape(prefix) + r"([0-9a-f]{40})#\1", source):
+            raise ValueError(f"Expected a single pinned {name}, got {source}")
+        if name == "wreq" and set(node["features"]) != {
+            "tokio-rt",
+            "webpki-roots",
+            "http2",
+            "gzip",
+        }:
+            raise ValueError(f"Unexpected wreq features: {node['features']}")
+        if name == "btls-sys" and node["features"]:
+            raise ValueError("BoringSSL cache requires the standard btls-sys build")
+        found[name] = source
+    if missing := expected - found.keys():
+        raise ValueError(f"Missing transport dependencies: {sorted(missing)}")
+    if not found["btls"] == found["btls-sys"] == found["tokio-btls"]:
+        raise ValueError("btls crates must use the same source revision")
+
+
 def cargo_graph():
     # Cargo metadata needs platform filtering to work with a Windows-only
     # offline cache. Do not select all features or compile a build script.
@@ -51,6 +83,7 @@ def cargo_graph():
     if Path(meta["workspace_root"]).resolve() != REPO:
         raise ValueError("a different Cargo workspace captured this source tree")
     packages = {p["id"]: p for p in meta["packages"]}
+    check_transport(packages, meta["resolve"]["nodes"])
     local = {}
     for key, package in packages.items():
         if package["source"] is not None:

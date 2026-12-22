@@ -216,13 +216,13 @@ impl Surface {
         for row in top as usize..bottom.ceil() as usize {
             let start = (row * width + left as usize) * 4;
             let end = (row * width + right.ceil() as usize) * 4;
-            let line = &mut self.pixels[start..end];
+            let (line, _) = self.pixels[start..end].as_chunks_mut::<4>();
             if solid {
-                line.as_chunks_mut::<4>().0.fill(color);
+                line.fill(color);
                 continue;
             }
             let dy = bottom.min(row as f64 + 1.) - top.max(row as f64);
-            for (index, pixel) in line.chunks_exact_mut(4).enumerate() {
+            for (index, pixel) in line.iter_mut().enumerate() {
                 let col = (left as usize + index) as f64;
                 let coverage = dy * (right.min(col + 1.) - left.max(col));
                 let src = coverage * alpha;

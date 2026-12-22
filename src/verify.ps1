@@ -33,6 +33,7 @@ function Get-SourceManifest {
         "$PSScriptRoot/verify.ps1",
         "$PSScriptRoot/../Cargo.toml",
         "$PSScriptRoot/../Cargo.lock",
+        "$PSScriptRoot/../rust-toolchain.toml",
         "$PSScriptRoot/../CMakeLists.txt",
         "$PSScriptRoot/../tools/isolate_std.cmake",
         "$PSScriptRoot/../pyproject.toml"

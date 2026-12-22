@@ -26,6 +26,7 @@ def sdk_sources(src: Path, sdk: Path, navigation: bool) -> str:
     required = {
         "../Cargo.toml",
         "../Cargo.lock",
+        "../rust-toolchain.toml",
         "../CMakeLists.txt",
         "../pyproject.toml",
         "../tools/isolate_std.cmake",
@@ -161,6 +162,12 @@ def main() -> None:
                 env.setdefault("LIBCLANG_PATH", str(Path(clang).parent))
             if git and not shutil.which("perl"):
                 env["PATH"] += os.pathsep + str(Path(git).parents[1] / "usr/bin")
+            env["BORING_BSSL_PATH"] = subprocess.check_output(
+                [sys.executable, root / "tools/boringssl.py", env["CARGO_TARGET_DIR"]],
+                cwd=root,
+                env=env,
+                text=True,
+            ).strip()
         subprocess.run(
             [
                 "maturin",

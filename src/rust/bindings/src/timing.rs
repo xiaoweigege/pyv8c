@@ -27,7 +27,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
     static NEXT_REALM: AtomicU32 = AtomicU32::new(1);
     catch_unwind(AssertUnwindSafe(|| {
         let realm = NEXT_REALM
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .ok()?;
         session.timelines.insert(
             realm,

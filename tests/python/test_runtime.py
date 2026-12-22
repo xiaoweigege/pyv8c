@@ -5,7 +5,10 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from pyv8c import Browser, NativeError, Response
+from pyv8c.async_api import Browser as AsyncBrowser
 from src.tests import wheel
 
 test_isolation = wheel.check_sync
@@ -19,6 +22,104 @@ test_dom_events = wheel.check_dom_events
 test_timers = wheel.check_timers
 test_messaging = wheel.check_messaging
 test_stylesheets = wheel.check_stylesheets
+
+
+def test_transport_snapshots_and_profile_isolation(tmp_path):
+    source = tmp_path / "transport.json"
+    source.write_text('{"read_timeout_ms":500}')
+    with Browser(transport=source) as browser:
+        capabilities = browser.transport_capabilities
+        assert capabilities["tls_fields"][-1] == "grease"
+        assert capabilities["certificate_compression"] == ["brotli"]
+        assert {"mldsa44", "mldsa65", "mldsa87"} <= set(capabilities["sigalgs"])
+        assert capabilities["cipher_suites"]["tls13"] == [
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+        ]
+        source.write_text('{"connect_timeout_ms":1000}')
+        first = browser.new_profile(transport=source)
+        source.write_text('{"tls":{"max_version":"1.3"}}')
+        second = browser.new_profile(transport=source)
+        assert first.transport["connect_timeout_ms"] == 1000
+        assert first.transport["read_timeout_ms"] == 500
+        assert second.transport["tls"]["max_version"] == "1.3"
+        assert browser.new_page().profile.transport == browser.transport
+        first.transport["read_timeout_ms"] = 1
+        assert first.transport["read_timeout_ms"] == 500
+        second.transport["tls"]["max_version"] = "1.2"
+        assert second.transport["tls"]["max_version"] == "1.3"
+        with pytest.raises(NativeError, match="transport.tls.verify"):
+            browser.new_profile(transport={"tls": {"verify": False}})
+        assert second.transport["read_timeout_ms"] == 500
+
+    async def concurrent_profiles():
+        options = {"proxy": "http://127.0.0.1:1"}
+        async with AsyncBrowser(transport=options) as browser:
+            options.clear()
+            # A local response must not contact the configured, unreachable proxy.
+            profiles = await asyncio.gather(
+                *(
+                    browser.new_profile(
+                        transport={"proxy": route}, loader=lambda _: Response(200, b"ok")
+                    )
+                    for route in (None, browser.transport["proxy"])
+                )
+            )
+            assert [p.transport.get("proxy") for p in profiles] == [None, "http://127.0.0.1:1"]
+            pages = await asyncio.gather(*(p.new_page() for p in profiles))
+            results = await asyncio.gather(*(p.request("https://fixture.invalid/") for p in pages))
+            assert [r.body for r in results] == [b"ok", b"ok"]
+
+    asyncio.run(concurrent_profiles())
+
+
+def test_transport_preset_switch_and_clear_keep_only_explicit_fields():
+    tls = {"min_version": "1.3", "grease": False, "curves": ["P-256"]}
+    with Browser(transport={"tls_profile": "chrome145", "tls": tls}) as browser:
+        original = browser.transport
+        assert original["tls"]["sigalgs"]
+        assert "mldsa44" not in original["tls"]["sigalgs"]
+        assert original["tls"]["certificate_compression"] == ["brotli"]
+        assert original["tls"]["permute_extensions"] is True
+        with browser.new_profile(transport={"tls_profile": None}) as cleared:
+            assert cleared.transport == {"tls": tls}
+
+        custom = {"grease_sigalgs": True, "extension_order": ["supported_groups"]}
+        with browser.new_profile(transport={"tls_profile": "chrome154", "tls": custom}) as profile:
+            effective = profile.transport["tls"]
+            assert effective["sigalgs"] == [
+                "mldsa44",
+                "mldsa65",
+                "mldsa87",
+                *original["tls"]["sigalgs"],
+            ]
+            assert not effective.get("permute_extensions")
+            assert effective["grease_sigalgs"] and not effective["grease"]
+
+        reset = {
+            "curves": [],
+            "sigalgs": [],
+            "certificate_compression": [],
+            "permute_extensions": None,
+        }
+        switched = {"tls_profile": "chrome154", "tls": reset}
+        with browser.new_profile(transport=switched) as profile:
+            snapshot = profile.transport
+            assert snapshot["tls_profile"] == "chrome154"
+            assert snapshot["tls"]["min_version"] == "1.3"
+            assert snapshot["tls"]["grease"] is False
+            assert not snapshot["tls"].get("curves")
+            assert not snapshot["tls"].get("sigalgs")
+            assert not snapshot["tls"].get("grease_sigalgs")
+            assert "certificate_compression" not in snapshot["tls"]
+            assert "permute_extensions" not in snapshot["tls"]
+            with pytest.raises(NativeError, match=r"transport[.]tls[.]permute_extensions"):
+                browser.new_profile(transport={"tls": {**custom, "permute_extensions": True}})
+            with pytest.raises(NativeError, match=r"transport[.]tls"):
+                browser.new_profile(transport={"tls_profile": None, "tls": {"max_version": "1.2"}})
+            assert profile.transport == snapshot
+        assert browser.new_profile().transport == browser.transport == original
 
 
 def test_storage_lifetimes_and_atomic_writes():

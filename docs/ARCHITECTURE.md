@@ -126,8 +126,10 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 ## 页面网络与取消
 
+- **配置。** Rust [TransportConfig](../src/rust/core/src/transport.rs) 分开保存显式输入和有效快照。Profile 无覆盖时共享 Browser 的不可变配置；有覆盖时先合并显式字段，再由[预设](../src/rust/core/src/transport/presets.rs)补齐省略项。[后端映射](../src/rust/core/src/transport/capabilities.rs)提供可表达的参数，[策略校验](../src/rust/core/src/transport/policy.rs)限定允许的选项和组合。仅[客户端构造入口](../src/rust/core/src/transport/client.rs)把有效设置传给 wreq。配置共享不意味着共享连接池、Cookie 或取消状态。
+- **TLS 握手。** wreq、btls 和 BoringSSL 负责协商、证书链与主机名校验。Rust [证书编解码器](../src/rust/core/src/transport/certificate.rs)只处理 RFC 8879 消息，限制解压输出并拒绝截断或尾随数据。btls 核对声明长度。HTTP 内容解码和页面资源策略不介入握手。
 - **提交。** [Rust 数据绑定](../src/rust/bindings/src/data.rs)在链接签名时选择执行模块。[`Headers`、`Request`、`Response`](../src/rust/web/src/http.rs)持有请求头和不可变字节快照；克隆后各自记录消费状态。JS 参数转换、迭代和 getter 全部在 owner 上结束后才交给 Rust。[Realm 请求表](../src/rust/bindings/src/data/network.rs)为每次操作分配票据。Blob URL 在发起时取得快照，结果仍异步交付。
-- **传输。** 建页时绑定 Profile 网络会话。发件箱非空时，[owner](../src/rust/host-client/src/owner/resources.rs)先复制借用的元数据和字节，再交给[共享请求循环](../src/rust/core/src/network.rs)。[脚本请求策略](../src/rust/core/src/fetch.rs)逐跳检查来源、模式、凭据、重定向、CORS 预检及响应头暴露。只有显式配置的 interceptor 或 loader 进入 Python。脚本策略不改变宿主 `page.request()` 的语义。
+- **传输。** Browser / Profile 创建时冻结 [Transport](NETWORK.md) 快照。建页绑定 Profile 网络会话，首次请求时据此创建一份 wreq Client 和连接池；调整环境请求头而重建 Network 时沿用同一快照。导航、文档资源、Worker、Fetch、XHR、CORS 预检与宿主请求共用会话。[owner](../src/rust/host-client/src/owner/resources.rs)复制借用的元数据和字节，再交给[共享请求循环](../src/rust/core/src/network.rs)。[脚本请求策略](../src/rust/core/src/fetch.rs)逐跳检查来源、模式、凭据、重定向、CORS 预检及响应头暴露。只有显式配置的 interceptor 或 loader 进入 Python。脚本策略不改变宿主 `page.request()` 的语义。客户端策略不会在已有连接上热更新。
 - **Cookie。** 文档快照不保存 Cookie。读取 `document.cookie` 时按文档的有效 URL 同步查询当前 Profile 的[网络 Cookie 表](../src/rust/core/src/cookies.rs)，沿用路径、域名和有效期筛选，排除 HttpOnly。跨 DLL 只传只读查询回调和本次调用内有效的字节视图。
 - **响应。** XHR 构造时登记唯一所属 Realm，借用 getter 或方法仍操作原对象。Fetch 中止按请求所属 Realm 和票据拒绝 Promise。iframe 替换或移除时，先按票据取消在途 Fetch，再在原 Realm 拒绝 Promise；嵌套调用不会抢先执行微任务。Request、Response 和 XHR 共享不可变 Blob 租约，生成可写 JS 缓冲时复制一次；XHR 的 `open()` 和 `abort()` 在新回调前通知 V8 释放上一代缓存。
 - **交付。** I/O 完成唤醒现有 owner 通道，校验关闭状态、文档代次和票据。接收阶段只登记结果，执行阶段才从 Rust 时间线取一个任务。C++ 按通用指令兑现或拒绝 Promise，或执行受信事件派发。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行监听器后重验代次，重入 `open()`、`abort()` 时停止旧事件序列。异步 XHR 在收到完整响应后分阶段派发，不提供逐块下载进度。

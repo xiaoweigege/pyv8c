@@ -1,8 +1,12 @@
-# 统一网络传输原型
+# 网络回环验证
+
+正式 wheel 使用根工作区锁定的 wreq。[verify_transport.py](verify_transport.py) 检查 HTTPS、代理、连接复用与隔离、超时和取消；[verify_mldsa.py](verify_mldsa.py) 检查 TLS 1.3 签名与证书链；[verify_certificate.py](verify_certificate.py) 使用[独立服务端](certificate_server.cpp)检查 RFC 8879 Brotli 证书压缩。命令及范围见[生产回环验证](../../docs/NETWORK-TLS-PRESETS.md#本地-https-互操作验证)。这些验证均不依赖本目录的 Rust 实验工程。
+
+## 独立的 HTTP 与 WebSocket 实验
 
 本工具验证 HTTP/HTTPS 和 WS/WSS 能否复用 wreq Client 的 TLS、代理及浏览器模拟配置。它是独立实验，不依赖 V8、PyO3 或生产 Runtime，不修改生产 workspace/Cargo.lock，不提供框架兼容回退。
 
-正式项目启用的特性、运行时可配置范围与两版 wreq 的回环实测见 [N0 网络传输能力审查](../../refactoring-plan/PLAN.md#n0-网络传输能力审查)。
+实验的 Cargo.toml 和 Cargo.lock 不属于生产工作区。生产版本及验收见 [U0–U7](../../refactoring-plan/PLAN.md#u0u7-仅使用-wreq)。
 
 ## 版本与构建
 

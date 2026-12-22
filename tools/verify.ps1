@@ -21,9 +21,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { throw 'MSVC environment did not expose cl.exe' }
 }
-# The cmake-rs build scripts use CMAKE_GENERATOR. Keep them on Ninja so the
-# BoringSSL build avoids MSBuild FileTracker failures under the Windows runner.
-$env:CMAKE_GENERATOR='Ninja'
+$previousBssl=$env:BORING_BSSL_PATH
 Push-Location -LiteralPath $rootPath
 try {
     & "$rootPath/src/verify.ps1" -Navigation -Sdk -CompileOnly -V8Root $V8Root -BuildDirectory $BuildDirectory
@@ -32,13 +30,9 @@ try {
     if (!$CargoDirectory) { $CargoDirectory=Join-Path $buildPath 'python-target' }
     $env:PYV8C_RUNTIME_SDK=$sdkPath
     $env:CARGO_TARGET_DIR=[IO.Path]::GetFullPath($CargoDirectory,$rootPath)
-    if (!$env:LIBCLANG_PATH) { $env:LIBCLANG_PATH=Split-Path -Parent (Get-Command clang.exe).Source }
-    if (!(Get-Command perl.exe -ErrorAction SilentlyContinue)) {
-        $gitRoot=Split-Path -Parent (Split-Path -Parent (Get-Command git.exe).Source)
-        $env:PATH += [IO.Path]::PathSeparator + (Join-Path $gitRoot 'usr/bin')
-    }
     cargo fmt --all --check
     if ($LASTEXITCODE) { throw 'Rust formatting failed' }
+    & "$PSScriptRoot/prepare-transport.ps1" $env:CARGO_TARGET_DIR
     $selection=@('--offline','--locked','--release','--workspace','--exclude','pyv8c-python')
     cargo clippy @selection --all-targets -- -D warnings
     if ($LASTEXITCODE) { throw 'Rust Clippy failed' }
@@ -75,4 +69,7 @@ try {
     $artifacts=Get-ChildItem -LiteralPath $sdkPath -File | Get-FileHash -Algorithm SHA256
     @{passed=$true; repeat=$Repeat; hashes=$artifacts | Select-Object Path,Hash} |
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$buildPath/verification.json" -Encoding utf8NoBOM
-} finally { Pop-Location }
+} finally {
+    $env:BORING_BSSL_PATH=$previousBssl
+    Pop-Location
+}

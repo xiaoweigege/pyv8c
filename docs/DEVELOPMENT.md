@@ -31,13 +31,28 @@
 - 只有跨 DLL 的布局才放 src/abi/。不因内部函数调用新增 ABI。
 - C++/Rust 通用回归分别放 src/tests/ 与领域 crate 的 tests；用户 API 测试放 tests/python/。只为可观察的重要行为写测试，避免重复镜像实现的测试。
 
+## 依赖准备
+
+Windows x64 使用 MSVC、Ninja、CMake、LLVM/Clang、Git、Perl 和 rustup。仓库根目录的 `rust-toolchain.toml` 固定 Rust 1.100.0、Clippy 和 rustfmt。首次构建或更新锁文件后，先在根目录运行：
+
+    python tools/fetch_rust.py
+    python tools/check_layout.py
+
+只有准备依赖需要联网。脚本优先检查离线缓存，缺失时通过临时浅仓库获取 btls-sys 指定的 BoringSSL 提交。正式构建从 Cargo 的 Git 检出导出独立副本，让 btls-sys 在副本内打补丁和编译。Clippy、Rust 测试与 wheel 共用 `python-target/boringssl` 下的库和头文件。不要自行设置 `BORING_BSSL_*`，也不要并行向同一构建目录写入。
+
+升级网络依赖时，按上游锁文件一起核对 core 的 wreq、根清单中的 btls 三个包、http2 和 netty 的完整 Git 修订。核对 btls-sys 中 `deps/boringssl` 的 gitlink，按需更新 `tools/fetch_rust.py` 的 `REVISION`。检查 Cargo.lock 的变更范围及实际启用的 feature，然后运行下方完整验收、[本地 HTTPS 回环](NETWORK-TLS-PRESETS.md#本地-https-互操作验证)和整页对照。生产依赖图以根工作区为准，`tools/network-probe` 的独立 Cargo 工程不参与打包。
+
 ## 验收流程
 
 先运行受影响的定向测试，再扩大范围。日常增量路径复用已有 build 目录：
 
     pwsh -NoProfile -File tools/verify-incremental.ps1 -BuildDirectory build/runtime-ninja
 
-该脚本只构建绑定、Realm 及默认 Rust crate，不重建 V8、Engine SDK 或 wheel。涉及 C ABI、发布产物、依赖图、导航或跨语言生命周期时，使用完整 SDK 验收：
+默认只构建绑定、Realm 及默认 Rust crate，不重建 V8、Engine SDK 或 wheel。只改网络策略时，可指定 core，与完整构建共用 `python-target`：
+
+    pwsh -NoProfile -File tools/verify-incremental.ps1 -BuildDirectory build/runtime-ninja -RustPackage pyv8c-core -Clippy
+
+涉及 C ABI、发布产物、依赖图、导航或跨语言生命周期时，使用完整 SDK 验收：
 
     pwsh -NoProfile -File tools/verify.ps1 -BuildDirectory build/runtime-ninja -Repeat 1
 

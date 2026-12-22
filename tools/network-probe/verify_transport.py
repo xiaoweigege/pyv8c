@@ -1,0 +1,321 @@
+"""Run the installed wheel against a local TLS/HTTP2 fixture, without changing its venv."""
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def wait_for(read, expected):
+    deadline = time.monotonic() + 2
+    while True:
+        value = read()
+        if value == expected:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError((expected, value))
+
+
+def verify_page(browser, origin, version):
+    config = {"tls": {"min_version": version, "max_version": version}}
+    with browser.new_profile(transport=config) as profile:
+        ua = "pyv8c-transport-test"
+        profile.web_api_overrides.configure({"Navigator.userAgent": ua})
+        page = profile.new_page()
+        assert page.goto(origin + "/page", timeout=4) == origin + "/page"
+        assert page.evaluate("navigator.userAgent") == ua
+        page.evaluate("""
+            fetch('/info').then(r => r.json()).then(data => seen.fetch = data);
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '/info');
+            xhr.onload = () => seen.xhr = JSON.parse(xhr.responseText);
+            xhr.send();
+            const worker = new Worker('/worker.js');
+            worker.onmessage = event => seen.worker = event.data;
+            worker.postMessage('ready');
+        """)
+        expected = dict.fromkeys(("main", "fetch", "xhr", "worker"), ["TLSv" + version, "2.0", ua])
+        wait_for(lambda: json.loads(page.evaluate("JSON.stringify(seen)", timeout=1)), expected)
+        return expected
+
+
+def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled):
+    from pyv8c import Browser, NativeError
+
+    origin = f"https://127.0.0.1:{port}"
+    old = f"https://127.0.0.1:{limited}"
+
+    def observe(page, url=origin):
+        response = page.request(url, timeout=4)
+        assert response.status == 200, response
+        return json.loads(response.body)
+
+    def rejected(page, url, *, timed_out=False):
+        start = time.monotonic()
+        try:
+            page.request(url, timeout=4)
+        except NativeError as error:
+            if timed_out:
+                assert "timed out" in str(error), error
+            return round((time.monotonic() - start) * 1000)
+        raise AssertionError(f"Request unexpectedly succeeded: {url}")
+
+    observed = []
+    with Browser(transport={"tls": {"ca_pem": ca}}) as browser:
+        for version in ("1.2", "1.3"):
+            config = {"tls": {"min_version": version, "max_version": version}}
+            with browser.new_profile(transport=config) as profile:
+                first = observe(profile.new_page())
+                second = observe(profile.new_page())
+                with browser.new_profile(transport=config) as other:
+                    third = observe(other.new_page())
+            for item in (first, second, third):
+                assert item["http"] == "2.0" and item["alpn"] == "h2", item
+                assert item["tls"] == "TLSv" + version and item["gzip"] is True, item
+            ids = [r["id"] for r in (first, second, third)]
+            assert ids[0] == ids[1] and ids[2] not in ids[:2], ids
+            observed.append({**first, "connections": ids})
+
+        direct = browser.new_page()
+        assert observe(direct, old)["tls"] == "TLSv1.2"
+        presets = {}
+        for name in ("chrome145", "chrome154"):
+            with browser.new_profile(transport={"tls_profile": name}) as profile:
+                page = profile.new_page()
+                handshakes = [observe(page, url) for url in (origin, old)]
+                assert [entry["tls"] for entry in handshakes] == ["TLSv1.3", "TLSv1.2"]
+                assert all(entry["alpn"] == "h2" and entry["gzip"] for entry in handshakes)
+                presets[name] = handshakes
+        with browser.new_profile(transport={"tls": {"ca_pem": None}}) as cleared:
+            rejected(cleared.new_page(), origin)
+        suite = "TLS_AES_128_GCM_SHA256"
+        with browser.new_profile(transport={"tls": {"cipher_suites": {"tls13": [suite]}}}) as tls13:
+            page = tls13.new_page()
+            independent = observe(page)
+            assert independent["tls"] == "TLSv1.3" and independent["cipher"] == suite, independent
+            assert observe(page, old)["tls"] == "TLSv1.2"
+        with browser.new_profile(transport={"tls": {"min_version": "1.3"}}) as strict:
+            rejected(strict.new_page(), old)
+        with browser.new_profile(transport={"proxy": f"http://127.0.0.1:{proxy}"}) as via:
+            page = via.new_page()
+            marker = page.request(f"http://127.0.0.1:{port}/marker", timeout=4)
+            assert marker.status == 200 and marker.body == b"proxy", marker
+            assert observe(page)["http"] == "2.0"
+            # The fixture routes both authorities to the very same socket address;
+            # its certificate only covers 127.0.0.1, never localhost.
+            rejected(page, f"https://localhost:{port}")
+            tunnels = observe(direct, origin + "/tunnels")
+            assert f"127.0.0.1:{port}" in tunnels and f"localhost:{port}" in tunnels, tunnels
+
+        with browser.new_profile(transport={"proxy": f"https://127.0.0.1:{secure}"}) as via:
+            assert observe(via.new_page())["http"] == "2.0"
+            assert observe(direct, origin + "/tunnels").count(f"127.0.0.1:{port}") == 2
+
+        with browser.new_profile(transport={"connect_timeout_ms": 200}) as timed:
+            elapsed = rejected(timed.new_page(), f"https://127.0.0.1:{stalled}", timed_out=True)
+            assert 150 <= elapsed < 3000, elapsed
+            connect_ms = elapsed
+
+        with browser.new_profile(transport={"read_timeout_ms": 200}) as timed:
+            page = timed.new_page()
+            delays = {}
+            for phase in ("headers", "body"):
+                elapsed = rejected(page, origin + "/stall-" + phase, timed_out=True)
+                assert 150 <= elapsed < 3000, (phase, elapsed)
+                delays[phase] = elapsed
+                observe(page)
+            assert page.request(origin + "/drip", timeout=4).body == b"0123456789"
+            try:
+                page.request(origin + "/drip", timeout=0.25)
+            except TimeoutError:
+                pass  # Frame progress must not restart the caller's absolute deadline.
+            else:
+                raise AssertionError("Continuous reads bypassed the operation deadline")
+            observe(page)
+        seen = {v: verify_page(browser, origin, v) for v in ("1.2", "1.3")}
+
+        def progress():
+            return json.loads(direct.request(origin + "/pending", timeout=1).body)
+
+        with browser.new_profile() as profile:
+            page = profile.new_page()
+            for path in ("/cancel", "/close", "/profile-close"):
+                if path == "/profile-close":
+                    page = profile.new_page()
+                pending = page.submit_request(origin + path, timeout=6)
+                wait_for(lambda: progress().get(path), "started")
+                if path == "/cancel":
+                    pending.cancel()
+                elif path == "/close":
+                    page.close()
+                else:
+                    profile.close()
+                try:
+                    pending.result(timeout=1)
+                except NativeError as error:
+                    assert error.status == 4, error
+                else:
+                    raise AssertionError(f"Cancelled request completed: {path}")
+                wait_for(lambda: progress().get(path), "disconnected")
+            cancelled = progress()
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from client_hello import HelloServer
+
+        with HelloServer(cert_path, key_path) as hello:
+            suites = {
+                "tls12": ["ECDHE-RSA-AES128-GCM-SHA256"],
+                "tls13": ["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"],
+            }
+            config = {
+                "tls": {
+                    "min_version": "1.3",
+                    "max_version": "1.3",
+                    "ca_pem": ca,
+                    "cipher_suites": suites,
+                    "curves": ["P-256", "X25519"],
+                    "sigalgs": ["rsa_pss_rsae_sha256", "ecdsa_secp256r1_sha256"],
+                    "key_shares": ["P-256"],
+                    "extension_order": [
+                        "supported_groups",
+                        "signature_algorithms",
+                        "application_layer_protocol_negotiation",
+                    ],
+                    "grease": False,
+                }
+            }
+            with browser.new_profile(transport=config) as profile:
+                hello_page = profile.new_page()
+                hello_response = hello_page.request(hello.url, timeout=4)
+                assert hello_response.status == 200
+                captured = json.loads(hello_response.body)
+            assert captured["cipher"] == [0x1301, 0x1303], captured
+            assert captured["curves"] == [23, 29], captured
+            assert captured["sigalgs"] == [0x0804, 0x0403], captured
+            assert captured["key_shares"] == [23], captured
+            assert captured["extensions"][:3] == [10, 13, 16], captured
+            assert captured["version"] == "TLSv1.3", captured
+            assert captured["negotiated_cipher"] in suites["tls13"], captured
+
+            tls12_config = {
+                "tls": {
+                    "min_version": "1.2",
+                    "max_version": "1.2",
+                    "ca_pem": ca,
+                    "cipher_suites": {
+                        "tls12": ["ECDHE-RSA-AES128-GCM-SHA256"],
+                        "tls13": [],
+                    },
+                    "curves": ["P-256", "X25519"],
+                    "sigalgs": ["rsa_pss_rsae_sha256", "ecdsa_secp256r1_sha256"],
+                    "extension_order": [
+                        "supported_groups",
+                        "signature_algorithms",
+                        "application_layer_protocol_negotiation",
+                    ],
+                    "grease": False,
+                }
+            }
+            with browser.new_profile(transport=tls12_config) as profile:
+                response = profile.new_page().request(hello.url, timeout=4)
+                assert response.status == 200
+                captured12 = json.loads(response.body)
+            assert captured12["cipher"] == [0xC02F], captured12
+            assert captured12["curves"] == [23, 29], captured12
+            assert captured12["sigalgs"] == [0x0804, 0x0403], captured12
+            assert captured12["extensions"][:3] == [10, 13, 16], captured12
+            assert captured12["version"] == "TLSv1.2", captured12
+            assert captured12["negotiated_cipher"] == suites["tls12"][0], captured12
+            client_hello = {"tls13": captured, "tls12": captured12}
+            # RFC 8701 values are generated per connection. Check the two
+            # independent controls without depending on a particular value.
+            reserved = set(range(0x0A0A, 0x10000, 0x1010))
+            for general, signatures in ((False, True), (True, False)):
+                settings = {"grease": general, "grease_sigalgs": signatures}
+                with browser.new_profile(transport={"tls": settings}) as profile:
+                    result = observe(profile.new_page(), hello.url)
+                assert bool(reserved.intersection(result["cipher"])) is general, result
+                assert bool(reserved.intersection(result["sigalgs"])) is signatures, result
+                client_hello["general_only" if general else "signatures_only"] = result
+    with Browser() as browser:
+        rejected(browser.new_page(), origin)
+    return {
+        "python": sys.version.split()[0],
+        "gil": sys._is_gil_enabled(),
+        "protocols": observed,
+        "presets": presets,
+        "tls13_independent": independent,
+        "read_progress": {"drip": "complete", "deadline": "expired"},
+        "rejected": ["incompatible_tls", "wrong_hostname", "untrusted_certificate"],
+        "proxy": {"http": "absolute-form", "connect": tunnels},
+        "read_ms": delays,
+        "connect_ms": connect_ms,
+        "page": seen,
+        "pending": cancelled,
+        "client_hello": client_hello,
+        "passed": True,
+    }
+
+
+def main():
+    # Only the driver needs cryptography, never the wheel's clean interpreter.
+    from fixture import certificate
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--python", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    script = Path(__file__).resolve()
+    with tempfile.TemporaryDirectory() as work:
+        cert, key = certificate(Path(work))
+        with subprocess.Popen(
+            ["node", script.with_name("transport.cjs"), cert, key],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as server:
+            try:
+                ports = json.loads(server.stdout.readline())
+                child = subprocess.run(
+                    [args.python, "-I", script, "--client"],
+                    input=json.dumps(
+                        {
+                            "ca": cert.read_text(),
+                            "cert_path": str(cert),
+                            "key_path": str(key),
+                            **ports,
+                        }
+                    ),
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=True,
+                )
+                report = json.loads(child.stdout)
+                report["fixture_sha256"] = hashlib.sha256(
+                    script.with_name("transport.cjs").read_bytes()
+                ).hexdigest()
+            finally:
+                server.stdin.close()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                    raise
+            if server.returncode:
+                raise RuntimeError(f"TLS fixture exited with {server.returncode}")
+    if args.output:
+        args.output.parent.mkdir(exist_ok=True, parents=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--client"]:
+        print(json.dumps(probe(**json.load(sys.stdin))))
+    else:
+        main()

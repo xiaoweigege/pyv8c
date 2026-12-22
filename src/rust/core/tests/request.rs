@@ -1,9 +1,48 @@
 use anyhow::Result;
-use pyv8c_core::{Cancel, Document, DocumentResource, Environment, Request, Response, Session};
+use pyv8c_core::{
+    Cancel, Document, DocumentResource, Environment, Request, Response, Session, TransportConfig,
+};
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
+
+#[test]
+fn transport_policy_inherits_fields_and_rejects_bad_merges() -> Result<()> {
+    let browser = TransportConfig::default()
+        .with_patch(r#"{"tls":{"min_version":"1.3"},"read_timeout_ms":90}"#)?;
+    let snapshot = browser.json()?;
+    for bad in [
+        r#"{"read_timeout_ms":0}"#,
+        r#"{"tls":{"max_version":"1.2"}}"#,
+        r#"{"tls":{"verify":false}}"#,
+        r#"{"tls":{"ca_pem":"garbage"}}"#,
+        r#"{"tls":{"ca_pem":""}}"#,
+        r#"{"connect_timeout_ms":false}"#,
+        r#"{"proxy":"socks5://127.0.0.1:8080"}"#,
+        r#"{"proxy":"https://127.0.0.1:0"}"#,
+        r#"{"proxy":"https://127.0.0.1"}"#,
+        r#"{"proxy":"http://example.test/ignored"}"#,
+        r#"{"proxy":"http://user@example.test"}"#,
+        r#"{"tls":{"curves":["X25519","X25519"]}}"#,
+        r#"{"tls":{"curves":["X25519"],"key_shares":["P-256"]}}"#,
+        r#"{"tls":{"extension_order":["server_name","server_name"]}}"#,
+        r#"{"tls":{"extension_order":["unknown"]}}"#,
+        r#"{"tls":{"min_version":"1.3","max_version":"1.3","sigalgs":["rsa_pkcs1_sha256"]}}"#,
+        r#"{"tls":{"max_version":"1.2","curves":["X25519"],"key_shares":["X25519"]}}"#,
+        r#"{"tls":{"cipher_suites":{"tls12":["not-a-cipher"],"tls13":["TLS_AES_128_GCM_SHA256"]}}}"#,
+        r#"{"tls":{"cipher_suites":{"tls12":["ECDHE-RSA-AES128-GCM-SHA256"],"tls13":["TLS_AES_128_GCM_SHA256"]},"max_version":"1.2"}}"#,
+    ] {
+        assert!(browser.with_patch(bad).is_err(), "accepted {bad}");
+    }
+    let child = browser.with_patch(r#"{"tls":{"grease":false},"read_timeout_ms":null}"#)?;
+    let effective: serde_json::Value = serde_json::from_str(&child.json()?)?;
+    assert_eq!(effective["tls"]["grease"], false);
+    assert_eq!(effective["tls"]["min_version"], "1.3");
+    assert!(effective["read_timeout_ms"].is_null());
+    assert_eq!(browser.json()?, snapshot);
+    Ok(())
+}
 
 fn post(path: &str) -> Request {
     Request {
@@ -20,8 +59,9 @@ fn host_requests_and_documents_share_per_hop_policy() -> Result<()> {
     let cancel = Cancel::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let history = seen.clone();
-    let session = Session::with_hooks(
+    let session = Session::with_transport(
         Environment::default(),
+        TransportConfig::default(),
         Some(Arc::new(move |req| {
             history.lock().unwrap().push(req.url.clone());
             if req.url.ends_with("/direct") {
@@ -131,8 +171,9 @@ fn a_late_callback_cannot_block_close_or_store_cookies() -> Result<()> {
     let (release, permit) = mpsc::channel();
     let (completed, done) = mpsc::channel();
     let permit = Mutex::new(permit);
-    let session = Session::with_hooks(
+    let session = Session::with_transport(
         Environment::default(),
+        TransportConfig::default(),
         None,
         Some(Arc::new(move |_| {
             entered.send(())?;
@@ -177,8 +218,9 @@ fn page_fetch_checks_preflight_credentials_and_response_exposure() -> Result<()>
     use pyv8c_core::FetchOptions;
     const ORIGIN: &str = "https://local.invalid";
     let (observed, history) = mpsc::channel();
-    let session = Session::with_hooks(
+    let session = Session::with_transport(
         Environment::default(),
+        TransportConfig::default(),
         None,
         Some(Arc::new(move |req| {
             let fields = req

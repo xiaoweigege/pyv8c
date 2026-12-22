@@ -8,12 +8,18 @@ param(
 )
 $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
+$previousBssl=$env:BORING_BSSL_PATH
 Push-Location -LiteralPath $repo
 try {
-    # Deliberately omit the engine DLL, SDK, network and wheel on this path.
+    # Omit the SDK and wheel. Network dependencies are opt-in for core tests.
     & "$repo/src/verify.ps1" -Navigation -BuildDirectory $BuildDirectory -V8Root $V8Root -CTestName $CTestName
     if (!$SkipRust) {
-        $argsRust=@('--locked','--offline','--release','--target-dir',"$BuildDirectory/rust")
+        $targetDirectory="$BuildDirectory/rust"
+        if ($RustPackage -contains 'pyv8c-core') {
+            $targetDirectory="$BuildDirectory/python-target"
+            & "$PSScriptRoot/prepare-transport.ps1" $targetDirectory
+        }
+        $argsRust=@('--locked','--offline','--release','--target-dir',$targetDirectory)
         foreach ($package in $RustPackage) { $argsRust += '-p',$package }
         if ($Clippy) {
             cargo clippy @argsRust --all-targets -- -D warnings
@@ -22,4 +28,7 @@ try {
         cargo test @argsRust
         if ($LASTEXITCODE) { throw 'Rust tests failed' }
     }
-} finally { Pop-Location }
+} finally {
+    $env:BORING_BSSL_PATH=$previousBssl
+    Pop-Location
+}

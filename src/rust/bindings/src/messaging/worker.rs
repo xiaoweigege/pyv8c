@@ -169,11 +169,12 @@ fn decode_base64(value: &str) -> Option<Vec<u8>> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect::<Vec<_>>();
-    if bytes.len() % 4 != 0 {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (n, chunk) in bytes.chunks_exact(4).enumerate() {
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (n, chunk) in chunks.iter().enumerate() {
         let a = digit(chunk[0])? as u32;
         let b = digit(chunk[1])? as u32;
         let c = if chunk[2] == b'=' {
@@ -193,7 +194,7 @@ fn decode_base64(value: &str) -> Option<Vec<u8>> {
         if chunk[3] != b'=' {
             out.push(((c << 6) | d) as u8);
         }
-        if n + 1 < bytes.len() / 4 && (chunk[2] == b'=' || chunk[3] == b'=') {
+        if n + 1 < chunks.len() && (chunk[2] == b'=' || chunk[3] == b'=') {
             return None;
         }
     }
