@@ -91,6 +91,29 @@ impl Tree {
     pub fn canvas_surface(&mut self, node: NodeId) -> Option<&mut Surface> {
         self.canvases.get_mut(&node)
     }
+    // Count retained allocation capacity, not nominal canvas dimensions:
+    // transparent/untouched canvases and clipped draws need no pixel buffer.
+    pub fn external_bytes(&self) -> usize {
+        self.canvas_bytes
+    }
+    fn update_surface(&mut self, node: NodeId, update: impl FnOnce(&mut Surface)) {
+        if let Some(surface) = self.canvases.get_mut(&node) {
+            let previous = surface.capacity();
+            update(surface);
+            self.canvas_bytes = self.canvas_bytes - previous + surface.capacity();
+        }
+    }
+    pub fn canvas_save(&mut self, node: NodeId) {
+        self.update_surface(node, |s| s.stack.push(s.paint));
+    }
+    pub fn canvas_reset(&mut self, node: NodeId) {
+        self.update_surface(node, |s| {
+            *s = Surface {
+                opaque: s.opaque,
+                ..Default::default()
+            };
+        });
+    }
     pub fn canvas_fill_style(
         &mut self,
         node: NodeId,
@@ -113,10 +136,8 @@ impl Tree {
         Some(())
     }
     pub fn canvas_rect(&mut self, node: NodeId, clear: bool, rect: [f64; 4]) {
-        if let Some((width, height)) = self.bitmap_size(node)
-            && let Some(surface) = self.canvas_surface(node)
-        {
-            surface.rect(width, height, clear, rect);
+        if let Some((width, height)) = self.bitmap_size(node) {
+            self.update_surface(node, |s| s.rect(width, height, clear, rect));
         }
     }
     pub fn canvas_data_url(&self, node: NodeId) -> String {
@@ -138,14 +159,8 @@ impl Tree {
 }
 
 impl Surface {
-    pub fn reset(&mut self) {
-        *self = Self {
-            opaque: self.opaque,
-            ..Default::default()
-        };
-    }
-    pub fn save(&mut self) {
-        self.stack.push(self.paint);
+    pub(super) fn capacity(&self) -> usize {
+        self.pixels.capacity() + self.stack.capacity() * size_of::<Paint>()
     }
     pub fn restore(&mut self) {
         if let Some(paint) = self.stack.pop() {
@@ -275,8 +290,11 @@ mod tests {
         tree.set_attr(node, "height", Some("1"));
         tree.create_canvas_context(node, true);
         let blank = tree.canvas_data_url(node);
+        assert_eq!(tree.external_bytes(), 0);
         tree.canvas_fill_style(node, "red", None).unwrap();
         tree.canvas_rect(node, false, [4., 1., -5., -1.]);
+        let bitmap = tree.external_bytes();
+        assert!(bitmap >= 12);
         tree.canvas_rect(node, true, [1., 0., 1., 1.]);
         tree.canvas_surface(node).unwrap().set_global_alpha(0.5);
         tree.canvas_fill_style(node, "blue", None).unwrap();
@@ -291,9 +309,16 @@ mod tests {
             .read_to_end(&mut row)
             .unwrap();
         assert_eq!(row, [0, 255, 0, 0, 255, 0, 0, 0, 0, 128, 0, 128, 255]);
+        assert_eq!(tree.external_bytes(), bitmap);
+        tree.canvas_save(node);
+        assert!(tree.external_bytes() > bitmap);
         tree.set_attr(node, "width", Some("3"));
+        assert_eq!(tree.external_bytes(), 0);
         assert_eq!(tree.canvas_data_url(node), blank);
+        tree.canvas_rect(node, false, [0., 0., 1., 1.]);
+        assert_eq!(tree.external_bytes(), bitmap);
         tree.release_root(node);
+        assert_eq!(tree.external_bytes(), 0);
         assert!(tree.canvas_surface(node).is_none());
     }
 }

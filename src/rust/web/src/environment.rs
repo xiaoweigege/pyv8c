@@ -258,6 +258,9 @@ impl Environment {
         let Setting(group, key, _, _) = field(interface, key)?;
         Some((*group, *key))
     }
+    pub fn shares_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn with_patch(&self, text: &str) -> Result<Self> {
         let mut settings = self.0.settings.clone();
         apply_patch(&mut settings, text)?;

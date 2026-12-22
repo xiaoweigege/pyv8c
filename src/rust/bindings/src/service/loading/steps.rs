@@ -10,6 +10,8 @@ pub(super) enum Operation {
     Discover(ResourceChange, bool),
     Navigate(Realm, NodeId, bool),
     Create(Mount, Realm),
+    Drop(Realm),
+    Reject(Realm, Ticket, bool),
     Dispatch(Realm, NodeId, &'static CStr),
     Retain(Realm, NodeId, Ticket),
     Release(Realm, NodeId, Ticket),
@@ -42,6 +44,7 @@ enum Action {
     Links,
     Retain,
     Release,
+    RejectTypeError,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -73,6 +76,45 @@ impl Step {
     }
 }
 impl Session {
+    // Revoke transport ownership first. The original Realm still owns the
+    // resolvers and error prototypes until the replacement is committed.
+    fn cancel_frame_promises(&mut self, frame: Realm, run: &mut Run) {
+        let mut requests = Vec::new();
+        for (&realm, timeline) in &self.timelines {
+            let mut pending = timeline.resources.pending_promises().peekable();
+            if pending.peek().is_none() {
+                continue;
+            }
+            let mut cursor = realm;
+            while cursor != frame {
+                let Some((parent, _)) = self
+                    .services
+                    .loading
+                    .documents
+                    .get(&cursor)
+                    .and_then(|doc| doc.parent)
+                else {
+                    break;
+                };
+                cursor = parent;
+            }
+            if cursor == frame {
+                requests.extend(pending.map(|ticket| (ticket, realm)));
+            }
+        }
+        requests.sort_unstable();
+        // One checkpoint for the whole batch; never run callbacks between
+        // cancellations or while a nested DOM call has JS on the stack.
+        for (i, (ticket, realm)) in requests.into_iter().rev().enumerate() {
+            self.timelines
+                .get_mut(&realm)
+                .unwrap()
+                .resources
+                .cancel(ticket);
+            run.push(Operation::Reject(realm, ticket, i == 0));
+        }
+    }
+
     fn pump(&mut self, realm: Realm, run: &mut Run) -> Option<Step> {
         let services = &mut self.services;
         let waiting = services.loading.waiting(realm);
@@ -86,14 +128,16 @@ impl Session {
             {
                 child.ticket = None;
                 if let Some(snapshot) = result {
+                    let old = child.active;
                     run.push(Operation::Create(
                         Mount {
                             parent: realm,
                             node: frame,
                             snapshot,
                         },
-                        child.active,
+                        old,
                     ));
+                    self.cancel_frame_promises(old, run);
                 } else {
                     child.waiting = false;
                     run.push(Operation::Dispatch(realm, frame, c"load"));
@@ -168,7 +212,8 @@ impl Session {
                 Discover(ResourceChange::Link(node), parser) => self.prepare_link(node, parser),
                 Discover(ResourceChange::DetachFrame(node), _) => {
                     if let Some(old) = load.detach(node) {
-                        return Some(Step::new(Action::Drop, old));
+                        run.push(Drop(old));
+                        self.cancel_frame_promises(old, run);
                     }
                 }
                 Discover(ResourceChange::Script(node), parser) => {
@@ -186,7 +231,28 @@ impl Session {
                     }
                 }
                 Navigate(realm, node, initial) => self.navigate_frame(realm, node, initial, run),
+                Drop(old) => return Some(Step::new(Action::Drop, old)),
+                Reject(realm, ticket, checkpoint) => {
+                    let message = crate::data::network::FETCH_FAILURE;
+                    return Some(Step {
+                        target: ticket,
+                        data: message.as_ptr(),
+                        len: message.len(),
+                        size: usize::from(checkpoint),
+                        ..Step::new(Action::RejectTypeError, realm)
+                    });
+                }
                 Create(mount, old) => {
+                    // A rejection handler may have removed the frame or
+                    // started a newer navigation before this continuation.
+                    if old != 0
+                        && load
+                            .frames
+                            .get(&mount.node)
+                            .is_none_or(|c| c.active != old || c.ticket.is_some())
+                    {
+                        continue;
+                    }
                     if load.documents.contains_key(&mount.parent)
                         && services.tree.connected(mount.node)
                     {

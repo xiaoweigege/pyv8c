@@ -39,39 +39,86 @@ impl Options {
     }
 }
 
-struct Registration {
-    options: Options,
-    // Descendants removed since the last delivery still belong to this
-    // registration. Re-observing one target only resets its own registrations.
-    transient: HashSet<NodeId>,
+// The same registration can match through its original target and through
+// detached descendants. The index stores identities, not copies of Options.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Watch {
+    observer: u64,
+    target: NodeId,
+}
+
+#[derive(Default)]
+struct Index(HashMap<NodeId, HashSet<Watch>>);
+
+impl Index {
+    fn remove(&mut self, root: NodeId, watch: Watch) {
+        if let Some(watches) = self.0.get_mut(&root) {
+            watches.remove(&watch);
+            if watches.is_empty() {
+                self.0.remove(&root);
+            }
+        }
+    }
 }
 
 struct Observer {
     realm: u32,
-    targets: HashMap<NodeId, Registration>,
+    agent: u32,
+    targets: HashMap<NodeId, Options>,
+    transient: HashSet<(NodeId, NodeId)>, // (registered target, removed subtree root)
     records: Vec<u64>,
 }
 
 impl Observer {
-    fn finish_batch(&mut self) -> Vec<u64> {
-        for registration in self.targets.values_mut() {
-            registration.transient.clear();
-        }
+    // observe() replaces transients belonging to just that registration.
+    fn clear_transient(&mut self, id: u64, index: &mut Index, only: Option<NodeId>) {
+        self.transient.retain(|&(target, root)| {
+            if only.is_some_and(|n| n != target) {
+                return true;
+            }
+            index.remove(
+                root,
+                Watch {
+                    observer: id,
+                    target,
+                },
+            );
+            false
+        });
+    }
+    fn finish_batch(&mut self, id: u64, index: &mut Index) -> Vec<u64> {
+        self.clear_transient(id, index, None);
         std::mem::take(&mut self.records)
+    }
+    fn disconnect(&mut self, id: u64, index: &mut Index) -> Vec<NodeId> {
+        self.finish_batch(id, index);
+        let targets = std::mem::take(&mut self.targets);
+        for &target in targets.keys() {
+            index.remove(
+                target,
+                Watch {
+                    observer: id,
+                    target,
+                },
+            );
+        }
+        targets.into_keys().collect()
     }
 }
 
 #[derive(Default)]
 pub struct Observers {
-    // The binding session allocates monotonically increasing object IDs.
-    entries: BTreeMap<u64, Observer>,
-    // Blink sorts the notification set by observer creation priority.
+    entries: HashMap<u64, Observer>,
+    index: Index,
+    // The entry itself is the outstanding notification. Even if its last
+    // observer retires before the checkpoint, that task keeps its queue slot.
+    // Monotonic wrapper IDs give Blink's creation order within each batch.
     pending: HashMap<u32, BTreeSet<u64>>,
-    registrations: usize,
 }
 
 pub struct Delivery {
     pub observer: u64,
+    pub agent: u32,
     /// None schedules cleanup of transient registrations without a record.
     pub record: Option<bool>,
     pub enqueue: bool,
@@ -84,12 +131,14 @@ pub struct Cleanup {
 }
 
 impl Observers {
-    pub fn register(&mut self, id: u64, realm: u32) {
+    pub fn register(&mut self, id: u64, realm: u32, agent: u32) {
         self.entries.insert(
             id,
             Observer {
                 realm,
+                agent,
                 targets: HashMap::new(),
+                transient: HashSet::new(),
                 records: Vec::new(),
             },
         );
@@ -99,28 +148,22 @@ impl Observers {
             return None;
         }
         let entry = self.entries.get_mut(&id)?;
-        if entry
-            .targets
-            .insert(
+        if entry.targets.insert(target, options).is_none() {
+            self.index.0.entry(target).or_default().insert(Watch {
+                observer: id,
                 target,
-                Registration {
-                    options,
-                    transient: HashSet::new(),
-                },
-            )
-            .is_none()
-        {
-            self.registrations += 1;
+            });
+        } else {
+            entry.clear_transient(id, &mut self.index, Some(target));
         }
         Some(())
     }
     pub fn disconnect(&mut self, id: u64) -> Cleanup {
-        let mut targets = Vec::new();
-        if let Some(entry) = self.entries.get_mut(&id) {
-            self.registrations -= entry.targets.len();
-            entry.records = Vec::new();
-            targets.extend(std::mem::take(&mut entry.targets).into_keys());
-        }
+        let targets = self
+            .entries
+            .get_mut(&id)
+            .map(|o| o.disconnect(id, &mut self.index))
+            .unwrap_or_default();
         Cleanup {
             observer: id,
             targets,
@@ -128,20 +171,32 @@ impl Observers {
         }
     }
     pub fn release(&mut self, id: u64) {
-        if let Some(observer) = self.entries.remove(&id) {
-            self.registrations -= observer.targets.len();
-            if let Some(batch) = self.pending.get_mut(&observer.realm) {
+        if let Some(mut observer) = self.entries.remove(&id) {
+            observer.disconnect(id, &mut self.index);
+            if let Some(batch) = self.pending.get_mut(&observer.agent) {
                 batch.remove(&id);
             }
         }
     }
     pub fn collecting(&self) -> bool {
-        self.registrations != 0
+        !self.index.0.is_empty()
     }
     pub fn forget_target(&mut self, node: NodeId) {
-        if self.collecting() {
-            for observer in self.entries.values_mut() {
-                self.registrations -= usize::from(observer.targets.remove(&node).is_some());
+        let Some(watches) = self.index.0.remove(&node) else {
+            return;
+        };
+        for Watch {
+            observer: id,
+            target,
+        } in watches
+        {
+            if let Some(o) = self.entries.get_mut(&id) {
+                if target == node {
+                    o.targets.remove(&node);
+                    o.clear_transient(id, &mut self.index, Some(target));
+                } else {
+                    o.transient.remove(&(target, node));
+                }
             }
         }
     }
@@ -158,52 +213,60 @@ impl Observers {
             .unwrap_or_default()
     }
     pub fn enqueue(&mut self, mutation: &Mutation) -> Vec<Delivery> {
-        let mut deliveries = Vec::new();
-        for (&id, observer) in &mut self.entries {
-            let mut record = None;
-            let mut transient = false;
-            for (&node, registration) in &mut observer.targets {
-                let options = &registration.options;
-                if node != mutation.target
-                    && !(options.subtree
-                        && (mutation.ancestors.contains(&node)
-                            || registration.transient.contains(&mutation.target)
-                            || mutation
-                                .ancestors
-                                .iter()
-                                .any(|n| registration.transient.contains(n))))
-                {
+        let mut interested = BTreeMap::<u64, Option<bool>>::new();
+        let mut detached = Vec::new();
+        // Use the path captured before the edit, not the current parent chain.
+        for root in std::iter::once(&mutation.target).chain(&mutation.ancestors) {
+            let Some(watches) = self.index.0.get(root) else {
+                continue;
+            };
+            for &watch in watches {
+                let id = watch.observer;
+                let observer = self.entries.get_mut(&id).unwrap();
+                let options = &observer.targets[&watch.target];
+                if watch.target != mutation.target && !options.subtree {
                     continue;
                 }
                 if let Some(old) = options.matches(&mutation.kind) {
-                    record = Some(record.unwrap_or(false) || old);
+                    let record = interested.entry(id).or_default();
+                    *record = Some(old || record.unwrap_or(false));
                 }
                 if options.subtree
                     && let MutationKind::ChildList { removed, .. } = &mutation.kind
-                    && !removed.is_empty()
                 {
-                    registration.transient.extend(removed);
-                    transient = true;
+                    for &node in removed {
+                        if node != watch.target && observer.transient.insert((watch.target, node)) {
+                            detached.push((node, watch));
+                            interested.entry(id).or_default();
+                        }
+                    }
                 }
             }
-            if transient || record.is_some() {
-                let batch = self.pending.entry(observer.realm).or_default();
-                let enqueue = batch.is_empty();
-                batch.insert(id);
-                deliveries.push(Delivery {
-                    observer: id,
+        }
+        for (node, watch) in detached {
+            self.index.0.entry(node).or_default().insert(watch);
+        }
+        interested
+            .into_iter()
+            .map(|(observer, record)| {
+                let agent = self.entries[&observer].agent;
+                let entry = self.pending.entry(agent);
+                let enqueue = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+                entry.or_default().insert(observer);
+                Delivery {
+                    observer,
+                    agent,
                     record,
                     enqueue,
-                });
-            }
-        }
-        deliveries
+                }
+            })
+            .collect()
     }
     // Clone the notification set once but drain each observer only as its
     // turn arrives. Earlier callbacks can mutate or disconnect later ones.
-    pub fn begin(&mut self, realm: u32) -> Vec<u64> {
+    pub fn begin(&mut self, agent: u32) -> Vec<u64> {
         self.pending
-            .remove(&realm)
+            .remove(&agent)
             .unwrap_or_default()
             .into_iter()
             .collect()
@@ -211,24 +274,29 @@ impl Observers {
     pub fn deliver(&mut self, id: u64) -> Vec<u64> {
         self.entries
             .get_mut(&id)
-            .map(Observer::finish_batch)
+            .map(|o| o.finish_batch(id, &mut self.index))
             .unwrap_or_default()
     }
 
-    // Include a partially delivered batch: begin() already removed it from
-    // pending before the interrupted JS listener ran.
-    pub fn reset(&mut self, realm: u32, retiring: bool) -> Vec<Cleanup> {
-        self.pending.remove(&realm);
+    // An interruption invalidates the whole notification batch, including
+    // observers not yet reached when a callback terminated. Retiring a frame
+    // must instead remove just its own observers, preserving peers' queue order.
+    pub fn reset(&mut self, realm: u32, agent: u32, retiring: bool) -> Vec<Cleanup> {
+        if !retiring || realm == agent {
+            self.pending.remove(&agent);
+        }
         let mut cleanup = Vec::new();
-        self.entries.retain(|&id, observer| {
-            if observer.realm != realm {
+        self.entries.retain(|&id, o| {
+            if o.agent != agent || (retiring && o.realm != realm) {
                 return true;
             }
             let targets = if retiring {
-                self.registrations -= observer.targets.len();
-                std::mem::take(&mut observer.targets).into_keys().collect()
+                if let Some(batch) = self.pending.get_mut(&agent) {
+                    batch.remove(&id);
+                }
+                o.disconnect(id, &mut self.index)
             } else {
-                observer.finish_batch();
+                o.finish_batch(id, &mut self.index);
                 Vec::new()
             };
             cleanup.push(Cleanup {

@@ -1,4 +1,5 @@
-//! Storage wrappers are Realm-local. Only an origin's UTF-16 map is shared.
+//! Storage wrappers are Realm-local. The Profile shares each origin's UTF-16
+//! map and borrows the host's read-only view of the transport cookie jar.
 use crate::{
     call::Session,
     data::{Arg, Input, Inputs, Return},
@@ -7,9 +8,53 @@ use pyv8c_web::{
     Action,
     storage::{Namespace, Storage},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
-pub(crate) type Profile = Arc<Namespace>;
+type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type ReadCookies = unsafe extern "C" fn(*const c_void, *const u8, usize, Sink, *mut c_void) -> bool;
+
+#[derive(Clone, Default)]
+pub(crate) struct Profile {
+    local: Arc<Namespace>,
+    read: Option<ReadCookies>,
+    jar: *const c_void,
+}
+
+impl Profile {
+    pub(crate) fn cookies(&self, url: &str, out: &mut Vec<u16>) -> Option<()> {
+        unsafe extern "C" fn copy(data: *mut c_void, bytes: *const u8, len: usize) {
+            // The sink is synchronous. The immutable UTF-8 view is borrowed
+            // only for this call, and the host never retains our allocation.
+            let result = unsafe { &mut *data.cast::<(&mut Vec<u16>, bool)>() };
+            if bytes.is_null() || len > isize::MAX as usize {
+                return;
+            }
+            let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) })
+            else {
+                return;
+            };
+            if result.0.try_reserve(len).is_ok() {
+                result.0.extend(text.encode_utf16());
+                result.1 = true;
+            }
+        }
+        out.clear();
+        let Some(read) = self.read else {
+            return Some(());
+        };
+        let mut result = (out, false);
+        let ok = unsafe {
+            read(
+                self.jar,
+                url.as_ptr(),
+                url.len(),
+                copy,
+                std::ptr::from_mut(&mut result).cast(),
+            )
+        };
+        (ok && result.1).then_some(())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -33,8 +78,18 @@ impl State {
 // Both ends of the lease are inside the engine DLL. The SDK and PyO3 only
 // pass the opaque pointer to a new page while holding their own Arc.
 #[unsafe(no_mangle)]
-extern "C" fn nr_engine_profile_create() -> *mut Profile {
-    Box::into_raw(Box::<Profile>::default())
+extern "C" fn nr_engine_profile_create(
+    read: Option<ReadCookies>,
+    jar: *const c_void,
+) -> *mut Profile {
+    if read.is_none() || jar.is_null() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(Profile {
+        read,
+        jar,
+        ..Default::default()
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -84,7 +139,7 @@ pub(crate) fn execute(
             return Some(Return::Exception("SecurityError", UNAVAILABLE));
         };
         let namespace = if local {
-            &*s.storage.profile
+            &*s.storage.profile.local
         } else {
             &s.storage.page
         };

@@ -133,18 +133,17 @@ impl Response {
         status: u16,
         status_text: String,
         headers: Vec<(String, String)>,
-        body: Vec<u8>,
+        body: Blob,
         redirected: bool,
         kind: &'static str,
-    ) -> Object {
+    ) -> Self {
         let headers = Headers::network(headers);
-        let body = (!matches!(status, 0 | 101 | 103 | 204 | 205 | 304))
-            .then(|| Blob::from_bytes(body, headers.get("content-type").unwrap_or_default()));
+        let body = (!matches!(status, 0 | 101 | 103 | 204 | 205 | 304)).then_some(body);
         let mut response = Self::new(status, status_text, headers, body);
         response.url = url;
         response.redirected = redirected;
         response.kind = kind;
-        response.object()
+        response
     }
     pub fn error() -> Object {
         let mut response = Self::new(0, String::new(), Headers::new(Guard::Immutable), None);

@@ -232,7 +232,7 @@ unsafe extern "C" fn bindings_data(
         let args = raw
             .iter()
             .map(|v| unsafe { v.read() })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<smallvec::SmallVec<[_; 2]>>>()?;
         let crate::Domain::Data(domain) = plan.domains[index]? else {
             return None;
         };

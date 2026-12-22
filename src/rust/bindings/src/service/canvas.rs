@@ -18,7 +18,15 @@ impl Contexts {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn bindings_external_bytes(s: &Session) -> usize {
+    s.external_bytes()
+}
+
 impl Session {
+    pub(crate) fn external_bytes(&self) -> usize {
+        self.services.tree.external_bytes()
+    }
     pub(super) fn canvas_context(&mut self, canvas: u64, args: &[Argument]) -> Option<Output> {
         if args.first()?.text()? != "2d" {
             return self.output(Value::Null);
@@ -55,6 +63,14 @@ impl Session {
     }
     pub(crate) fn canvas_surface(&mut self, id: u64) -> Option<&mut Surface> {
         self.services.tree.canvas_surface(self.context_node(id)?)
+    }
+    pub(crate) fn canvas_save(&mut self, id: u64) -> Option<()> {
+        self.services.tree.canvas_save(self.context_node(id)?);
+        Some(())
+    }
+    pub(crate) fn canvas_reset(&mut self, id: u64) -> Option<()> {
+        self.services.tree.canvas_reset(self.context_node(id)?);
+        Some(())
     }
     pub(crate) fn canvas_color(&mut self, id: u64, input: &str) -> Option<()> {
         let node = self.context_node(id)?;

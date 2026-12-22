@@ -30,6 +30,7 @@ pub(super) fn execute(
 ) -> Option<Return> {
     use Action::*;
     use Arg::*;
+    let previous = s.external_bytes();
     match (key, action, args) {
         ("toDataURL", Method, _) => {
             return Some(Return::Text(
@@ -52,10 +53,15 @@ pub(super) fn execute(
         ("fillRect" | "clearRect", Method, [Number(x), Number(y), Number(w), Number(h)]) => {
             s.canvas_rect(id, key == "clearRect", [*x, *y, *w, *h])?
         }
-        ("save", Method, _) => s.canvas_surface(id)?.save(),
+        ("save", Method, _) => s.canvas_save(id)?,
         ("restore", Method, _) => s.canvas_surface(id)?.restore(),
-        ("reset", Method, _) => s.canvas_surface(id)?.reset(),
+        ("reset", Method, _) => s.canvas_reset(id)?,
         _ => return None,
     }
-    Some(Return::Undefined)
+    let bytes = s.external_bytes();
+    Some(if previous == bytes {
+        Return::Undefined
+    } else {
+        Return::ExternalBytes(bytes)
+    })
 }

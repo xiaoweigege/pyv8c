@@ -6,6 +6,7 @@
 #include <effects.h>
 #include <stdexcept>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace pyv8c {
@@ -81,15 +82,42 @@ State::State(v8::Isolate* isolate, std::span<const uint8_t> idl, std::uint64_t w
   session = bindings_open(idl.data(), idl.size(), worker_id, worker_url, wake, wake_data,
                           &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 14 || view.size != sizeof(View) || view.global >= view.count) {
+  if (view.version != 15 || view.size != sizeof(View) || view.global >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }
 }
 State::~State() {
+  if (tracks_external) vm->RemoveGCEpilogueCallback(AfterGc, this);
+  if (reported_bytes) external.Decrease(vm, reported_bytes);
   contexts.clear();
   wrappers.clear();
   bindings_close(session);
+}
+
+void State::AccountExternal(std::size_t bytes) {
+  if (bytes == reported_bytes) return;
+  if (!tracks_external) {
+    vm->AddGCEpilogueCallback(AfterGc, this);
+    tracks_external = true;
+  }
+  // Increase may trigger GC. Publish the total before entering V8 and never
+  // overwrite a newer total established by the epilogue on return.
+  const auto previous = std::exchange(reported_bytes, bytes);
+  if (bytes > previous) external.Increase(vm, bytes - previous);
+  else external.Decrease(vm, previous - bytes);
+}
+
+void State::AfterGc(v8::Isolate* vm, v8::GCType, v8::GCCallbackFlags, void* data) {
+  auto& state = *static_cast<State*>(data);
+  if (!state.reported_bytes) return;
+  // Weak callbacks have only dropped native leases. Decrease cannot trigger
+  // another GC; never issue an Increase from a collector callback.
+  const auto bytes = bindings_external_bytes(state.session);
+  if (bytes < state.reported_bytes) {
+    const auto previous = std::exchange(state.reported_bytes, bytes);
+    state.external.Decrease(vm, previous - bytes);
+  }
 }
 
 void State::Bind(v8::Local<v8::Object> object, std::uint64_t id, Id brand) {
@@ -166,7 +194,8 @@ void State::Invoke(Id index, const Info& info) try {
   if (IllegalCall(index, info)) return type_error("Illegal constructor");
   if (!overrides.empty()) {
     auto entry = overrides.find(index);
-    if (entry != overrides.end()) return InvokeOverride(index, entry->second, info);
+    if (entry != overrides.end() && (entry->second.callback || !entry->second.fixed.empty()))
+      return InvokeOverride(index, entry->second, info);
   }
   switch (slot.route) {
     case Route::Global: {

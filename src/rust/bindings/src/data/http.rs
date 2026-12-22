@@ -2,7 +2,7 @@
 //! All data passed to transport is a detached snapshot of these owner objects.
 mod request;
 mod response;
-use super::{Action, Arg, Input, Inputs, Return, Session};
+use super::{Action, Arg, Input, Inputs, Return, Session, result::Read};
 use Input::*;
 use pyv8c_web::{
     binary::Blob,
@@ -267,12 +267,12 @@ fn consume(session: &mut Session, key: &str, id: u64) -> Option<Return> {
         return Some(Return::TypeError("Body has already been consumed"));
     }
     *used = body.is_some();
-    let body = body.take().unwrap_or_else(|| http::blob(&[], ""));
+    let body = body.take().unwrap_or_default();
     Some(match key {
         "text" => Return::Text(body.text()),
         "json" => Return::Json(body.text()),
-        "arrayBuffer" => Return::Buffer(body.bytes().to_vec()),
-        "bytes" => Return::Bytes(body.bytes().to_vec()),
+        "arrayBuffer" => Return::Payload(Read::Buffer(body), 0),
+        "bytes" => Return::Payload(Read::Bytes(body), 0),
         "blob" => {
             let mime = if let Some(h) = headers_id {
                 list(session, h)?
@@ -281,11 +281,7 @@ fn consume(session: &mut Session, key: &str, id: u64) -> Option<Return> {
             }
             .get("content-type")
             .unwrap_or_default();
-            let blob = if body.file().is_none() && body.mime().eq_ignore_ascii_case(mime) {
-                body
-            } else {
-                body.slice(0., f64::INFINITY, &mime.encode_utf16().collect::<Vec<_>>())
-            };
+            let blob = body.into_body(mime);
             Return::Object(session.insert(blob.into_object()))
         }
         _ => return None,

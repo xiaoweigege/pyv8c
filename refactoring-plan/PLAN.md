@@ -18,8 +18,112 @@
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 已完成（常用 CSSOM 与布局） |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 已完成（DedicatedWorker 常用范围） |
 | W10 | Web Storage、Canvas 2D、SVG 几何和媒体查询。验证跨页隔离、像素、矩阵和视口变化 | 已完成（常用范围） |
+| [N0](#n0-网络传输能力审查) | 审查 wreq 的配置能力、编译边界和升级成本 | 已完成，保留现版；正式配置入口待实现 |
+
+**阶段复核：** [W0–W10 架构审查与性能复测](W0-W10-REVIEW.md) 记录整改前的复现与测量。下表记录修复和验收，不把旧报告中的失败当作当前结论。
 
 W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于选择器推进，W4 依赖树和调度。W6 复用 W3、W5，W7 再接动态资源。W8 复用 W2 的匹配器，W9 复用 W3、W5、W6。每批可根据 Trace 反映的实际阻塞调整优先级。
+
+## W10 后集中整改 R1–R9
+
+以 `c2f4203` 的[复测数据](W0-W10-REVIEW.md)为对照，先恢复身份和时序，再优化成本。Rust 负责状态、调度及失效。C++ 仅补 V8 缺少的跨 Context 身份传递、值/槽位转换、回调检查点、引用边和外部内存记账；句柄由所属 Context 持有，结束、退役或弱回调释放。跨 DLL 仅传稳定票据、借用数据或有明确归还路径的租约。
+
+| 批次 | 工作及验收 | 进度 |
+|---|---|---|
+| R1 | [消息传输](../src/rust/bindings/src/messaging.rs)在转移和释放时撤销通知，按目标、endpoint 和 Realm 复核；区分关闭与转移，端口按需创建。派发结束只归还租约，事件元数据随包装器释放 | 已完成 |
+| R2 | [观察者](../src/rust/web/src/observers.rs)按共享微任务队列安排通知，保留每个回调的 Realm。中断清理失效批次，移除子窗口只清理其登记 | 已完成 |
+| R3 | [XHR](../src/rust/bindings/src/data/xhr.rs)按构造 Realm 查找唯一客户端。Fetch 取消携带 Realm 和票据；[文档替换](../src/rust/bindings/src/service/loading/steps.rs)在旧 Context 退役前拒绝在途 Fetch，再复核重入后的导航 | 已完成 |
+| R4 | [事件返回协议](../src/abi/effects.h)分离用户值、内部槽位和保活引用。宿主消息按监听器执行检查点，同步 dispatchEvent 保留当前调用栈 | 已完成 |
+| R5 | document.cookie 读取 [Profile Cookie 表](../src/rust/core/src/cookies.rs)；[环境配置](../src/rust/pyv8c/src/lib.rs)整批验证后生效，环境覆盖仅标记 Trace 来源，不重复生成 V8 值 | 已完成 |
+| R6 | [链接器](../src/rust/bindings/src/plan.rs)按启动依赖预安装，首次包装在目标 Realm 补齐品牌。保留原型、顺序、内建函数引用与跨 Realm 隔离 | 已完成 |
+| R7 | [静态列表](../src/rust/bindings/src/service/graph.rs)增量维护根引用；观察者按目标和祖先检索。未连接节点不冲掉文档快照，[布局](../src/rust/web/src/tree/style.rs)按读取需求求解 | 已完成 |
+| R8 | 请求正文使用不可变 Blob 租约，等待者借用已发布结果。Storage 键改用 UTF-16 表；只读环境值提前命中缓存；小参数内联。IDL 目录合并为一次读取，Delivery 从 96 缩至 72 字节 | 已完成 |
+| R9 | [位图](../src/rust/web/src/tree/canvas.rs)在 Rust 统计容量，V8 记账与 GC 解耦；Worker 完成时仅等本端点的消息及在途租约 | 已完成 |
+
+### R1–R9 验收
+
+- 复用 `build/runtime-ninja`。Rust 工作区 23 项、原生 3 项、SDK 2 项通过。Clippy、Ruff、[源码布局](../tools/check_layout.py)和 [PyO3 审计](../tools/audit_pyo3.py)通过。3.15 与 3.15t 使用同一 wheel，各通过 [wheel 自检](../src/tests/wheel.py) 和全部 23 项 pytest，GIL 状态分别为开和关。公开 SDK ABI 仍为 16，内部 Engine 和绑定视图同步升级，见[所有权契约](../docs/ABI.md)。
+- 本机 Chrome 145.0.7632.162（896 接口）、154.0.8030.0（917 接口）各取对应版本归档，两种 Python × 关闭 Trace、bindings、deep，共 12 组[同页对照](../tools/compare_chrome.py)全部匹配。核验反射及已有行为集，不代表所有暴露成员均已实现。未增加对外 Web API 成员。
+- 双版本专项：连续转移、失败重试、关闭后转移和 iframe 移除后端口身份一致。窗口消息顺序为 A、微任务、B，同步派发为 A、B、同步返回、微任务。跨文档收养后静态列表成员和样式正确；Storage 空键、控制字符与孤立代理项保持原样。另验证借用 XHR getter、跨窗口 Abort、HttpOnly 过滤以及环境固定值的只读身份。
+- 每个 IDL × Python 组合各 5 轮：同步脚本、微任务、观察者回调超时后只交付下一轮有效记录；子窗口替换和移除时旧 Fetch 以旧 Realm 的 `TypeError: Failed to fetch` 拒绝，旧响应不会调用成功监听器或影响新文档。替换时父页面已排队微任务先执行，移除时顺序相反，与 Chrome 一致。
+
+### R6–R9 性能与释放
+
+W10 使用整改前留存并按 staging 摘要核对的 wheel，R9 使用本轮 wheel。两者均用 IDL 154、关闭 Trace、同一 [本地 HTTP 基准](../tools/bench_navigation.py)。单进程多协程，1 Browser、4 Profile、64 Page。每页预热 2 次，再跑 5 轮，每轮每页 4 次导航。每组 4 个独立进程，正反序交替；16 个进程逐一验证页面结果和每进程 4,224 个请求，共 67,584 个。表中各项均为进程中位数；P95 在每进程 1,280 次 goto + evaluate 中取，运行内存为各轮末私有内存中位数，非峰值。关闭列是 Browser 关闭即刻的进程值。
+
+| Python | 产物 | 建页 ms/页 | 吞吐 页/s | CPU ms/页 | P95 ms | 运行 MiB | 关闭 MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 3.15 | W10 | 11.28 | 599.30 | 22.44 | 190.15 | 1,220.84 | 53.06 |
+| 3.15 | R9 | 8.91 | 742.90 | 18.09 | 159.60 | 1,248.07 | 53.63 |
+| 3.15t | W10 | 10.82 | 592.97 | 22.85 | 186.92 | 1,358.98 | 165.96 |
+| 3.15t | R9 | 8.88 | 705.77 | 18.59 | 174.74 | 1,373.21 | 170.75 |
+
+3.15 / 3.15t 的吞吐提高 23.96% / 19.02%，每页 CPU 降低 19.39% / 18.64%，P95 降低 16.07% / 6.51%。运行中私有内存增加 2.23% / 1.05%。这是组合改动在这份页面上的结果；两种 Python 的差额不能直接归因于 GIL。
+
+- **安装时机。** 145 / 154 空白文档挂载后，已物化构造器由 [W10 的 109 / 110](W0-W10-REVIEW.md) 降至 49 / 50。每版 5 个独立 Isolate 各测 100 次替换，建 Realm 中位数为 5.70 / 5.88 ms，挂载为 1.05 / 1.09 ms。另每组 50 个新 Realm 中，组合读取 body、DOMRect、MessageChannel 和 Event 的第一次 evaluate 中位数为 254 / 323 µs，P95 为 375 / 492 µs；第二次中位数为 15 / 16 µs。含编译和对象创建，不能当作单次 ABI 成本。
+- **强制 GC。** 两版各连续创建 3 批、每批 4,096 个通道（两端都读、只读一端、都不读）；回收后每批存活通道与端口都为 0。仅通道存活时，端口的自定义属性和身份不丢失。6 张 2,048² 位图的实际外部容量为 96 MiB，重设尺寸、reset 和 clearRect 后为 64 MiB，GC 后为 0；退役与会话销毁也归零。对照 Rust 容量和 V8 ExternalMemoryAccounter；本版 V8 的 HeapStatistics.external_memory 只统计 backing store。
+- **关闭循环。** 每种 Python 各在同一进程重复 8 轮，每轮 4 页、每页 3 次导航，包含 iframe、Worker、通道、长定时器、观察者、Storage 和 Canvas。每轮线程和句柄从 20 / 131 到 31 / 157，关闭后均回到 20 / 131。3.15 / 3.15t 首轮关闭后为 42.49 / 91.99 MiB，第八轮为 43.25 / 83.93 MiB。有限轮次不能排除长期增长。
+
+下表按 3.15 / 3.15t 列值；规模实验各预热一次，取 5 轮中位数。JS 循环取正反序两进程各 5 轮中位数的均值。等待者只测已完成结果的读取，4 线程列为摊销耗时。
+
+| 本地负载 | W10 | R9 |
+|---|---:|---:|
+| 静态列表保留 2,000 个节点，逆序移除全部，ms | 707.86 / 689.02 | 6.61 / 6.83 |
+| 1,000 个无关观察者，写一次属性，µs | 6.84 / 6.53 | 1.10 / 1.13 |
+| 改未连接节点 class 后读几何与样式，µs | 7,520 / 7,919 | 7.01 / 7.25 |
+| 改已连接父级 class 后同样读取，ms | 7.44 / 7.74 | 8.11 / 7.56 |
+| 4 MiB XHR arraybuffer 命中，µs | 683.33 / 577.22 | 1.60 / 1.30 |
+| 16,384 个控制字符组成的 Storage 键枚举，µs | 2,307 / 2,286 | 11.04 / 10.99 |
+| navigator.languages.length，ns | 1,185 / 1,199 | 261 / 263 |
+| document.body，ns | 836 / 827 | 1,011 / 857 |
+| 4 MiB 响应，单等待者重复读取，µs | 1,383 / 1,111 | 619 / 130 |
+| 同一响应，4 个等待者，µs/结果 | 1,292 / 671 | 684 / 131 |
+
+剩余成本：已连接父级变化仍会触发文档级联和布局，`document.body` 高频读取未改善。可写 JS 缓冲区与 Python 返回值仍需独立所有权。保留跨异步边界的必要复制；本次没有更换文档快照格式。
+
+本机证据：`build/r1-r9/` 下的 `full3.log`、`pytest3.log`、`audit3.log`、`comparison/`、`coverage-*.json` 及 `review/` 的 `summary.json`、`images.json`、`realm-*.csv`、`gc-*.csv`、`r3-*.json`、`parity-*.json`。R9 wheel SHA-256：`8e89b3b9cebda2e620b2d502979b64e8ce985dc451adb3abaa82e3bdbb4eb9d0`。构建目录不随 Git 发布。
+
+## N0 网络传输能力审查
+
+**决策：保留 [wreq 6.0.0-rc.31](../src/rust/core/Cargo.toml)，不引入 wreq-util，不跟随 Git 主分支构建。** 当前后端可以在创建客户端时应用外部数据。凡是模型已经支持、后端已经编译的策略，后续只需更新配置。新协议、缺少的底层能力和安全修复仍要单独评估升级。N0 只做隔离验证，尚未向 Browser 或 Profile 开放新参数。
+
+### 后端差异
+
+| 对照项 | [当前版 6.0.0-rc.31](https://docs.rs/wreq/6.0.0-rc.31/wreq/struct.ClientBuilder.html) | [候选发布版 0.16.5](https://docs.rs/wreq/0.16.5/wreq/struct.ClientBuilder.html) |
+|---|---|---|
+| wreq 声明的最低 Rust / 本机实测 | 1.85 / 1.97.1 | 1.98 / 1.98.0 |
+| 两份隔离锁文件的依赖差异 | lru 0.18.5 | lru 0.19.2；除 wreq、lru 外，依赖包名和版本相同 |
+| 公开构建接口（源码比对） | 提供自定义 timer、executor | 去掉上述两个入口；新增 cookies-psl 特性，当前项目自行管理 Cookie |
+| 相同 core 源码、相同特性 | 5/5 通过 | 5/5 通过，无须修改请求代码 |
+
+两版均解析到 btls / btls-sys 0.5.6、wreq-proto 0.2.6。对比源码，两版共有 62 个 ClientBuilder 公开方法名，TlsOptionsBuilder 的 27 个公开方法名相同。统计包含受条件编译控制的声明，不代表在 Windows 上全部启用或行为完全相同。候选版没有为本次验证的策略增加必要能力，却要求提高本机工具链版本。
+
+### 配置的生效边界
+
+| 层级 | 结论 |
+|---|---|
+| 构建时 | 正式工作区和两个实验都启用 default、tokio-rt、webpki-roots、gzip。HTTP/2 已可用。ws、brotli、deflate、zstd、socks、system-proxy 未启用，配置文件不能开启缺失的 Cargo 特性。 |
+| Profile 客户端 | [Session::transport](../src/rust/core/src/network.rs) 按 Profile 延迟创建 Client 与连接池。TLS 版本区间、HTTP 协议偏好、连接池和压缩可在创建时设定。两版还有显式代理、建连超时及 HTTP 细项配置接口，N0 未验证这些细项。不能通过改文件使已有连接重新协商。 |
+| 单次请求 | [Request::send](../src/rust/core/src/request.rs) 先询问显式 interceptor / loader，直接返回响应时不经过网络握手。请求头、Cookie、CORS、逐跳重定向仍由 Rust 请求策略负责；读取超时不替代 Session 的绝对截止时间和取消协议。 |
+| 预设与配置 | [独立原型](../tools/network-probe/README.md) 的依赖和特性不同。wreq-util 的预设及枚举序列化只能选择已有选项，不能靠增加一个版本名称安装新协议行为。JA3 / JA4 是观测摘要，不能当作完整传输配置。 |
+
+### 本机验证
+
+两版分别编译同一份 Rust 探针，各自在一个进程内读同一份外部 JSON，按配置新建 Client。Node 回环 HTTPS 服务记录实际 TLS、ALPN、HTTP 版本、连接 ID 和 gzip 协商；客户端校验响应体与 302。两版结果一致：
+
+| 配置 | 服务端实测 | 同一 Client 的两个顺序请求 |
+|---|---|---|
+| 自动，TLS 1.2–1.3，gzip 开 | TLS 1.3，h2 | 复用 |
+| HTTP/1.1，TLS 1.2，gzip 开 | TLS 1.2，http/1.1 | 复用 |
+| HTTP/1.1，TLS 1.3，gzip 关，空闲上限 0 | TLS 1.3，http/1.1 | 新连接 |
+| HTTP/2，TLS 1.3，gzip 开 | TLS 1.3，h2 | 复用 |
+| HTTP/2，TLS 1.2，gzip 关 | TLS 1.2，h2 | 复用 |
+
+每组独立 Client 均使用不同连接。只支持 TLS 1.2 的服务在允许区间内协商成功，限定 TLS 1.3 时失败；未受信证书、主机名不匹配均被拒绝。响应头和正文分别停滞，设置 200 ms 读取超时，两轮实测在 212–216 ms 返回超时，随后同一 Client 请求成功。探针自行拒绝 7 类非法输入；这还不是生产校验器。两版探针均通过 Clippy。没有执行新 wheel 全量或 Chrome 对照，本轮结论限于 Rust 后端和本地协议互操作。
+
+**下一步 N1（未实施）。** 在 Rust 定义独立、带版本的 Transport 输入与不可变有效配置，Browser 提供默认值，Profile 创建时合并并冻结。严格校验类型、范围、未知项与编译能力，保留证书和主机名校验。Environment 继续管理设备、语言及相关请求头；[重建 Network](../src/pyv8c/sync_api.py) 时应沿用该 Profile 的传输策略。不要把后端的 Builder 或预设枚举当作公开数据格式。
+
+本机证据：`build/n0/` 下的 `capabilities.json`、`current-test.log`、`candidate-test.log`、`profiles.json`、`verified.json`。在仓库根目录运行 `build/visit315/Scripts/python.exe -X utf8 build/n0/verify.py` 可用保留的两个探针重测，结果另存为 `repeat.json`。构建目录不随 Git 发布。
 
 ## W0 已完成：普通 DOM 成员调用协议
 

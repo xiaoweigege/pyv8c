@@ -75,17 +75,16 @@ impl Document {
         let response = session.get(&client, url, parent).await?.response;
         let body = String::from_utf8(response.body)
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        Self::from_html(session, response.url, body, response.status).await
+        Self::from_html(response.url, body, response.status).await
     }
 
-    async fn from_html(session: &Session, url: String, body: String, status: u16) -> Result<Self> {
+    async fn from_html(url: String, body: String, status: u16) -> Result<Self> {
         // Keep large parses off the single Profile I/O worker.
         let mut tree = if body.len() <= 1024 {
             parse(&body)?
         } else {
             tokio::task::spawn_blocking(move || parse(&body)).await??
         };
-        tree.cookie = session.cookie(&url);
         tree.url = url;
         Ok(Self { tree, status })
     }
@@ -122,7 +121,7 @@ impl Session {
                             .await?
                     }
                     DocumentResource::Srcdoc(html) => {
-                        Document::from_html(&profile, "about:srcdoc".into(), html, 200).await?
+                        Document::from_html("about:srcdoc".into(), html, 200).await?
                     }
                 };
                 let body = document.snapshot();
@@ -206,6 +205,5 @@ fn parse(source: &str) -> Result<Snapshot> {
         head: head.context("missing head element")?,
         body: body.context("missing body element")?,
         url: String::new(),
-        cookie: String::new(),
     })
 }

@@ -405,6 +405,30 @@ fn scroll_extent(taffy: &TaffyTree<Text>, handle: BoxId, layout: &Layout) -> Siz
     }
 }
 
+// Only the properties resolved by used_values or Matrix::transform, and
+// shorthands containing them, depend on box dimensions. Fall back to a full
+// flush for unnormalized getPropertyValue input.
+pub(super) fn needs_geometry(name: &str) -> bool {
+    !name.starts_with("--")
+        && (name.bytes().any(|ch| ch.is_ascii_uppercase())
+            || matches!(
+                name,
+                "width"
+                    | "height"
+                    | "left"
+                    | "right"
+                    | "top"
+                    | "bottom"
+                    | "inset"
+                    | "transform"
+                    | "transform-origin"
+                    | "grid-template-columns"
+                    | "grid-template-rows"
+            )
+            || name.starts_with("margin")
+            || name.starts_with("padding"))
+}
+
 fn used_values(
     css: &mut Properties,
     layout: &Layout,

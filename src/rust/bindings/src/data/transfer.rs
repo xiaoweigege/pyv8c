@@ -205,18 +205,6 @@ unsafe extern "C" fn bindings_publish_graph(
         } else {
             None
         };
-        let source_origin = session
-            .services
-            .loading
-            .serialized_origin(packet.caller)
-            .or_else(|| {
-                session
-                    .messages
-                    .worker()
-                    .map(|worker| worker.origin.as_str())
-            })
-            .unwrap_or("null")
-            .to_owned();
         let ports = unsafe { borrowed(packet.ports, packet.port_count) }?;
         let snapshots = unsafe { borrowed(packet.objects, packet.object_count) }?;
         let bytes = unsafe { borrowed(packet.bytes, packet.byte_count) }?.to_vec();
@@ -230,7 +218,6 @@ unsafe extern "C" fn bindings_publish_graph(
             packet.realm,
             packet.caller,
             target_origin.as_deref(),
-            &source_origin,
             bytes,
             objects,
             ports,

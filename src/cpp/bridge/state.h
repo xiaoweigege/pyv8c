@@ -3,6 +3,7 @@
 #include <trace.h>
 #include "bridge/bindings.h"
 #include <v8.h>
+#include <v8-external-memory-accounter.h>
 #include <span>
 #include <vector>
 #include <memory>
@@ -19,6 +20,11 @@ struct State {
   // Isolate-local templates only. Contexts own all JS constructors and prototypes.
   std::vector<v8::Global<v8::FunctionTemplate>> templates;
   Session* session;
+  v8::ExternalMemoryAccounter external;
+  std::size_t reported_bytes = 0;
+  bool tracks_external = false;
+  void AccountExternal(std::size_t bytes);
+  static void AfterGc(v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void*);
   static constexpr int kState = 1, kBrands = 2, kSingletonCount = 4;
   // Only live V8 Contexts are pinned here. Rust owns their relationships,
   // lifetimes, access tokens and the instructions delivered to each Realm.
@@ -62,7 +68,8 @@ struct State {
   bool EnsureBrand(v8::Local<v8::Context>, Id);
   bool GlobalReceiver(const Slot&, v8::Local<v8::Object>, v8::Local<v8::Context>&) const;
   void Service(Id, const Info&);
-  void ReturnService(Id, const Info&, const ServiceReply&, v8::Local<v8::Context>);
+  void ReturnService(const Info&, const ServiceReply&, v8::Local<v8::Context>);
+  v8::MaybeLocal<v8::Array> StringList(v8::Local<v8::Context>, const ServiceReply&);
   struct Override {
     std::string fixed;
     Bindings::Fn callback;

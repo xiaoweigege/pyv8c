@@ -78,21 +78,13 @@ bool State::LinkObjects(Local<Context> ctx, Local<Object> receiver, const Servic
       continue;
     }
     if (object.IsEmpty()) continue;
-    if (link.kind == ObjectLink::Snapshot) {
-      auto next = Set::New(vm);
-      for (;;) {
-        auto root = Lookup(links[i].anchor);
-        if (root.IsEmpty() || next->Add(ctx, root).IsEmpty()) return false;
-        if (i + 1 == links.size() || links[i + 1].kind != ObjectLink::Snapshot ||
-            links[i + 1].handle != link.handle) break;
-        ++i;
-      }
-      object->SetInternalField(1, next);
-      continue;
-    }
     auto target = Lookup(link.anchor);
     if (target.IsEmpty()) return false;
     auto refs = References(object);
+    if (link.kind == ObjectLink::Release) {
+      if (refs.IsEmpty() || !refs->Delete(ctx, target).FromMaybe(false)) return false;
+      continue;
+    }
     if (refs.IsEmpty()) {
       refs = Set::New(vm);
       object->SetInternalField(1, refs);

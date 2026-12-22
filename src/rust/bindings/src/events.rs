@@ -60,6 +60,7 @@ pub(crate) enum Kind {
     Schedule,
     Cancel,
     Detail,
+    DetailSlot,
     Observer,
     Watch,
     Disconnect,
@@ -270,9 +271,6 @@ fn begin(
                 } else {
                     Output::default()
                 };
-                if text.iter().copied().eq("message".encode_utf16()) {
-                    session.messages.start(receiver);
-                }
                 out.refresh = session.effects.signals.changed(target, receiver);
                 if args.argument != 0 {
                     session.effects.signals.watch(receiver, args.argument)?;
@@ -323,14 +321,8 @@ fn begin(
         && let Some(meta) = session.messages.event_meta.get(&receiver)
     {
         return Some(match key {
-            "data" => Output {
-                related: 0,
-                ..Output::new(Kind::Detail, 0)
-            },
-            "ports" => Output {
-                related: 1,
-                ..Output::new(Kind::Detail, 0)
-            },
+            "data" => Output::new(Kind::DetailSlot, 0),
+            "ports" => Output::new(Kind::DetailSlot, 1),
             "origin" => Output::slice(Kind::Text, &meta.origin),
             "source" => Output::new(Kind::Reference, meta.source),
             _ => return None,
@@ -348,10 +340,7 @@ fn begin(
     }
     let state = events::state(event)?;
     Some(match key {
-        "detail" => Output {
-            related: 2,
-            ..Output::new(Kind::Detail, 0)
-        },
+        "detail" => Output::new(Kind::Detail, 0),
         "lengthComputable" => Output::boolean(state.progress.as_ref()?.computable),
         "loaded" => Output::new(Kind::Number, state.progress.as_ref()?.loaded.to_bits()),
         "total" => Output::new(Kind::Number, state.progress.as_ref()?.total.to_bits()),

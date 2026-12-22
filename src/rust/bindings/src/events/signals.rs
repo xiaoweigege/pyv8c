@@ -45,7 +45,7 @@ enum Op {
 #[repr(C)]
 struct Command {
     op: Op,
-    brand: u32,
+    destination: u32,
     object: u64,
     value: u64,
     name: *const std::ffi::c_char,
@@ -55,7 +55,7 @@ impl Command {
     fn new(op: Op, object: u64, value: u64) -> Self {
         Self {
             op,
-            brand: 0,
+            destination: 0,
             object,
             value,
             name: std::ptr::null(),
@@ -193,7 +193,7 @@ fn init(s: &mut Session, id: u64, inputs: &[u64]) -> Option<()> {
     let signals = &mut s.effects.signals;
     signals.commands.clear();
     signals.commands.push(Command {
-        brand,
+        destination: brand,
         ..Command::new(Op::Create, id, 0)
     });
     // Flatten composites. The first already-aborted input wins, otherwise
@@ -286,7 +286,7 @@ fn abort(s: &mut Session, id: u64, reason: Reason, dispatch: bool) -> Option<()>
             let brand = *s.plan.classes.get("DOMException")?;
             let object = s.insert(DomException::new(message.into(), name.into()).into_object());
             Command {
-                brand,
+                destination: brand,
                 ..Command::new(Op::StoreObject, id, object)
             }
         }
@@ -346,11 +346,11 @@ fn abort(s: &mut Session, id: u64, reason: Reason, dispatch: bool) -> Option<()>
                     .push(Command::new(Op::Unlink, target, current));
             }
         }
-        for ticket in crate::data::network::abort(s, current) {
-            s.effects
-                .signals
-                .commands
-                .push(Command::new(Op::Reject, current, ticket));
+        for (realm, ticket) in crate::data::network::abort(s, current) {
+            s.effects.signals.commands.push(Command {
+                destination: realm,
+                ..Command::new(Op::Reject, current, ticket)
+            });
         }
         s.effects.signals.commands.push(Command {
             name: c"abort".as_ptr(),

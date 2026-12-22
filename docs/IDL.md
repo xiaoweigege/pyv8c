@@ -23,7 +23,7 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
 主要实现位置：
 
 - IDL 归档校验：[archive.rs](../src/rust/idl/src/archive.rs)；标准定义与签名：[definition.rs](../src/rust/idl/src/definition.rs)。
-- Rust 链接计划：[plan.rs](../src/rust/bindings/src/plan.rs)。
+- Rust [链接计划](../src/rust/bindings/src/plan.rs)按启动依赖决定安装时机。全局对象及祖先、特殊布局和要捕获的内建函数在脚本之前安装。普通接口首次访问构造器或首次包装实例时，由 [EnsureBrand](../src/cpp/bridge/installer.cpp) 在目标 Realm 补齐继承链。脚本删除或遮蔽全局名称不会改变内部品牌。
 - 普通 DOM 成员从 [Rust 签名](../src/rust/web/src/tree.rs) 出发，由[参数链接器](../src/rust/bindings/src/plan/parameters.rs)核对 IDL 类型、必选项、重载与默认值。未匹配或存在歧义就拒绝构建计划。已支持的类型见 [service.rs](../src/rust/web/src/service.rs)。
 - 调用时，[V8 适配器](../src/cpp/bridge/service.cpp)先验证接收者和最少实参，再按顺序读取参数。[Rust 会话](../src/rust/bindings/src/service.rs)解析句柄，调用领域实现。转换错误保留 JS 原异常，领域错误可返回 [DOMException](../src/rust/web/src/exception.rs)，由当前方法所属 Realm 包装并抛出。
 - 节点和集合通过统一对象句柄返回。`NodeList`、`HTMLCollection` 的特殊属性模式在链接时确定，V8 [索引与具名拦截器](../src/cpp/bridge/indexed.cpp)与深度 Trace 共用入口，[Rust 集合桥](../src/rust/bindings/src/service/indexed.rs)调用与 `item`、`namedItem` 相同的查询逻辑。版本差异由 [DomRules](../src/rust/web/src/tree.rs) 选择，与 Profile 环境无关。
@@ -45,7 +45,9 @@ IDL 包独立描述 Chromium 版本的接口表面，Environment 文件描述普
         page = profile.new_page()
         print(page.evaluate("globalThis === window"))
 
-省略 idl_path 时使用随包默认版本。Profile 的 environment 覆盖环境值，不改变 Browser 的 IDL。不同 Browser 可以加载不同 IDL；IDL 计划与缓存按 Browser 配置隔离。
+省略 idl_path 时使用随包默认版本。Profile 的 environment 覆盖环境值，不改变 Browser 的 IDL。不同 Browser 可以加载不同 IDL；相同输入的只读计划可共享，V8 对象和动态覆盖不在计划中共享。
+
+[覆盖目录](../src/rust/bindings/src/overrides.rs)与运行时使用相同的准入规则。`profile.web_api_overrides.configure()` 先验证整批输入，再合并环境值。环境覆盖沿用真实的原生读取路径，例如同一 Navigator 返回同一个冻结的 `languages` 数组。非环境覆盖不会重建网络会话；只有 User-Agent 或 Accept-Language 改变时才更新会话。
 
 ## 新增或更新定义包
 

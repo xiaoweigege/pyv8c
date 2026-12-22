@@ -23,7 +23,6 @@ pub struct Snapshot {
     pub head: u32,
     pub body: u32,
     pub url: String,
-    pub cookie: String,
 }
 
 impl Node {
@@ -63,7 +62,6 @@ impl Snapshot {
             head: 2,
             body: 3,
             url: "about:blank".into(),
-            cookie: String::new(),
         }
     }
 

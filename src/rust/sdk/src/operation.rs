@@ -42,23 +42,23 @@ struct Pending {
     consumed: AtomicBool,
 }
 impl Pending {
-    fn take<T: Clone>(
+    fn take<T>(
         &self,
         op: &Operation<T>,
         timeout: Duration,
-        encode: impl FnOnce(T) -> Result<Vec<u8>, i32>,
+        encode: impl FnOnce(&T) -> Result<Vec<u8>, i32>,
     ) -> Result<Reply, i32> {
         if self.consumed.load(Ordering::Acquire) {
             return Err(CLOSED);
         }
-        let mut result = op.result(Some(timeout));
+        let mut result = op.result_ref(Some(timeout));
         if matches!(result, Err(Error::Timeout)) {
             if !op.is_ready() {
                 return Err(PENDING);
             }
             // Completion may have won just after the caller stopped waiting.
             // Read the immutable result again instead of reporting a false timeout.
-            result = op.result(Some(Duration::ZERO));
+            result = op.result_ref(Some(Duration::ZERO));
         }
         let reply = match result {
             Ok(value) => Reply::new(0, op.id(), encode(value)?),
@@ -198,7 +198,7 @@ extern "C" fn nr_operation_wait(
         let out = out.ok_or(INVALID)?;
         let wait = Duration::from_nanos(ns);
         *out = match &operation.task {
-            Task::Text(op) => operation.take(op, wait, |s| Ok(s.into_bytes())),
+            Task::Text(op) => operation.take(op, wait, |s| Ok(s.as_bytes().to_vec())),
             Task::Request(op) => operation.take(op, wait, request::encode),
         }?;
         Ok(())

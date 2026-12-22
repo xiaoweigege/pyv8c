@@ -2,11 +2,12 @@
 //! receiver, invalidating the rest of the original delivery before reentry.
 use super::{
     Action, Arg, Input, Inputs, Return, Session, http,
-    network::{self, Outcome, Reply, Resources},
+    network::{self, Outcome, Resources},
+    result::Read,
 };
 use pyv8c_web::{
     events,
-    http::{Headers, Request, method, resolve, token},
+    http::{Request, Response, method, resolve, token},
 };
 use std::{
     collections::VecDeque,
@@ -53,7 +54,7 @@ pub(super) struct Client {
     state: u8,
     ticket: Option<u64>,
     request: Option<Request>,
-    reply: Option<Reply>,
+    reply: Option<Response>,
     timeout: u32,
     credentials: bool,
     kind: &'static str,
@@ -74,6 +75,13 @@ impl Client {
     fn busy(&self) -> bool {
         self.ticket.is_some() || matches!(self.state, 2 | 3)
     }
+    fn invalidate(&mut self, steps: &mut VecDeque<Step>) {
+        if self.cached_blob.take().is_some() || (self.kind == "arraybuffer" && self.reply.is_some())
+        {
+            steps.push_back(Step::Invalidate(c"response"));
+        }
+        self.reply = None;
+    }
     fn response(&mut self, s: &mut Session, key: &str) -> Return {
         if key == "responseText" && !matches!(self.kind, "" | "text") {
             return invalid();
@@ -83,7 +91,8 @@ impl Client {
                 .reply
                 .as_ref()
                 .filter(|_| self.state >= 3)
-                .map_or(&[][..], |r| r.body.as_slice());
+                .and_then(|r| r.body.as_ref())
+                .map_or(&[][..], |b| b.bytes());
             return text(&String::from_utf8_lossy(
                 bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
             ));
@@ -91,31 +100,28 @@ impl Client {
         let Some(reply) = self.reply.as_ref().filter(|_| self.state == 4) else {
             return Return::Null;
         };
-        let result = match self.kind {
-            "arraybuffer" => Return::Buffer(reply.body.clone()),
+        let body = reply.body.clone().unwrap_or_default();
+        match self.kind {
+            "arraybuffer" => Return::Payload(Read::Buffer(body), self.epoch),
             "json" => {
-                let bytes = reply
-                    .body
-                    .strip_prefix(&[0xef, 0xbb, 0xbf])
-                    .unwrap_or(&reply.body);
+                let bytes = body.bytes();
+                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
                 let decoded = String::from_utf8_lossy(bytes);
                 if serde_json::from_str::<serde::de::IgnoredAny>(&decoded).is_err() {
                     return Return::Null;
                 }
                 // Chrome materializes a fresh JSON result on each read.
-                return Return::Json(decoded.encode_utf16().collect());
+                Return::Json(decoded.encode_utf16().collect())
             }
             "blob" => {
                 let id = *self.cached_blob.get_or_insert_with(|| {
-                    let headers = Headers::network(reply.headers.clone());
-                    let mime = headers.get("content-type").unwrap_or("text/xml");
-                    s.insert(pyv8c_web::http::blob(&reply.body, mime).into_object())
+                    let mime = reply.headers.get("content-type").unwrap_or("text/xml");
+                    s.insert(body.into_body(mime).into_object())
                 });
-                return Return::SameObject(id);
+                Return::SameObject(id)
             }
-            _ => return Return::Null,
-        };
-        Return::Cached(self.epoch, Box::new(result))
+            _ => Return::Null,
+        }
     }
 }
 
@@ -128,15 +134,14 @@ pub(crate) fn progress(s: &Session, id: u64) -> Option<(u64, Option<u64>)> {
         return Some((0, None));
     };
     let loaded = if c.state >= 3 {
-        reply.body.len() as u64
+        reply.body.as_ref().map_or(0, |b| b.bytes().len() as u64)
     } else {
         0
     };
     let total = reply
         .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
         .filter(|&n| n > 0);
     Some((loaded, total))
 }
@@ -159,9 +164,27 @@ pub(super) fn execute(
     args: &[Arg<'_>],
 ) -> Option<Return> {
     if action == Action::Construct {
-        return Some(Return::Bind(events::target_for("XMLHttpRequest")));
+        if !s.timelines.contains_key(&realm) {
+            return Some(invalid());
+        }
+        let id = s.insert(events::target_for("XMLHttpRequest"));
+        resources(s, realm)?.clients.insert(id, Client::default());
+        return Some(Return::Bound(id));
     }
-    let mut client = resources(s, realm)?.clients.remove(&id).unwrap_or_default();
+    // The client was registered in its constructor's Realm. A borrowed method
+    // must never create a second client or resurrect a retired document.
+    let (realm, mut client) =
+        if let Some(c) = resources(s, realm).and_then(|r| r.clients.remove(&id)) {
+            (realm, c)
+        } else if let Some(found) = s
+            .timelines
+            .iter_mut()
+            .find_map(|(&owner, t)| t.resources.clients.remove(&id).map(|c| (owner, c)))
+        {
+            found
+        } else {
+            return Some(invalid());
+        };
     let result = operate(s, realm, id, &mut client, key, args);
     resources(s, realm)?.clients.insert(id, client);
     result
@@ -209,14 +232,13 @@ fn operate(
                 resources(s, realm)?.cancel(ticket);
                 steps.push_back(Step::Release(ticket));
             }
+            c.invalidate(&mut steps);
             if c.state != 1 {
                 steps.push_back(Step::State(1));
             }
             c.epoch = s.allocate_id();
             c.state = 1;
             c.request = Some(request);
-            c.reply = None;
-            c.cached_blob = None;
         }
         ("setRequestHeader", [Arg::Text(key), Arg::Text(value)]) => {
             if c.busy() || c.state != 1 {
@@ -261,8 +283,8 @@ fn operate(
                 steps.push_back(Step::Release(ticket));
             }
             c.epoch = s.allocate_id();
+            c.invalidate(&mut steps);
             if active {
-                c.reply = None;
                 steps.extend([
                     Step::State(4),
                     Step::Event(c"abort"),
@@ -302,14 +324,10 @@ fn operate(
         ("statusText", []) => return Some(text(c.reply.as_ref().map_or("", |r| &r.status_text))),
         ("getResponseHeader", [Arg::Text(name)]) => {
             let name = String::from_utf16_lossy(name);
-            let headers = c
-                .reply
-                .as_ref()
-                .map(|r| Headers::network(r.headers.clone()));
             return Some(
-                headers
+                c.reply
                     .as_ref()
-                    .and_then(|h| h.get(&name))
+                    .and_then(|r| r.headers.get(&name))
                     .map_or(Return::Null, text),
             );
         }
@@ -318,7 +336,7 @@ fn operate(
                 return Some(text(""));
             };
             let mut result = String::new();
-            for (name, value) in Headers::network(reply.headers.clone()).entries() {
+            for (name, value) in reply.headers.entries() {
                 result.push_str(name);
                 result.push_str(": ");
                 result.push_str(value);
@@ -334,6 +352,7 @@ fn operate(
 enum Step {
     Retain(u64),
     Release(u64),
+    Invalidate(&'static CStr),
     State(u8),
     Event(&'static CStr),
     Reset,
@@ -362,7 +381,7 @@ fn dispatch(
             steps,
         },
     );
-    Some(Return::Actions(id))
+    Some(Return::Actions(realm, id))
 }
 
 pub(super) fn complete(
@@ -373,14 +392,15 @@ pub(super) fn complete(
     outcome: Outcome,
 ) -> Option<Return> {
     let c = resources(s, realm)?.clients.get_mut(&target)?;
-    if c.ticket.take() != Some(ticket) {
+    if c.ticket != Some(ticket) {
         return None;
     }
+    c.ticket = None;
     let mut steps = VecDeque::from([Step::Release(ticket)]);
     let event = match outcome {
         Ok(reply) => {
             steps.push_back(Step::State(2));
-            if !reply.body.is_empty() {
+            if reply.body.as_ref().is_some_and(|b| !b.bytes().is_empty()) {
                 steps.extend([Step::State(3), Step::Event(c"progress")]);
             }
             c.reply = Some(reply);
@@ -402,6 +422,7 @@ enum Kind {
     Retain,
     Release,
     Dispatch,
+    Invalidate,
 }
 #[derive(Default)]
 #[repr(C)]
@@ -421,8 +442,11 @@ extern "C" fn bindings_next_action(
     out: *mut EngineAction,
 ) -> bool {
     crate::reply(out, || {
-        let resources = resources(s, realm)?;
         let mut next = EngineAction::default();
+        // A listener can remove or navigate the owning frame before resuming.
+        let Some(resources) = resources(s, realm) else {
+            return Some(next);
+        };
         let Some(dispatch) = resources.actions.get_mut(&sequence) else {
             return Some(next);
         };
@@ -439,6 +463,10 @@ extern "C" fn bindings_next_action(
                 Step::Release(ticket) => {
                     next.kind = Kind::Release;
                     next.ticket = ticket;
+                }
+                Step::Invalidate(name) => {
+                    next.kind = Kind::Invalidate;
+                    next.name = name.as_ptr();
                 }
                 Step::Event(name) => {
                     next.kind = Kind::Dispatch;

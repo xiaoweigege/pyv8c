@@ -178,6 +178,7 @@ void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
     const p = document.createElement('div');
     for (let i = 0; i < 64; ++i) p.appendChild(document.createElement('i')).index = i;
     globalThis.saved = p.querySelectorAll('i');
+    globalThis.overlap = p.querySelectorAll('i');
     globalThis.tail = saved[63];
     p.replaceChildren();
     return !p.firstChild;
@@ -187,10 +188,35 @@ void TestAdoptionAndGc(pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
   vm->LowMemoryNotification();
   Check(b, "document.body.appendChild(saved[0]) === saved[0]");
   vm->LowMemoryNotification();
-  Check(b, "Array.from(saved).every((n, i) => n.index === i && n.isConnected === (i === 0))");
-  Check(b, "saved[0].remove(); delete globalThis.saved");
+  Check(b, "Array.from(saved).every((n, i) => n === overlap[i] && n.index === i && n.isConnected === (i === 0))");
+  Check(b, "saved[0].appendChild(saved[1]); saved[0].remove(); delete globalThis.saved");
+  vm->LowMemoryNotification();
+  Check(b, "overlap[1].parentNode === overlap[0] && overlap[1].remove() === undefined");
+  vm->LowMemoryNotification();
+  Check(b, "Array.from(overlap).every((n, i) => n.index === i && !n.parentNode) && delete globalThis.overlap");
   vm->LowMemoryNotification();
   if (!tail.IsEmpty()) throw std::runtime_error("static list leaked a removed root");
+
+  // A live context retains its canvas. The backing allocation is charged
+  // exactly once and is returned on either resize or collection of the cycle.
+  auto external = [vm] {
+    return v8::ExternalMemoryAccounter::GetTotalAmountOfExternalAllocatedMemoryForTesting(vm);
+  };
+  Check(b, R"JS((() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 512;
+    globalThis.brush = canvas.getContext('2d');
+    return brush.canvas === canvas;
+  })())JS");
+  vm->LowMemoryNotification();
+  const auto before = external();
+  Check(b, "brush.fillRect(0,0,1,1); brush.fillRect(1,1,1,1); true");
+  if (external() != before + 512 * 512 * 4) throw std::runtime_error("invalid external allocation");
+  Check(b, "brush.canvas.width = 512; true");
+  if (external() != before) throw std::runtime_error("resize retained canvas allocation");
+  Check(b, "brush.fillRect(0,0,1,1); delete globalThis.brush");
+  vm->LowMemoryNotification();
+  if (external() > before) throw std::runtime_error("GC retained canvas allocation");
 }
 
 void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b, v8::Isolate* vm) {
@@ -201,7 +227,7 @@ void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b,
       {"kind":1,"name":"html","parent":0,"children":[2,3],"attrs":[],"text":""},
       {"kind":1,"name":"head","parent":1,"children":[],"attrs":[],"text":""},
       {"kind":1,"name":"body","parent":1,"children":[],"attrs":[],"text":""}
-    ],"html":1,"head":2,"body":3,"url":"about:blank","cookie":"","initial":true
+    ],"html":1,"head":2,"body":3,"url":"about:blank","initial":true
   })";
   {
     v8::Isolate::Scope entered(vm);
@@ -260,6 +286,15 @@ void TestProbes(pyv8c::Engine& engine, pyv8c::Agent& agent, const std::vector<ui
   if (!lazy(a)) throw std::runtime_error("deep query eagerly resolved DOMMatrix");
   Check(a, "typeof DOMMatrix === 'function'");
   if (lazy(a) || !lazy(b)) throw std::runtime_error("lazy installation crossed Realms");
+  Check(b, R"JS((() => {
+    delete globalThis.MessagePort;
+    globalThis.AbortSignal = 123;
+    const port = new MessageChannel().port1, signal = new AbortController().signal;
+    return !('MessagePort' in globalThis) && AbortSignal === 123 &&
+           Object.getPrototypeOf(port).constructor.name === 'MessagePort' &&
+           Object.getPrototypeOf(signal).constructor.name === 'AbortSignal' && !signal.aborted;
+  })())JS");
+  Check(a, "typeof MessagePort === 'function' && typeof AbortSignal === 'function'");
   auto name = v8::String::NewFromUtf8Literal(vm, "shared");
   Check(a, "globalThis.shared = new DOMRect(3); true");
   {

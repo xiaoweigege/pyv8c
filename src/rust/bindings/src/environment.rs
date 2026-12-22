@@ -13,7 +13,7 @@ pub fn supports(interface: &str, key: &str) -> bool {
     )
 }
 
-pub fn value(env: &Environment, interface: &str, key: &str) -> Option<Value> {
+pub fn value<'a>(env: &'a Environment, interface: &str, key: &str) -> Option<&'a Value> {
     env.value(
         if interface == "WorkerNavigator" {
             "Navigator"
@@ -22,5 +22,4 @@ pub fn value(env: &Environment, interface: &str, key: &str) -> Option<Value> {
         },
         key,
     )
-    .cloned()
 }

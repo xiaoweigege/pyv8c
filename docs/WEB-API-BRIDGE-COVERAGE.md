@@ -32,6 +32,8 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 | 145.0.7632.162 | 896 | 307 | 97 | 207 | 7772 | 394 |
 | 154.0.8030.0 | 917 | 307 | 97 | 208 | 8102 | 394 |
 
+[R1–R9](../refactoring-plan/PLAN.md#r1r9-验收)重新生成两版覆盖报告：动作分类与 W10 相同。跨 Realm 归属、通知顺序、延迟安装和缓存修正扩展已有行为，不另计成员。
+
 ### W10 存储、Canvas、SVG 与媒体查询
 
 两版 Window 各有 67 个动作从普通占位转入 Rust，其中 59 个走 `rust_data`，8 个走 `rust_service`。动态属性拦截、CSS 条件求值和同一 getter 的跨窗口调用不另计。
@@ -65,7 +67,7 @@ Rust bindings 持有每个 owner 的端点、队列、transfer 与 Worker 状态
 
 相对 W8，145 与 154 的 Window 链接计划各有 27 个动作从占位转为 Rust 路由：17 个 `rust_effect`、10 个 `rust_data`。当前覆盖报告按 IDL 声明语义计数；为 V8 实例模板复制的继承行仍会安装，但不会重复统计其祖先 slot。
 
-已验证：重复 post 的顺序、transfer 后原 MessagePort 操作、`MessageEvent.isTrusted`、Worker→Window 与 Window→Worker 的 `source`、credentials 与 Cookie、失败资源的 `error` 事件，以及消息解码失败时 endpoint 回收。两版 Chrome 均显示 dedicated Worker 发出的 message `event.source === null`；加载失败的 error 事件为普通 `Event`，不是 `ErrorEvent`。
+已验证：重复 post 的顺序、transfer 后原 MessagePort 操作、端口连续转移及关闭、借用 Window.postMessage 的目标、消息派发后读取数据、`MessageEvent.isTrusted`、Worker→Window 与 Window→Worker 的 `source`、credentials 与 Cookie、失败资源的 `error` 事件，以及消息解码失败时 endpoint 回收。两版 Chrome 均显示 dedicated Worker 发出的 message `event.source === null`；加载失败的 error 事件为普通 `Event`，不是 `ErrorEvent`。
 
 限制：module Worker、SharedWorker、ServiceWorker、importScripts、Worker 内网络请求 API 和跨 owner WindowProxy source 尚未实现。IDL 安装成员数包含为原生实例模板复制的继承属性；覆盖动作数按声明接口去重，二者不可混为一谈。
 
@@ -120,7 +122,7 @@ Rust bindings 持有每个 owner 的端点、队列、transfer 与 Worker 状态
 | TextEncoder、TextDecoder | 9 | 9 | UTF-8 编码、encodeInto 边界、标签、流式解码、BOM 和 fatal |
 | Window | 3 | 3 | atob、btoa、structuredClone 及 ArrayBuffer 转移 |
 
-[同页对照](../tools/compare_chrome.py)、[克隆失败与嵌套分离](../src/tests/wheel.py)、[跨 Realm 与 GC](../src/tests/bindings.cpp)覆盖以上常用行为。Blob URL 已在 W6 支持同一文档读取。跨文档共享、Blob.stream / textStream、跨源隔离共享缓冲区与 MessagePort、Stream 转移未覆盖。
+[同页对照](../tools/compare_chrome.py)、[克隆失败与嵌套分离](../src/tests/wheel.py)、[跨 Realm 与 GC](../src/tests/bindings.cpp)覆盖以上常用行为。Blob URL 已在 W6 支持同一文档读取。跨文档共享、Blob.stream / textStream、跨源隔离共享缓冲区与 Stream 转移未覆盖。MessagePort 转移见 W9。
 
 ### W4 DOM 事件与变更观察
 
@@ -129,7 +131,7 @@ Rust bindings 持有每个 owner 的端点、队列、transfer 与 Worker 状态
 | 绑定 | 动作数 | 路由与验收 |
 | --- | ---: | --- |
 | CustomEvent 构造与 detail、Event.cancelBubble 和 returnValue 的 setter | 4 | `rust_effect`。保留 detail 身份，验证传播停止、默认动作取消和嵌套派发。 |
-| MutationObserver 构造、observe、takeRecords、disconnect | 4 | `rust_effect`。验证选项、移出子树的临时观察、回调重入、微任务顺序及终止恢复。 |
+| MutationObserver 构造、observe、takeRecords、disconnect | 4 | `rust_effect`。按目标与临时子树检索，父子窗口共享通知批次；覆盖回调重入、Promise 顺序及终止恢复。 |
 | MutationRecord 的 type、target、addedNodes、removedNodes、previousSibling、nextSibling、attributeName、attributeNamespace、oldValue | 9 | `rust_service`。验证移动前后的兄弟、静态 NodeList、节点身份及回收。当前普通属性的 attributeNamespace 为 null。 |
 
 [本机 Chrome 对照](../tools/compare_chrome.py)覆盖普通 light DOM 的事件与变更顺序。[宿主测试](../src/tests/wheel.py)覆盖取消、导航和关闭，[原生测试](../src/tests/bindings.cpp)检查跨 Realm 保活与 GC。尚未覆盖 Shadow DOM 的事件重定向、完整 UI 事件族和命名空间属性。

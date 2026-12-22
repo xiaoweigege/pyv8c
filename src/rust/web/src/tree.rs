@@ -41,8 +41,8 @@ pub fn signature(interface: &str, key: &str, action: Action) -> Option<&'static 
         ("CharacterData", "data", Set) => &[NullToEmpty],
         (
             "Document",
-            "title" | "readyState" | "URL" | "documentURI" | "cookie" | "body" | "head"
-            | "documentElement" | "doctype" | "implementation" | "currentScript",
+            "title" | "readyState" | "URL" | "documentURI" | "body" | "head" | "documentElement"
+            | "doctype" | "implementation" | "currentScript",
             Get,
         )
         | (
@@ -148,6 +148,7 @@ pub struct Tree {
     arena: Arena,
     documents: HashMap<NodeId, Document>,
     canvases: HashMap<NodeId, canvas::Surface>,
+    canvas_bytes: usize,
     media: style::Device,
     pending: Vec<NodeId>,
     moved: Vec<NodeId>,
@@ -220,10 +221,8 @@ impl Tree {
             (None, None) => return,
         }
         self.invalidate_style(id);
-        if matches!(name, "width" | "height")
-            && let Some(surface) = self.canvases.get_mut(&id)
-        {
-            surface.reset();
+        if matches!(name, "width" | "height") {
+            self.canvas_reset(id);
         }
         if name == "style" {
             self[id].inline = Default::default();
@@ -379,7 +378,6 @@ impl Tree {
                     .unwrap_or_default(),
             ),
             "URL" | "documentURI" => Text(self.documents.get(&id)?.url.clone()),
-            "cookie" => Text(self.documents.get(&id)?.cookie.clone()),
             "readyState" => {
                 Text(["loading", "interactive", "complete"][self.documents.get(&id)?.ready].into())
             }

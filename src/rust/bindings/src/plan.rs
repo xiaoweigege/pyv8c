@@ -144,8 +144,9 @@ pub(super) fn link(package: &IdlPackage, target: Realm) -> Result<Plan> {
         }
     }
     builder.plan.global = ids[root];
-    // Capture mutable JS intrinsics at bootstrap. Native producers and the global
-    // must also remain usable independently of global property access.
+    // Capture mutable intrinsics before script can replace them. Materializing
+    // the global also installs its ancestors. Native producers use EnsureBrand
+    // in the receiving Context, independently of the public constructor name.
     let plan = &mut builder.plan;
     for row in &mut plan.interfaces {
         let members = &plan.members[row.first as usize..][..row.count as usize];
@@ -157,11 +158,7 @@ pub(super) fn link(package: &IdlPackage, target: Realm) -> Result<Plan> {
                 }),
         );
     }
-    for slot in &plan.slots {
-        if slot.kind >= GLOBAL_THIS {
-            plan.interfaces[slot.owner as usize].deferred = 0;
-        }
-    }
+    plan.interfaces[plan.global as usize].deferred = 0;
     builder.plan.classes = ids
         .into_iter()
         .map(|(name, id)| (name.to_owned(), id))
@@ -548,6 +545,9 @@ impl Builder<'_> {
                     SERVICE
                 } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
                     self.service_parameters(&mut slot, owner, declaration, action, params)?;
+                    if action == Action::Get && crate::environment::supports(&owner.name, name) {
+                        domain = Some(crate::Domain::Environment);
+                    }
                     SERVICE
                 } else {
                     fallback

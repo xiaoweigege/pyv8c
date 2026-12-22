@@ -512,6 +512,7 @@ PROBE_NETWORK = r"""void (async () => {
                                   body:new DataView(data.buffer,1,2)});
   const copy = req.clone(), response = fetch(req); data.fill(0);
   const r = await response, second = r.clone();
+  out.cookies = document.cookie.split('; ').sort();
   out.request=[req.method,req.headers===req.headers,req.bodyUsed,await copy.text(),copy.bodyUsed];
   out.reply=[r.status,r.statusText,r.ok,r.type,r.url.endsWith('/dir/echo'),
     r.headers===r.headers,r.headers.get('x-reply'),r.headers.get('set-cookie'),
@@ -554,6 +555,33 @@ PROBE_NETWORK = r"""void (async () => {
   const bytes=new XMLHttpRequest(); bytes.open('GET','data'); bytes.responseType='arraybuffer';
   await new Promise(resolve=>{bytes.onloadend=resolve;bytes.send()});
   out.bytes=[bytes.response===bytes.response,bytes.response.byteLength];
+  const first = bytes.response;
+  new Uint8Array(first)[0] = 0;
+  bytes.open('GET','data');
+  out.bytes.push(bytes.response === null);
+  await new Promise(resolve=>{bytes.onloadend=resolve;bytes.send()});
+  out.bytes.push(bytes.response !== first, new Uint8Array(bytes.response)[0]);
+  bytes.abort(); out.bytes.push(bytes.response === null);
+  const body = new Response(new Uint8Array([1,2,3])), clone = body.clone();
+  new Uint8Array(await body.arrayBuffer()).fill(0);
+  out.bytes.push(...await clone.bytes());
+  const frame = document.body.appendChild(document.createElement('iframe'));
+  const w=frame.contentWindow, child=new w.XMLHttpRequest();
+  const state=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'readyState').get;
+  child.open('GET','data');
+  out.cross=[child.readyState,state.call(child),w.document.cookie===document.cookie];
+  await new Promise(resolve=>{child.onloadend=resolve;XMLHttpRequest.prototype.send.call(child)});
+  out.cross.push(child.status,state.call(child));
+  const group=new AbortController(), stop={};
+  const pending=[window,w].map(owner=>{
+    const u=owner.URL.createObjectURL(new owner.Blob(['local']));
+    const p=owner.fetch(u,{signal:group.signal}).then(()=>false,e=>e===stop);
+    owner.URL.revokeObjectURL(u);
+    return p;
+  });
+  group.abort(stop);
+  out.cross.push(...await Promise.all(pending));
+  frame.remove();
   const peer=(await (await fetch('peer')).json()).origin;
   const other=await fetch(peer+'/cors',{headers:{'X-Mode':'ok'},credentials:'include'});
   const denied=await fail(()=>fetch(peer+'/deny',{headers:{'X-Mode':'ok'}}));
@@ -860,6 +888,9 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("X-Private", "hidden")
         self.send_header("X-Reply", "test")
         self.send_header("Set-Cookie", "internal=1; Path=/; HttpOnly")
+        if self.path == "/dir/echo":
+            self.send_header("Set-Cookie", "fresh=2; Path=/dir")
+            self.send_header("Set-Cookie", "hidden=3; Path=/elsewhere")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

@@ -170,6 +170,10 @@ impl Builder<'_> {
                     "performance" => 3,
                     _ => 0,
                 };
+            } else if crate::environment::supports(&owner.name, self.plan.name(slot.member)) {
+                // Immutable per receiver. Window dimensions above may instead
+                // reflect a child frame's live geometry and must remain dynamic.
+                slot.cache = super::ABSENT;
             }
             return Ok(());
         }

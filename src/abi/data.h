@@ -26,12 +26,12 @@ struct DataReply {
   enum Kind : Id {
     Undefined, Null, Boolean, Number, Text, Strings, Bind, Object, SameObject,
     TypeError, RangeError, Throw, Iterator, ForEach, Bytes, Encoded, Date, Deferred, Buffer,
-    Json, RejectReason, Actions, Deadline
+    Json, RejectReason, Actions, Deadline, ExternalBytes
   } kind;
   Id brand;
   std::uint64_t handle;
   double number;
-  std::uint64_t related;  // Related wrapper, resolver root or value cache token by kind.
+  std::uint64_t related;  // Wrapper, resolver root, cache token or Actions owner Realm by kind.
   const void* data;
   std::size_t size;
   void* storage;
@@ -39,7 +39,7 @@ struct DataReply {
 static_assert(sizeof(DataArg) == 24 && sizeof(DataObject) == 16 && sizeof(DataReply) == 56);
 static_assert(sizeof(Slice) == 16 && sizeof(Iteration) == 40);
 struct EngineAction {
-  enum Kind : Id { Done, Retain, Release, Dispatch } kind;
+  enum Kind : Id { Done, Retain, Release, Dispatch, Invalidate } kind;
   std::uint64_t target, ticket;
   const char* name;
 };

@@ -175,8 +175,9 @@ impl Session {
             let count = view.length(&mut self.services.tree, viewport)?;
             return self.output(Value::Number(count as f64));
         }
-        let mut out = self.output(Value::Text(serde_json::to_string(&view.names()?).ok()?))?;
-        out.kind = Kind::FrozenArray;
-        Some(out)
+        super::string_list(
+            &mut self.services.output,
+            view.names()?.iter().map(|s| s.encode_utf16()),
+        )
     }
 }

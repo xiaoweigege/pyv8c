@@ -197,7 +197,7 @@ impl Loading {
         }
         Some(path)
     }
-    fn owner(&self, node: NodeId) -> Option<Realm> {
+    pub(super) fn owner(&self, node: NodeId) -> Option<Realm> {
         self.documents
             .iter()
             .find_map(|(&realm, d)| (d.node == node).then_some(realm))

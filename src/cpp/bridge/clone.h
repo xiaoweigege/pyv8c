@@ -4,7 +4,7 @@
 #include <messaging.h>
 
 namespace pyv8c::bridge {
-void Serialize(State&, Id slot, const Info&, std::span<const DataArg>,
+void Serialize(State&, Id slot, Id realm, const Info&, std::span<const DataArg>,
                const v8::LocalVector<v8::Value>& transfer);
 // Takes ownership of the native snapshots. The caller already owns and roots
 // the imported transfers; the graph reuses their existing V8 wrappers.

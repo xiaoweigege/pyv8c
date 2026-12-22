@@ -89,7 +89,6 @@ pub(super) struct Document {
     pub fallback_base: Option<String>,
     pub ready: usize,
     pub url: String,
-    pub cookie: String,
 }
 
 struct Slot {
@@ -184,7 +183,6 @@ impl Tree {
             // A cloned document has no browsing context or cookie access.
             return self.new_document(Document {
                 url: self.documents[&id].url.clone(),
-                cookie: String::new(),
                 ready: 2,
                 ..Default::default()
             });
@@ -238,7 +236,9 @@ impl Tree {
         while let Some(id) = pending.pop() {
             pending.append(&mut self[id].children);
             self.documents.remove(&id);
-            self.canvases.remove(&id);
+            if let Some(surface) = self.canvases.remove(&id) {
+                self.canvas_bytes -= surface.capacity();
+            }
             self.arena.free(id);
         }
     }

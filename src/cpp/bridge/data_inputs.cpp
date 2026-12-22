@@ -45,7 +45,7 @@ class Arguments {
   Arguments(State& state, DataResult& out)
       : state_(state), out_(out), vm_(state.vm), ctx_(vm_->GetCurrentContext()) {}
   bool Read(std::span<const Parameter> params, const Info& info);
-  void Graph(Id slot, std::span<const Parameter> params, const Info& info);
+  void Graph(Id slot, Id realm, std::span<const Parameter> params, const Info& info);
   std::vector<DataArg> args;
 
  private:
@@ -270,7 +270,7 @@ bool Arguments::Buffer(Local<Value> input, DataArg& out) {
   return true;
 }
 
-void Arguments::Graph(Id slot, std::span<const P> params, const Info& info) {
+void Arguments::Graph(Id slot, Id realm, std::span<const P> params, const Info& info) {
   roots_ = Array::New(vm_);
   if (!(params.front().flags & P::External)) {
     if (params.size() > 1 && !Convert(params[1], info[1])) return;
@@ -314,7 +314,7 @@ void Arguments::Graph(Id slot, std::span<const P> params, const Info& info) {
     if (!roots_->Get(ctx_, i).ToLocal(&item)) return;
     transfer.push_back(item);
   }
-  Serialize(state_, slot, info, args, transfer);
+  Serialize(state_, slot, realm, info, args, transfer);
 }
 
 bool Arguments::Read(std::span<const P> params, const Info& info) {
@@ -349,7 +349,7 @@ bool ReadData(State& state, Id slot, Id realm, const Info& info, DataResult& out
   auto& row = state.view.slots[slot];
   auto params = std::span(state.view.parameters + row.first, row.count);
   if (!params.empty() && params.front().kind == Parameter::Serialize) {
-    inputs.Graph(slot, params, info);
+    inputs.Graph(slot, realm, params, info);
     return false;  // The graph adapter sets the V8 result or exception directly.
   }
   if (!inputs.Read(params, info)) return false;

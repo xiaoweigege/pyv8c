@@ -34,15 +34,54 @@ struct Binding {
     kind: Kind,
     started: bool,
 }
+// Broker pairs start at 2. A closed (but still transferable) port has no
+// endpoint, whereas a transferred wrapper has no Binding at all.
+const CLOSED: u64 = 0;
+struct Channel {
+    realm: u32,
+    first: u64,
+    // Until materialized the channel owns the endpoint. Afterwards its V8
+    // wrapper retains the original port, including after a transfer.
+    ports: [Option<u64>; 2],
+}
+impl Channel {
+    fn endpoint(&self, index: usize) -> u64 {
+        if self.first == CLOSED {
+            CLOSED
+        } else {
+            self.first ^ index as u64
+        }
+    }
+    fn close_unread(&mut self) {
+        if self.first == CLOSED {
+            return;
+        }
+        let unused: Vec<_> = self
+            .ports
+            .iter()
+            .enumerate()
+            .filter_map(|(i, port)| port.is_none().then_some(self.endpoint(i)))
+            .collect();
+        self.first = CLOSED;
+        if !unused.is_empty() {
+            broker().discard(unused);
+        }
+    }
+}
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.close_unread();
+    }
+}
 pub(crate) struct State {
     wake: Wake,
     worker: Option<(u64, WorkerInfo)>,
     closed: bool,
     handles: HashMap<u64, Binding>,
-    channels: HashMap<u64, [u64; 2]>,
+    channels: HashMap<u64, Channel>,
     queues: HashMap<u32, Arc<Queue>>,
     windows: HashMap<u32, u64>,
-    worker_tickets: HashMap<u64, (u64, u64)>,
+    worker_tickets: HashMap<u64, u64>,
     finished_workers: HashSet<u64>,
     pub(crate) event_meta: HashMap<u64, EventMeta>,
     leases: HashMap<u64, delivery::Lease>,
@@ -97,11 +136,11 @@ impl State {
     pub fn bind_worker(&mut self, realm: u32, target: u64, endpoint: u64) {
         self.bind(realm, target, endpoint, Kind::Worker);
     }
-    pub fn worker_ticket(&mut self, ticket: u64, target: u64, endpoint: u64) {
-        self.worker_tickets.insert(ticket, (target, endpoint));
+    pub fn worker_ticket(&mut self, ticket: u64, target: u64) {
+        self.worker_tickets.insert(ticket, target);
     }
     pub fn complete(&mut self, ticket: u64, meta: &[u8]) -> bool {
-        let Some((target, _)) = self.worker_tickets.remove(&ticket) else {
+        let Some(target) = self.worker_tickets.remove(&ticket) else {
             return false;
         };
         let error = serde_json::from_slice::<serde_json::Value>(meta)
@@ -118,19 +157,25 @@ impl State {
                 },
             );
         }
-        let realm = self.handles.get(&target).map_or(0, |b| b.realm);
-        if !self.runnable(realm) {
-            self.finished_workers.remove(&target);
-            self.release_finished(target);
-        }
+        self.drain_finished(target);
         true
+    }
+    fn drain_finished(&mut self, target: u64) {
+        if !self.finished_workers.contains(&target)
+            || self.leases.values().any(|lease| lease.target == target)
+            || self
+                .handles
+                .get(&target)
+                .is_some_and(|b| broker().has_pending(b.endpoint))
+        {
+            return;
+        }
+        self.finished_workers.remove(&target);
+        self.release_finished(target);
     }
     fn release_finished(&mut self, target: u64) {
         if let Some(b) = self.handles.remove(&target) {
             broker().discard(vec![b.endpoint, b.endpoint ^ 1]);
-            if let Some(queue) = self.queues.get(&b.realm) {
-                queue.cancel(target, b.endpoint);
-            }
         }
     }
     pub fn closed(&self) -> bool {
@@ -154,7 +199,7 @@ impl State {
         let Some(binding) = self.handles.get_mut(&target) else {
             return false;
         };
-        if binding.started {
+        if binding.started || binding.endpoint == CLOSED {
             return false;
         }
         binding.started = true;
@@ -177,44 +222,67 @@ impl State {
         self.queues.get(&realm).is_some_and(|q| q.ready())
     }
     pub fn next_delivery(&self, realm: u32) -> Option<u64> {
-        self.queues.get(&realm)?.next().map(|(target, _)| target)
-    }
-    pub fn channel(&mut self, id: u64, realm: u32, ports: [u64; 2]) {
-        self.channels.insert(id, ports);
-        let first = broker().pair(None);
-        for (index, handle) in ports.into_iter().enumerate() {
-            self.bind(realm, handle, first ^ index as u64, Kind::Port);
+        let queue = self.queues.get(&realm)?;
+        while let Some((target, endpoint)) = queue.next() {
+            if self
+                .take_endpoint(target, realm)
+                .is_some_and(|b| b.endpoint == endpoint)
+            {
+                return Some(target);
+            }
         }
+        None
     }
     pub fn create_channel(s: &mut Session, realm: u32) -> Option<Return> {
         if !s.timelines.contains_key(&realm) {
             return Some(Return::TypeError("Invalid channel realm"));
         }
         let channel = s.insert(Object::placeholder("MessageChannel", false));
-        let first = s.insert(events::target_for("MessagePort"));
-        let second = s.insert(events::target_for("MessagePort"));
-        s.messages.channel(channel, realm, [first, second]);
+        let first = broker().pair(None);
+        s.messages.channels.insert(
+            channel,
+            Channel {
+                realm,
+                first,
+                ports: [None; 2],
+            },
+        );
         Some(Return::Object(channel))
     }
-    pub fn port(s: &Session, channel: u64, index: usize) -> Option<Return> {
-        Some(Return::Object(
-            *s.messages.channels.get(&channel)?.get(index)?,
-        ))
+    pub fn port(s: &mut Session, channel: u64, index: usize) -> Option<Return> {
+        let c = s.messages.channels.get(&channel)?;
+        if let Some(id) = c.ports[index] {
+            return Some(Return::SameObject(id));
+        }
+        let (realm, endpoint) = (c.realm, c.endpoint(index));
+        let id = s.insert(events::target_for("MessagePort"));
+        s.messages.channels.get_mut(&channel)?.ports[index] = Some(id);
+        s.messages.bind(realm, id, endpoint, Kind::Port);
+        Some(Return::SameObject(id))
+    }
+    fn close_port(&mut self, id: u64) {
+        if let Some(binding) = self.handles.get_mut(&id)
+            && binding.kind == Kind::Port
+            && binding.endpoint != CLOSED
+        {
+            let endpoint = std::mem::replace(&mut binding.endpoint, CLOSED);
+            binding.started = false;
+            broker().discard(vec![endpoint]);
+        }
     }
     pub fn release(&mut self, id: u64) {
         self.channels.remove(&id);
         self.event_meta.remove(&id);
         self.finished_workers.remove(&id);
-        self.leases.remove(&id);
+        // Only the delivery guard may drop a borrowed message payload.
         if let Some(b) = self.handles.remove(&id) {
             if b.kind == Kind::Worker {
                 let ticket = self
                     .worker_tickets
                     .iter()
-                    .find_map(|(&ticket, (handle, _))| (*handle == id).then_some(ticket));
+                    .find_map(|(&ticket, handle)| (*handle == id).then_some(ticket));
                 if let Some(ticket) = ticket {
                     self.worker_tickets.remove(&ticket);
-                    self.finished_workers.remove(&id);
                     if let Some(i) = self.outgoing.iter().position(|c| c.0 == ticket) {
                         self.outgoing.remove(i);
                     } else {
@@ -222,14 +290,8 @@ impl State {
                     }
                 }
                 broker().discard(vec![b.endpoint, b.endpoint ^ 1]);
-                if let Some(queue) = self.queues.get(&b.realm) {
-                    queue.cancel(id, b.endpoint);
-                }
-            } else {
+            } else if b.endpoint != CLOSED {
                 broker().discard(vec![b.endpoint]);
-                if let Some(queue) = self.queues.get(&b.realm) {
-                    queue.cancel(id, b.endpoint);
-                }
             }
         }
     }
@@ -240,10 +302,19 @@ impl State {
             .filter_map(|(&id, b)| (b.realm == realm).then_some(id))
             .collect::<Vec<_>>();
         for id in ids {
-            self.release(id);
+            if self.handles[&id].kind == Kind::Port {
+                self.close_port(id);
+            } else {
+                self.release(id);
+            }
         }
         if let Some(id) = self.windows.remove(&realm) {
             broker().discard(vec![id]);
+        }
+        // Foreign scripts may still hold the channel or a port. Retire its
+        // transport, but preserve wrapper identity until the weak callback.
+        for channel in self.channels.values_mut().filter(|c| c.realm == realm) {
+            channel.close_unread();
         }
         self.queues.remove(&realm);
     }
@@ -265,6 +336,28 @@ impl Drop for State {
         }
         broker().discard(ids);
     }
+}
+
+#[test]
+fn completed_worker_waits_only_for_its_own_messages() {
+    let mut state = State::new(0, None, None, std::ptr::null_mut()).unwrap();
+    let window = state.window(1);
+    broker().send(window, Packet::default());
+    for target in [2, 3] {
+        let endpoint = broker().pair(None);
+        state.bind_worker(1, target, endpoint);
+        state.worker_ticket(target, target);
+        if target == 3 {
+            broker().send(endpoint, Packet::default());
+        }
+        assert!(state.complete(target, br#"{"error":false}"#));
+        assert_eq!(state.handles.contains_key(&target), target == 3);
+    }
+    assert_eq!(state.next_delivery(1), Some(0));
+    assert_eq!(state.next_delivery(1), Some(3));
+    assert!(broker().receive(state.handles[&3].endpoint).is_some());
+    state.drain_finished(3);
+    assert!(state.handles.is_empty());
 }
 
 type Failure = (&'static str, &'static str);
@@ -325,7 +418,6 @@ pub(crate) fn post(
     realm: u32,
     caller: u32,
     target_origin: Option<&str>,
-    source_origin: &str,
     bytes: Vec<u8>,
     objects: Vec<Object>,
     ports: &[u64],
@@ -338,17 +430,17 @@ pub(crate) fn post(
         objects,
         ..Default::default()
     };
+    let source_origin = || {
+        s.services
+            .loading
+            .serialized_origin(caller)
+            .or_else(|| s.messages.worker().map(|w| w.origin.as_str()))
+            .unwrap_or("null")
+            .to_owned()
+    };
     let dest = if let Some(expected) = target_origin {
-        let destination = s
-            .timelines
-            .iter()
-            .find_map(|(&id, t)| {
-                t.window
-                    .and_then(|(global, _)| (global == receiver).then_some(id))
-            })
-            .unwrap_or(realm);
+        let destination = realm;
         let load = &s.services.loading;
-        let from = source_origin;
         let allow = match expected {
             "*" => true,
             "/" => load.same_origin(caller, destination),
@@ -363,7 +455,7 @@ pub(crate) fn post(
                 load.serialized_origin(destination) == Some(requested.as_str())
             }
         };
-        packet.origin = from.into();
+        packet.origin = source_origin();
         packet.source = caller;
         if allow && s.timelines.contains_key(&realm) {
             Some(s.messages.window(destination))
@@ -371,9 +463,12 @@ pub(crate) fn post(
             None
         }
     } else {
-        packet.origin = source_origin.to_owned();
-        packet.source = caller;
-        s.messages.handles.get(&receiver).map(|h| h.endpoint ^ 1)
+        s.messages.handles.get(&receiver).and_then(|h| {
+            if h.kind != Kind::Port {
+                packet.origin = source_origin();
+            }
+            (h.endpoint != CLOSED).then_some(h.endpoint ^ 1)
+        })
     };
     packet.ports = take(s, ports)?;
     if let Some(dest) = dest {

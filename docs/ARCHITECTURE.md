@@ -38,6 +38,8 @@ flowchart LR
 
 普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
 
+宿主[操作票据](../src/rust/host-client/src/operation.rs)只发布一次不可变结果。各等待者拥有独立的等待期限，在锁外借用同一份响应。[PyO3](../src/rust/pyv8c/src/operation.rs)直接构造 Python 值，SDK 直接编码为调用方持有的回复；两条路径都不向外传递 Rust 借用。
+
 ## 页面任务与时间
 
 - [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)先在同一页面树的就绪 Realm 间轮转，再选择到期定时器、二进制读取、资源交付、取消信号或文档加载任务。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
@@ -78,7 +80,7 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 ## DOM 事件与变更通知
 
 - [Rust 事件派发](../src/rust/web/src/events.rs)复用 EventTarget。派发开始时冻结节点到根的路径，按捕获、目标和冒泡推进。监听器中移动节点只改变下一次派发的路径。[V8 适配器](../src/cpp/bridge/effects.cpp)在当前调用内保活路径上的包装器，按 Rust 返回的步骤执行监听器。宿主顶层派发允许在监听器返回后执行微任务检查点；同步 dispatchEvent 保留外层 JS 栈，终止中跳过检查点。
-- [树变更入口](../src/rust/web/src/tree/records.rs)在存在观察注册时记录变更前的祖先、兄弟和旧值。[Rust 观察者](../src/rust/web/src/observers.rs)按选项筛选和去重，持有各观察者有序的记录 ID 队列，决定取走、清空和解绑动作，在每个 Realm 的首个待通知项上请求一个微任务。C++ 中的集合只保活包装器，不决定交付顺序。[V8 适配器](../src/cpp/bridge/observers.cpp)将它放入与 Promise、`queueMicrotask` 相同的队列。通知开始时确定本批观察者，轮到某个观察者才取走其记录，允许回调中继续修改 DOM 或断开其他观察者。
+- [树变更入口](../src/rust/web/src/tree/records.rs)在存在观察注册时记录变更前的祖先、兄弟和旧值。[Rust 观察者](../src/rust/web/src/observers.rs)沿变更路径检索目标与临时子树的登记项，按选项筛选、去重，并为每个观察者保留有序记录 ID。共享同一微任务队列的页面树按顶层文档代次合并通知，第一条变更占用一个微任务位置。[V8 适配器](../src/cpp/bridge/observers.cpp)在顶层 Context 保活本批观察者，按 Rust 给出的创建顺序，在各自回调函数的 Context 中创建记录数组并调用。轮到某个观察者才取走其记录，允许回调中继续修改 DOM 或断开其他观察者。
 - [包装器关系](../src/rust/bindings/src/service/observer.rs)让静态列表保留已移除的节点。被观察目标持有观察者，注册本身不让观察者反向保活目标。宿主中止 JS 后清空未交付批次及临时注册，保留正常注册。文档退役时断开观察并释放回调。
 
 ## 数据对象与结构化克隆
@@ -98,7 +100,7 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 - **所有权。** [Rust 活动树](../src/rust/web/src/tree/style.rs)是布局输入。节点按需解析行内声明，CSSOM 编辑保持声明顺序，并通过普通属性写入路径产生变更记录。直接替换属性清除解析缓存。[文档样式表](../src/rust/web/src/tree/style/sheet.rs)持有解析后的规则；insertRule、deleteRule 和规则声明编辑不回写 style 元素的文本，替换文本会分离旧表。
 - **计算。** [级联](../src/rust/web/src/tree/style/cascade.rs)用 cssparser 和现有 selectors 处理声明、匹配、优先级及继承，用 csscolorparser 解析颜色。百分比保留到包含块确定。[Taffy](../src/rust/web/src/tree/style/layout.rs)只在一次计算中持有临时盒树，求解块、Flex 与 Grid。Rust 再计算实际使用值、偏移、客户区、滚动范围和二维变换。没有第二份 DOM 或跨调用的布局节点指针。
-- **失效。** 每个 Document 以带代次的 NodeId 索引同一份计算样式和几何结果。解析、树移动、属性、文本、表单状态或规则变更会使当前文档失效；下次读取时按当前视口重算，退役后释放结果。顶层取 Profile 视口，子文档取 iframe 未变换的内容盒。保留的计算样式随节点收养更新，DOMRect 和 DOMRectList 是快照。
+- **失效。** 每个 Document 以带代次的 NodeId 索引同一份计算样式和几何结果。已连接树的变更或规则编辑会使文档快照失效；离线子树的属性修改不触发整页重算。下次读取按当前视口重算级联，读取尺寸、位移等依赖几何的值时再补齐同一快照的布局。顶层取 Profile 视口，子文档取 iframe 未变换的内容盒。保留的计算样式随节点收养更新，DOMRect 和 DOMRectList 是快照。
 - **桥接。** [Rust 绑定](../src/rust/bindings/src/service/style.rs)决定视图身份和引用边。V8 用堆内边保活同一元素的行内声明、可达的节点和矩形列表成员。弱回调回收句柄。可写动态名称复用[通用属性协议](ABI.md#内存和线程)，C++ 只做 V8 拦截、转换和包装，不识别 CSS 名称。默认路径不经过 Python。
 - **外链。** [样式表请求](../src/rust/bindings/src/service/loading/stylesheets.rs)复用文档资源票据和 Profile 的逐跳请求策略，接收同源及跨源 HTTP(S) UTF-8 文本。跨源样式可应用，CSSOM 对未授权的 `cssRules` / `rules` 读取抛 `SecurityError`；目前还不能用 ACAO 将跨源表标记为可读。匹配的解析器样式表阻塞后续普通和 defer 脚本；异步脚本独立。移除、替换链接或文档退役会取消旧请求，迟到结果不能安装样式。
 
@@ -114,18 +116,20 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 [窗口关系](../src/rust/bindings/src/service/loading/frames.rs)以 iframe 节点身份关联活动 Realm。插入时同步创建初始空文档，srcdoc 优先于 src。导航复用窗口代理并换掉 Context；移除后结束整个子树，重插分配新窗口。Rust 根据继承关系、最终 URL 和 sandbox 的同源与脚本限制分配访问身份，[V8 适配器](../src/cpp/bridge/realms.cpp)执行 Context 切换，按 Rust 返回的允许项处理跨源读取。
 
-当前只支持完整缓冲后的 HTML 和经典脚本。模块脚本未实现，经典 `nomodule` 脚本会按该运行时的 classic fallback 执行。未实现流式分词、document.write、模块图、HTML 内联事件属性、完整 CSP/MIME 与 sandbox、站点隔离或跨窗口消息。iframe 使用同一 Isolate 和微任务队列；当前限制为每棵页面树至多 1,000 个 iframe、嵌套 32 层。子文档解析与网络任务不为每个 iframe 另建执行线程。
+当前只支持完整缓冲后的 HTML 和经典脚本。模块脚本未实现，经典 `nomodule` 脚本会按该运行时的 classic fallback 执行。未实现流式分词、document.write、模块图、HTML 内联事件属性、完整 CSP/MIME 与 sandbox、站点隔离或跨执行组的窗口消息。iframe 使用同一 Isolate 和微任务队列；当前限制为每棵页面树至多 1,000 个 iframe、嵌套 32 层。子文档解析与网络任务不为每个 iframe 另建执行线程。
 
 ## Worker 与跨 Realm 消息
 
 [Rust Message broker](../src/rust/bindings/src/messaging.rs) 维护 owner-local port endpoint、Worker 配对、消息队列和 transfer 状态。DedicatedWorker 使用独立 owner / Isolate；V8 层只对数据包执行 structured clone、在接收 Realm 建立 wrapper 并运行 Rust 提交的事件任务。不存在跨 owner 的活 V8、Python 或 DOM 对象传递。
 
-消息队列在目标 owner 的 EventTarget 上派发可信事件，MessagePort 支持 start、close、transfer、顺序投递与迟到结果释放。Worker→Window 的 `MessageEvent.source` 为 null。当前不支持 module Worker、SharedWorker、ServiceWorker、importScripts、Worker 内 fetch 或跨 owner 的 WindowProxy 消息 source。
+消息队列按 Realm、接收者和 endpoint 验证目标。仅 Window 的全局投递可选择 Window 队列。端口按首次读取创建，通道保活已返回的包装器。`onmessage` 或显式 `start()` 才启动端口；`close()` 释放通信端点，转移则撤销旧通知、保留未读消息并解除旧绑定。收到的事件在派发结束后仍能读取数据。Worker 完成时只等自身端点和投递租约清空。Worker→Window 的 `MessageEvent.source` 为 null。当前不支持 module Worker、SharedWorker、ServiceWorker、importScripts、Worker 内 fetch 或跨 owner 的 WindowProxy 消息 source。
 
 ## 页面网络与取消
 
 - **提交。** [Rust 数据绑定](../src/rust/bindings/src/data.rs)在链接签名时选择执行模块。[`Headers`、`Request`、`Response`](../src/rust/web/src/http.rs)持有请求头和不可变字节快照；克隆后各自记录消费状态。JS 参数转换、迭代和 getter 全部在 owner 上结束后才交给 Rust。[Realm 请求表](../src/rust/bindings/src/data/network.rs)为每次操作分配票据。Blob URL 在发起时取得快照，结果仍异步交付。
 - **传输。** 建页时绑定 Profile 网络会话。发件箱非空时，[owner](../src/rust/host-client/src/owner/resources.rs)先复制借用的元数据和字节，再交给[共享请求循环](../src/rust/core/src/network.rs)。[脚本请求策略](../src/rust/core/src/fetch.rs)逐跳检查来源、模式、凭据、重定向、CORS 预检及响应头暴露。只有显式配置的 interceptor 或 loader 进入 Python。脚本策略不改变宿主 `page.request()` 的语义。
+- **Cookie。** 文档快照不保存 Cookie。读取 `document.cookie` 时按文档的有效 URL 同步查询当前 Profile 的[网络 Cookie 表](../src/rust/core/src/cookies.rs)，沿用路径、域名和有效期筛选，排除 HttpOnly。跨 DLL 只传只读查询回调和本次调用内有效的字节视图。
+- **响应。** XHR 构造时登记唯一所属 Realm，借用 getter 或方法仍操作原对象。Fetch 中止按请求所属 Realm 和票据拒绝 Promise。iframe 替换或移除时，先按票据取消在途 Fetch，再在原 Realm 拒绝 Promise；嵌套调用不会抢先执行微任务。Request、Response 和 XHR 共享不可变 Blob 租约，生成可写 JS 缓冲时复制一次；XHR 的 `open()` 和 `abort()` 在新回调前通知 V8 释放上一代缓存。
 - **交付。** I/O 完成唤醒现有 owner 通道，校验关闭状态、文档代次和票据。接收阶段只登记结果，执行阶段才从 Rust 时间线取一个任务。C++ 按通用指令兑现或拒绝 Promise，或执行受信事件派发。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行监听器后重验代次，重入 `open()`、`abort()` 时停止旧事件序列。异步 XHR 在收到完整响应后分阶段派发，不提供逐块下载进度。
 - **取消。** [AbortSignal](../src/rust/bindings/src/events/signals.rs)在 Rust 中维护派生关系、订阅和超时。取消时先更新相关信号，再解绑监听器、取消请求并执行通知。JS 取消原因由 V8 包装器保留，拒绝 Promise 和 `throwIfAborted()` 保留对象身份。文档提交和关闭撤销旧票据；已经执行的宿主回调可能继续结束，迟到结果不能触发旧 JS。
 
@@ -133,7 +137,7 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 - 存储按来源隔离。Profile 持有本地存储，顶层页面持有会话存储，两个同源框架可以共享数据，各自有独立的 JS 对象。引擎 DLL 内的 Rust 创建和释放不透明 Profile 句柄，宿主在建页时借出，Rust 会话持有独立引用。关闭 Profile 及最后一个会话后释放。不传递活的 JS 句柄。文档退役时撤销该文档的存储包装器，保留其他文档持有的数据。
 - 虚拟属性桥支持按名称或数字索引查询、写入、新建和删除。Rust 属性策略标明允许的操作，V8 通用拦截器只转换属性键、值和描述符，Rust 完成读写、配额和异常判断。查询和枚举也能返回 Rust 异常。字典参数补充可选布尔字段缺省与宽松转换，数字的有限性由链接计划指定。同源借用全局方法或访问器时，V8 校验全局对象和 Rust 提供的安全令牌，将接收者的 Realm 交给 Rust。
-- Canvas 位图和上下文状态由 Rust 管理，包装器之间使用原有堆引用边。SVG 几何复用 DOM 和布局，媒体条件从同一份设备配置与视口求值。普通调用不进入 Python。
+- Canvas 位图和上下文状态由 Rust 管理，包装器之间使用原有堆引用边。Rust 按像素缓冲区和绘图状态栈的实际分配容量记账，V8 在调用返回、回收和关闭时同步外部内存。SVG 几何复用 DOM 和布局，媒体条件从同一份设备配置与视口求值。普通调用不进入 Python。
 
 ## 不能越过的边界
 

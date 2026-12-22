@@ -269,7 +269,7 @@ bool Commands(State& state, const Effect& out, Local<Value> argument, bool top_l
   for (const auto& step : work) {
     if (vm->IsExecutionTerminating()) return false;
     if (step.op == EffectCommand::Create) {
-      auto created = state.Wrap(ctx, step.brand, step.object);
+      auto created = state.Wrap(ctx, step.destination, step.object);
       if (created.IsEmpty()) return false;
       keep.push_back(created);
       continue;
@@ -290,7 +290,7 @@ bool Commands(State& state, const Effect& out, Local<Value> argument, bool top_l
         object->SetInternalField(1, argument);
         break;
       case EffectCommand::StoreObject: {
-        auto value = state.Wrap(ctx, step.brand, step.value);
+        auto value = state.Wrap(ctx, step.destination, step.value);
         if (value.IsEmpty()) return false;
         object->SetInternalField(1, value);
         break;
@@ -310,7 +310,7 @@ bool Commands(State& state, const Effect& out, Local<Value> argument, bool top_l
       }
       case EffectCommand::Reject: {
         auto payload = RetainedValue(state, step.object);
-        if (payload.IsEmpty() || !RejectPending(state, step.value, payload)) return false;
+        if (payload.IsEmpty() || !RejectPending(state, step.destination, step.value, payload)) return false;
         break;
       }
       case EffectCommand::Dispatch:
@@ -356,7 +356,7 @@ bool DispatchTrusted(State& state, std::uint64_t id, const char* name, bool top_
   return Trusted(state, Target(state, id), id, name, false, top_level);
 }
 
-bool DispatchNativeEvent(State& state, std::uint64_t target, Local<Object> event) {
+bool DispatchNativeEvent(State& state, std::uint64_t target, Local<Object> event, bool top_level) {
   if (event.IsEmpty() || state.vm->IsExecutionTerminating()) return false;
   const auto id = state.Unwrap(event);
   Effect output{};
@@ -366,7 +366,7 @@ bool DispatchNativeEvent(State& state, std::uint64_t target, Local<Object> event
   args.receiver = target;
   args.argument = id;
   bool accepted = false;
-  Dispatch(state, Target(state, target), event, args, accepted, false);
+  Dispatch(state, Target(state, target), event, args, accepted, top_level);
   return !state.vm->IsExecutionTerminating();
 }
 
@@ -560,15 +560,15 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       if (output.related && !RetainRelated(state, receiver, output.value)) return;
       if (!retained.IsEmpty()) receiver->SetInternalField(1, retained);
       return;
-    case Effect::Detail: {
-      auto detail = receiver->GetInternalField(1).As<Value>();
-      if (detail->IsArray() && output.related < 2 && detail.As<v8::Array>()->Length() == 2) {
-        Local<Value> value;
-        if (detail.As<v8::Array>()->Get(ctx, static_cast<std::uint32_t>(output.related)).ToLocal(&value))
-          info.GetReturnValue().Set(value);
-      } else {
-        info.GetReturnValue().Set(detail);
-      }
+    case Effect::Detail:
+      return info.GetReturnValue().Set(receiver->GetInternalField(1).As<Value>());
+    case Effect::DetailSlot: {
+      auto slots = receiver->GetInternalField(1).As<Value>();
+      if (!slots->IsArray() || output.value >= slots.As<v8::Array>()->Length())
+        return TypeError(vm, "Invalid retained value slot");
+      Local<Value> value;
+      if (slots.As<v8::Array>()->Get(ctx, static_cast<Id>(output.value)).ToLocal(&value))
+        info.GetReturnValue().Set(value);
       return;
     }
     case Effect::Release:

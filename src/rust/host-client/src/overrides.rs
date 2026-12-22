@@ -22,6 +22,7 @@ const _: () = assert!(size_of::<Entry>() == 48 && std::mem::offset_of!(Entry, da
 
 type Extension = Box<dyn Fn(&str) -> Result<String, String> + Send>;
 enum Target {
+    Environment,
     Fixed(CString),
     Callback(Extension),
 }
@@ -45,6 +46,10 @@ impl Override {
             kind: CString::new(kind)?,
             target,
         })
+    }
+    /// Trace provenance only. The effective environment owns the value.
+    pub fn environment(interface: String, member: String, kind: String) -> Result<Self, NulError> {
+        Self::new(interface, member, kind, Target::Environment)
     }
     pub fn fixed(
         interface: String,
@@ -72,6 +77,7 @@ impl Override {
             data: ptr::null_mut(),
         };
         match &self.target {
+            Target::Environment => {}
             Target::Fixed(json) => entry.fixed = json.as_ptr(),
             Target::Callback(callback) => {
                 entry.callback = Some(dispatch);

@@ -2,6 +2,8 @@
 
 本工具验证 HTTP/HTTPS 和 WS/WSS 能否复用 wreq Client 的 TLS、代理及浏览器模拟配置。它是独立实验，不依赖 V8、PyO3 或生产 Runtime，不修改生产 workspace/Cargo.lock，不提供框架兼容回退。
 
+正式项目启用的特性、运行时可配置范围与两版 wreq 的回环实测见 [N0 网络传输能力审查](../../refactoring-plan/PLAN.md#n0-网络传输能力审查)。
+
 ## 版本与构建
 
 锁定 wreq `6.0.0-rc.31`、wreq-util `3.0.0-rc.14`，完整依赖见本目录 Cargo.lock；原型启用 `ws`、`json`、`gzip`，底层使用 BoringSSL 和 wreq 内部的 tokio-tungstenite。Chrome149 仅用于验证配置生效；当前预设最高为 Chrome149，未修改框架环境档案，也未证明与当前 Chrome 的 TLS 指纹一致。

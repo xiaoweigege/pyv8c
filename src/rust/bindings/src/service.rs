@@ -40,7 +40,7 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
             Action::Get,
         )
         | ("WorkerLocation", "toString", Action::Method) => Some(&[]),
-        ("Document", "defaultView", Action::Get)
+        ("Document", "defaultView" | "cookie", Action::Get)
         | ("HTMLIFrameElement", "contentWindow" | "contentDocument", Action::Get) => Some(&[]),
         ("Performance", "now", Action::Method) | ("Performance", "timeOrigin", Action::Get) => {
             Some(&[])
@@ -110,7 +110,7 @@ enum Kind {
     String,
     Object,
     Singleton,
-    FrozenArray,
+    Strings,
     Throw,
     Bind,
     Window,
@@ -128,7 +128,33 @@ pub(crate) struct Output {
     links: *const Link,
     link_count: usize,
     pending: bool,
+    external_changed: bool,
 }
+// Length-prefixed UTF-16. Keep lone surrogates intact and avoid JSON or
+// pointers into a mutable Storage namespace. Reuse the session scratch space.
+fn string_list(
+    buf: &mut Vec<u16>,
+    items: impl ExactSizeIterator<Item = impl Iterator<Item = u16>>,
+) -> Option<Output> {
+    buf.clear();
+    let count = u32::try_from(items.len()).ok()?;
+    buf.extend([count as u16, (count >> 16) as u16]);
+    for text in items {
+        let start = buf.len();
+        buf.extend([0, 0]);
+        buf.extend(text);
+        let len = u32::try_from(buf.len() - start - 2).ok()?;
+        buf[start] = len as u16;
+        buf[start + 1] = (len >> 16) as u16;
+    }
+    Some(Output {
+        kind: Kind::Strings,
+        ptr: buf.as_ptr(),
+        len: buf.len(),
+        ..Default::default()
+    })
+}
+
 // Every string points into the C++ call frame. Read only after all V8
 // conversions have completed, so reentrant script cannot borrow a mounted tree.
 #[repr(C)]
@@ -152,7 +178,11 @@ mod tag {
     pub const TEXT_FIELD: u32 = 7;
 }
 impl Session {
-    fn arguments(&self, params: &[Parameter], inputs: &[Input]) -> Option<Vec<Argument>> {
+    fn arguments(
+        &self,
+        params: &[Parameter],
+        inputs: &[Input],
+    ) -> Option<smallvec::SmallVec<[Argument; 2]>> {
         let trailing = params.last().filter(|p| p.variadic());
         let fixed = params.len() - usize::from(trailing.is_some());
         if inputs.len() < fixed || (trailing.is_none() && inputs.len() != fixed) {
@@ -419,6 +449,35 @@ impl Session {
         if interface == "HTMLCanvasElement" && key == "getContext" {
             return self.canvas_context(receiver, &args);
         }
+        if interface == "Document" && key == "cookie" {
+            let svc = &mut self.services;
+            let document = *svc.graph.nodes.get(&receiver)?;
+            // Use the mounted document's effective URL, never a mutable base
+            // element or the caller's URL. Blank/srcdoc inherit it from the
+            // creator. Offline documents and detached clones have no owner.
+            let Some(owner) = svc.loading.owner(document) else {
+                return self.output(Value::Text(String::new()));
+            };
+            let url = svc.loading.origin(owner)?;
+            if url == "null" {
+                if svc.loading.root(owner) == owner
+                    && svc.tree.document_url(document) == Some("about:blank")
+                {
+                    return self.output(Value::Text(String::new()));
+                }
+                return self.output(Value::Throw(DomException::new(
+                    "Cookies are unavailable for this origin".into(),
+                    "SecurityError".into(),
+                )));
+            }
+            self.storage.profile.cookies(url, &mut svc.output)?;
+            return Some(Output {
+                kind: Kind::String,
+                ptr: svc.output.as_ptr(),
+                len: svc.output.len(),
+                ..Default::default()
+            });
+        }
         if interface == "WorkerLocation" {
             let info = self.messages.worker()?;
             if key == "origin" {
@@ -454,19 +513,31 @@ impl Session {
             let result = DomException::get(self.objects.get_mut(&receiver)?, key)?;
             return self.output(result);
         }
-        if let Some(value) = environment::value(&self.services.env, interface, key) {
+        if matches!(
+            self.plan.domains[slot as usize],
+            Some(crate::Domain::Environment)
+        ) {
+            let value = environment::value(&self.services.env, interface, key)?;
             let result = match value {
-                serde_json::Value::String(s) => Value::Text(s),
-                serde_json::Value::Bool(b) => Value::Bool(b),
-                serde_json::Value::Number(n) => Value::Number(n.as_f64()?),
-                serde_json::Value::Array(a) => {
-                    self.services.output = serde_json::to_string(&a).ok()?.encode_utf16().collect();
+                serde_json::Value::String(s) => {
+                    let buf = &mut self.services.output;
+                    buf.clear();
+                    buf.extend(s.encode_utf16());
                     return Some(Output {
-                        kind: Kind::FrozenArray,
-                        ptr: self.services.output.as_ptr(),
-                        len: self.services.output.len(),
+                        kind: Kind::String,
+                        ptr: buf.as_ptr(),
+                        len: buf.len(),
                         ..Default::default()
                     });
+                }
+                serde_json::Value::Bool(b) => Value::Bool(*b),
+                serde_json::Value::Number(n) => Value::Number(n.as_f64()?),
+                serde_json::Value::Array(a) => {
+                    return string_list(
+                        &mut self.services.output,
+                        a.iter()
+                            .map(|v| v.as_str().expect("validated language tag").encode_utf16()),
+                    );
                 }
                 _ => return None,
             };
@@ -561,8 +632,18 @@ unsafe extern "C" fn bindings_service(
         } else {
             unsafe { std::slice::from_raw_parts(args, len) }
         };
+        if matches!(
+            s.plan.domains.get(slot as usize),
+            Some(Some(crate::Domain::Environment))
+        ) {
+            // Immutable scalar/array snapshots cannot expose nodes or schedule work.
+            *out = s.serve(slot, receiver, window, inputs)?;
+            return Some(());
+        }
+        let bytes = s.external_bytes();
         *out = s.serve(slot, receiver, window, inputs)?;
         s.finish_links(out)?;
+        out.external_changed = bytes != s.external_bytes();
         out.pending = s.services.collect_resources();
         Some(())
     })

@@ -14,7 +14,6 @@ impl Tree {
     pub fn begin_mount(&mut self, snapshot: Snapshot) -> (NodeId, Parser) {
         let document = self.new_document(Document {
             url: snapshot.url,
-            cookie: snapshot.cookie,
             ..Default::default()
         });
         let mut mounted = Vec::with_capacity(snapshot.nodes.len());

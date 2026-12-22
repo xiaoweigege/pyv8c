@@ -76,9 +76,10 @@ static void InvokeData(State& state, Id index, const Info& info) {
       return;
     }
     case DataReply::Actions:
-      ApplyActions(state, out.handle, false);
+      ApplyActions(state, out, false);
       return;
     case DataReply::Deadline: throw std::logic_error("Unexpected timer result");
+    case DataReply::ExternalBytes: return state.AccountExternal(out.size);
     case DataReply::RejectReason: {
       auto reason = RetainedValue(state, out.handle);
       if (!reason.IsEmpty()) state.ReturnPromise(info, reason, true);
@@ -94,7 +95,7 @@ static void InvokeData(State& state, Id index, const Info& info) {
       // recent JS representation on this wrapper; do not root it globally.
       Local<Private> cache;
       if (out.related) {
-        cache = Private::ForApi(vm, String::NewFromUtf8Literal(vm, "pyv8c.value"));
+        cache = Private::ForApi(vm, state.Text(slot.member));
         Local<Value> entry;
         if (!info.This()->GetPrivate(ctx, cache).ToLocal(&entry)) return;
         if (entry->IsArray()) {
@@ -158,7 +159,7 @@ static void InvokeData(State& state, Id index, const Info& info) {
     }
     case DataReply::Iterator: return ReturnIterator(state, info, out);
     case DataReply::ForEach: return ForEach(state, info, out.handle);
-    case DataReply::Deferred: return ReturnPromise(state, info, out.handle, out.related);
+    case DataReply::Deferred: return ReturnPromise(state, ctx, info, out.handle, out.related);
   }
 }
 

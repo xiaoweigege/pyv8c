@@ -153,8 +153,8 @@ unsafe extern "C" fn nr_profile_create(
             id,
             Profile {
                 closed: false,
+                state: host::ProfileState::new(&network).map_err(|_| INVALID)?,
                 network,
-                state: host::ProfileState::new().map_err(|_| INVALID)?,
                 environment: env,
                 pages: BTreeMap::new(),
             },

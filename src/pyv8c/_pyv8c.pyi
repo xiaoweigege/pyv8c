@@ -20,9 +20,6 @@ class FrozenIdl:
     def __init__(self, bytes: bytes) -> None: ...
     @property
     def version(self) -> str: ...
-    def validate(
-        self, interface: str, member: str, kind: str, fixed: str | None = None
-    ) -> None: ...
 
 class Environment:
     def __init__(
@@ -30,7 +27,9 @@ class Environment:
     ) -> None: ...
     @property
     def json(self) -> str: ...
-    def with_overrides(self, idl: FrozenIdl, entries: list[_Entry]) -> Environment: ...
+    def with_overrides(
+        self, idl: FrozenIdl, entries: list[_Entry]
+    ) -> tuple[Environment, bool] | None: ...
 
 class Pending:
     def result(self, timeout: float | None) -> Any: ...
@@ -47,7 +46,7 @@ class NativePage:
     def __init__(
         self,
         idl: FrozenIdl,
-        environment: str,
+        environment: Environment,
         entries: list[_Entry],
         network: Network | None,
         trace: str | None = None,

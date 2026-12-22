@@ -125,7 +125,9 @@ impl Broker {
     }
     pub fn detach(&mut self, id: u64) {
         if let Some(port) = self.entries.get_mut(&id) {
-            port.route = None;
+            if let Some(route) = port.route.take() {
+                route.queue.cancel(route.target, id);
+            }
             port.container = None;
         }
     }
@@ -149,6 +151,11 @@ impl Broker {
             self.notify(dest);
         }
     }
+    pub fn has_pending(&self, id: u64) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|e| !e.messages.is_empty())
+    }
     pub fn receive(&mut self, id: u64) -> Option<Packet> {
         let msg = self.entries.get_mut(&id)?.messages.pop_front()?;
         for port in &msg.ports {
@@ -160,6 +167,9 @@ impl Broker {
     pub fn discard(&mut self, mut pending: Vec<u64>) {
         while let Some(id) = pending.pop() {
             if let Some(port) = self.entries.remove(&id) {
+                if let Some(route) = port.route {
+                    route.queue.cancel(route.target, id);
+                }
                 for message in port.messages {
                     pending.extend(message.ports);
                 }

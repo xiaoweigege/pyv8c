@@ -85,7 +85,6 @@ impl Tree {
     pub fn create_html_document(&mut self, title: Option<&str>) -> NodeId {
         let doc = self.new_document(Document {
             url: "about:blank".into(),
-            cookie: String::new(),
             ready: if self.rules.offline_document_loading {
                 0
             } else {

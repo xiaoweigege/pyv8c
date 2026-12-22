@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) enum Edge {
     Member,
     Retain,
-    Snapshot,
+    Release,
     SameObject,
     Create,
     Notify,
@@ -34,12 +34,37 @@ pub(super) struct Graph {
     groups: HashMap<u64, (u64, u64)>,
     pub collections: HashMap<u64, Collection>,
     live: HashMap<(NodeId, Filter), u64>,
-    snapshots: HashMap<NodeId, HashSet<u64>>,
+    snapshots: HashMap<NodeId, Membership>,
+    // (static list, component root) -> number of distinct members in the component.
+    roots: HashMap<(u64, u64), usize>,
     pub implementations: HashMap<u64, NodeId>,
     pub links: Vec<Link>,
 }
 
+struct Membership {
+    anchor: u64,
+    lists: HashSet<u64>,
+}
+
 impl Graph {
+    fn add_root(&mut self, list: u64, anchor: u64) {
+        let count = self.roots.entry((list, anchor)).or_default();
+        *count += 1;
+        if *count == 1 {
+            self.retain(list, anchor, Edge::Retain);
+        }
+    }
+
+    fn remove_root(&mut self, list: u64, anchor: u64) {
+        let key = (list, anchor);
+        let count = self.roots.get_mut(&key).expect("missing snapshot root");
+        *count -= 1;
+        if *count == 0 {
+            self.roots.remove(&key);
+            self.retain(list, anchor, Edge::Release);
+        }
+    }
+
     pub fn release(&mut self, tree: &mut Tree, handle: u64) {
         if let Some(node) = self.nodes.remove(&handle) {
             self.groups.remove(&handle);
@@ -52,9 +77,12 @@ impl Graph {
         } else if let Some(collection) = self.collections.remove(&handle) {
             if let Some(ids) = collection.static_members() {
                 for id in ids {
-                    if let Some(lists) = self.snapshots.get_mut(id) {
-                        lists.remove(&handle);
-                        if lists.is_empty() {
+                    if let Some(member) = self.snapshots.get_mut(id) {
+                        // A weak callback can run while V8 consumes links. Never
+                        // append to that borrowed buffer on list destruction.
+                        self.roots.remove(&(handle, member.anchor));
+                        member.lists.remove(&handle);
+                        if member.lists.is_empty() {
                             self.snapshots.remove(id);
                         }
                     }
@@ -78,6 +106,17 @@ impl Graph {
                 kind: Edge::Create,
             },
         );
+    }
+    // The task is rooted in the document that owns the shared microtask
+    // queue. The observer itself can be a wrapper from a different Realm.
+    pub fn notify(&mut self, handle: u64, anchor: u64, document: u64, enqueue: bool) {
+        self.links.push(Link {
+            handle,
+            anchor,
+            document,
+            brand: 0,
+            kind: if enqueue { Edge::Enqueue } else { Edge::Notify },
+        });
     }
     pub fn retain(&mut self, handle: u64, anchor: u64, kind: Edge) {
         self.links.push(Link {
@@ -179,16 +218,22 @@ impl Session {
         };
         if let Some(ids) = c.static_members() {
             let handle = self.insert(c.object());
-            for id in ids {
-                self.services
-                    .graph
-                    .snapshots
-                    .entry(*id)
-                    .or_default()
-                    .insert(handle);
+            for &id in ids {
+                let root = self.services.tree.root(id);
+                let anchor = match self.services.graph.pins.get(&root) {
+                    Some(&handle) => handle,
+                    None => self.anchor(root)?.0,
+                };
+                let graph = &mut self.services.graph;
+                let member = graph.snapshots.entry(id).or_insert_with(|| Membership {
+                    anchor,
+                    lists: HashSet::new(),
+                });
+                if member.lists.insert(handle) {
+                    graph.add_root(handle, anchor);
+                }
             }
             self.services.graph.collections.insert(handle, c);
-            self.refresh_snapshot(handle)?;
             return Some(make(handle));
         }
         let key = (c.root, c.filter.clone());
@@ -207,55 +252,47 @@ impl Session {
         graph.collections.insert(handle, c);
         Some(make(handle))
     }
-    // A static list only needs references to the *current* component roots of
-    // its members. An untouched result never instantiates every V8 element.
-    fn refresh_snapshot(&mut self, handle: u64) -> Option<()> {
-        let s = &self.services;
-        let roots: HashSet<_> = s
-            .graph
-            .collections
-            .get(&handle)?
-            .static_members()?
-            .iter()
-            .map(|&id| s.tree.root(id))
-            .collect();
-        // Prepare all Member edges before the contiguous Snapshot run.
-        // V8 keeps the old set reachable until its replacement is complete.
-        let mut anchors = Vec::with_capacity(roots.len());
-        for root in roots {
-            anchors.push(self.anchor(root)?.0);
-        }
-        for anchor in anchors {
-            self.services.graph.retain(handle, anchor, Edge::Snapshot);
-        }
-        Some(())
-    }
     pub(super) fn finish_links(&mut self, out: &mut Output) -> Option<()> {
         let (pending, moved) = self.services.tree.take_changes();
         if !moved.is_empty() {
-            let mut dirty = HashSet::new();
+            let mut stale = Vec::new();
             let unique: HashSet<_> = moved.iter().copied().collect();
             for &id in &unique {
                 let s = &self.services;
                 let root = s.tree.root(id);
                 let mut pins = Vec::new();
+                let mut tracked = Vec::new();
                 for node in s.tree.subtree(id) {
                     if s.graph.pins.contains_key(&node) {
                         pins.push(node);
                     }
-                    if let Some(lists) = s.graph.snapshots.get(&node) {
-                        dirty.extend(lists.iter().copied());
+                    if s.graph.snapshots.contains_key(&node) {
+                        tracked.push(node);
                     }
                 }
-                if !pins.is_empty() {
+                if !pins.is_empty() || !tracked.is_empty() {
                     let (anchor, doc) = self.anchor(root)?;
                     for pin in pins {
                         self.member(pin, anchor, doc)?;
                     }
+                    let graph = &mut self.services.graph;
+                    let start = stale.len();
+                    for node in tracked {
+                        let member = graph.snapshots.get_mut(&node)?;
+                        if member.anchor != anchor {
+                            stale.extend(member.lists.iter().map(|&list| (list, member.anchor)));
+                            member.anchor = anchor;
+                        }
+                    }
+                    for &(list, _) in &stale[start..] {
+                        graph.add_root(list, anchor);
+                    }
                 }
             }
-            for handle in dirty {
-                self.refresh_snapshot(handle)?;
+            // All new anchors are strong before any old one is removed. A
+            // component that loses and gains members keeps its original edge.
+            for (list, anchor) in stale {
+                self.services.graph.remove_root(list, anchor);
             }
         }
         if self.services.mutations.observers.collecting() {

@@ -275,13 +275,8 @@ struct Handlers {
     if constexpr (named) {
       // OwnKeys includes the raw supported names even when descriptor lookup
       // hides names present on the prototype. V8 handles expando deduplication.
-      Local<String> text;
-      Local<Value> names;
-      if (reply.kind == ServiceReply::FrozenArray &&
-          String::NewFromTwoByte(state->vm, reply.data, NewStringType::kNormal, static_cast<int>(reply.size))
-              .ToLocal(&text) &&
-          JSON::Parse(ctx, text).ToLocal(&names) && names->IsArray())
-        info.GetReturnValue().Set(names.As<Array>());
+      Local<Array> names;
+      if (state->StringList(ctx, reply).ToLocal(&names)) info.GetReturnValue().Set(names);
     } else if (reply.kind == ServiceReply::Number) {
       Local<Array> indices;
       uint32_t next = 0;

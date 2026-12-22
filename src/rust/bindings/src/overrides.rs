@@ -6,6 +6,7 @@ use std::ffi::{CStr, c_char, c_void};
 // and the V8 bridge. Constructors, constants and missing setters have no entry.
 fn entries(plan: &Plan, owner: u32) -> impl Iterator<Item = (u32, &str, &'static str)> {
     let interface = &plan.interfaces[owner as usize];
+    let global = plan.name(interface.name) == "Window";
     let start = interface.first as usize;
     plan.members[start..start + interface.count as usize]
         .iter()
@@ -20,6 +21,21 @@ fn entries(plan: &Plan, owner: u32) -> impl Iterator<Item = (u32, &str, &'static
             };
             [(m.slot, key, action), (m.setter, key, "setter")]
         })
+        // Both the public catalog and the runtime reject protected identities.
+        .filter(move |(_, key, _)| {
+            !global
+                || !matches!(
+                    *key,
+                    "navigator"
+                        | "document"
+                        | "screen"
+                        | "self"
+                        | "window"
+                        | "parent"
+                        | "frames"
+                        | "top"
+                )
+        })
         // Instance templates repeat inherited members, but an override applies
         // to the one slot on its declaring interface, including all subclasses.
         .filter(move |(id, _, action)| {
@@ -30,7 +46,7 @@ fn entries(plan: &Plan, owner: u32) -> impl Iterator<Item = (u32, &str, &'static
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_catalog(
+unsafe extern "C" fn nr_engine_catalog_idl(
     zip: *const u8,
     len: usize,
     sink: Option<Sink>,
@@ -69,8 +85,9 @@ unsafe extern "C" fn bindings_override(
     key: *const c_char,
     kind: *const c_char,
     fixed: *const c_char,
+    callback: bool,
 ) -> u32 {
-    lookup(&s.plan, interface, key, kind, fixed)
+    lookup(&s.plan, interface, key, kind, fixed, callback)
 }
 
 fn lookup(
@@ -79,6 +96,7 @@ fn lookup(
     key: *const c_char,
     kind: *const c_char,
     fixed: *const c_char,
+    callback: bool,
 ) -> u32 {
     let text = |ptr: *const c_char| {
         if ptr.is_null() {
@@ -90,31 +108,16 @@ fn lookup(
     let find = || {
         let (interface, key, kind) = (text(interface)?, text(key)?, text(kind)?);
         let owner = plan.classes.get(interface)?;
-        // A JSON callback cannot reconstruct an engine object or replace the
-        // Realm's global aliases. Preserve their identity on every access.
-        if interface == "Window"
-            && matches!(
-                key,
-                "navigator"
-                    | "document"
-                    | "screen"
-                    | "self"
-                    | "window"
-                    | "parent"
-                    | "frames"
-                    | "top"
-            )
-        {
+        let environment = pyv8c_web::environment::Environment::supports(interface, key);
+        if environment != (fixed.is_null() && !callback) || (environment && kind != "getter") {
             return None;
         }
         if !fixed.is_null() {
-            if kind != "getter" {
+            if kind != "getter" || callback {
                 return None;
             }
             let value = serde_json::from_str::<serde_json::Value>(text(fixed)?).ok()?;
-            if value.is_object()
-                || value.is_array() && (interface, key) != ("Navigator", "languages")
-            {
+            if value.is_object() || value.is_array() {
                 return None;
             }
         }
@@ -124,37 +127,4 @@ fn lookup(
         matches.next().is_none().then_some(slot)
     };
     find().unwrap_or(u32::MAX)
-}
-
-// The host's plan cache and standalone IDL verifier use this same linked plan.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_version(
-    zip: *const u8,
-    len: usize,
-    sink: Sink,
-    out: *mut c_void,
-) -> i32 {
-    let result = std::panic::catch_unwind(|| -> anyhow::Result<String> {
-        anyhow::ensure!(
-            !zip.is_null() && len <= 64 * 1024 * 1024,
-            "invalid IDL archive"
-        );
-        Ok(
-            super::call::load(unsafe { std::slice::from_raw_parts(zip, len) })?
-                .version
-                .clone(),
-        )
-    });
-    match result {
-        Ok(Ok(version)) => {
-            unsafe { sink(out, version.as_ptr(), version.len()) };
-            0
-        }
-        Ok(Err(e)) => {
-            let error = format!("Invalid IDL archive: {e:#}");
-            unsafe { sink(out, error.as_ptr(), error.len()) };
-            1
-        }
-        Err(_) => 255,
-    }
 }

@@ -26,7 +26,7 @@ impl Pending {
         Ok(())
     }
 
-    fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn result(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
         guard()?;
         let duration = timeout
             .map(|s| {
@@ -36,13 +36,22 @@ impl Pending {
             .transpose()?;
         match &self.0 {
             Kind::Script(op) => py
-                .detach(|| op.result(duration))
+                .detach(|| op.result_ref(duration))
                 .map_err(operation_error)?
                 .into_py_any(py),
             #[cfg(feature = "navigation")]
             Kind::Request(op) => {
-                let out = py.detach(|| op.result(duration)).map_err(operation_error)?;
-                crate::navigation::output(out).into_py_any(py)
+                let out = py
+                    .detach(|| op.result_ref(duration))
+                    .map_err(operation_error)?;
+                // Convert the shared snapshot straight to Python-owned values.
+                (
+                    out.status,
+                    out.body.as_slice(),
+                    &out.headers,
+                    out.url.as_str(),
+                )
+                    .into_py_any(py)
             }
         }
     }

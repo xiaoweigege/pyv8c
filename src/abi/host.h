@@ -8,11 +8,14 @@ struct EngineSession;
 using ResourceSink = void (*)(void*, std::uint64_t, const std::uint8_t*, std::size_t,
                               const std::uint8_t*, std::size_t);
 using Sink = void (*)(void*, const char*, std::size_t);
+// Sync, host-owned Jar; neither read nor sink may call JS or run a loader.
+using ReadCookies = bool (*)(const void*, const char*, std::size_t, Sink, void*);
 // Borrowed until nr_engine_destroy returns. May run on other threads; the
 // callback only wakes the owner and never calls back into the engine.
 using OwnerWake = void (*)(void*);
 using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
 struct OverrideEntry {
+  // Null fixed and callback denote environment provenance only (trace).
   const char *interface_name, *member, *kind, *fixed;
   Extension callback;
   void* data;
@@ -23,7 +26,8 @@ extern "C" {
 // Allocated and released by Rust inside the engine DLL. The caller owns
 // one reference. Session creation only borrows it for the duration of the call.
 struct EngineProfile;
-EngineProfile* nr_engine_profile_create() noexcept;
+// Keep the jar alive through destruction of the profile and all sessions.
+EngineProfile* nr_engine_profile_create(ReadCookies, const void* jar) noexcept;
 void nr_engine_profile_destroy(EngineProfile*) noexcept;
 __declspec(dllexport) std::uint32_t nr_engine_abi() noexcept;
 __declspec(dllexport) std::int32_t nr_engine_initialize(const char* directory) noexcept;
@@ -34,8 +38,7 @@ __declspec(dllexport) std::int32_t nr_engine_create(const std::uint8_t* idl, std
                                                     void* data, std::uint64_t worker_id,
                                                     const char* worker_url, OwnerWake wake,
                                                     void* wake_data, const EngineProfile* profile) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
-__declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
+std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
 // Source and filename are borrowed UTF-8 spans. Empty filenames denote anonymous scripts.
 __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,
                                                   const char* filename, std::size_t filename_len,

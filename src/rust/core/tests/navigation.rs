@@ -64,7 +64,7 @@ fn redirect_script_snapshot_and_private_profile() -> Result<()> {
     assert_eq!(doc.url, format!("{origin}/dir/page"));
     let mut tree: Snapshot = serde_json::from_slice(&doc.snapshot())?;
     assert!(tree.is_valid());
-    assert_eq!(tree.cookie, "visible=yes");
+    assert_eq!(session.cookie(&tree.url), "visible=yes");
     assert_eq!(tree.title(), "A & B");
     assert_eq!(
         tree.text_content(tree.get_element_by_id("hit").unwrap()),
@@ -104,10 +104,10 @@ fn redirect_script_snapshot_and_private_profile() -> Result<()> {
     )?;
     assert!(
         blank.is_valid()
-            && blank.cookie.is_empty()
+            && session.cookie(&blank.url).is_empty()
             && !blank.nodes.iter().any(|n| n.name == "script")
     );
-    assert_eq!(session.clone().cookie(&origin), tree.cookie);
+    assert_eq!(session.clone().cookie(&origin), "visible=yes");
     assert_eq!(Session::new()?.cookie(&origin), "");
     Ok(())
 }

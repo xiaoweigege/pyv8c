@@ -125,6 +125,13 @@ def check_override_contracts():
             profile.environment["navigator"]["vendor"] == browser.environment["navigator"]["vendor"]
         )
 
+        try:
+            overrides.configure({"Navigator.languages": ["it"], "Window.navigator": None})
+        except NativeError:
+            pass
+        else:
+            raise AssertionError("Protected Window identity accepted")
+        assert profile.environment == browser.environment
         language = ["fr-FR", "fr"]
         overrides.configure({"Navigator.languages": language})
         language[0] = "changed"
@@ -134,6 +141,12 @@ def check_override_contracts():
         assert (
             page.evaluate("navigator.language + ':' + navigator.languages.join(',')")
             == "fr-FR:fr-FR,fr"
+        )
+        assert (
+            page.evaluate(
+                "navigator.languages === navigator.languages && Object.isFrozen(navigator.languages)"
+            )
+            == "true"
         )
         if hasattr(_pyv8c, "Network"):
             observed = []
@@ -232,12 +245,15 @@ def check_requests():
         assert result.status == 201 and result.body == b"\x00\xff"
         assert result.headers == (("x-test", b"one"), ("x-test", b"two"))
         assert calls == ["POST"]
-        assert (
-            page.submit_request("https://fixture.invalid/post", method="POST", body=b"data")
-            .result()
-            .body
-            == b"data"
-        )
+        payload = bytes(range(256)) * 1024
+        submitted = page.submit_request("https://fixture.invalid/post", method="POST", body=payload)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            replies = [workers.submit(submitted.result, timeout=3) for _ in range(2)]
+            for reply in replies:
+                received = reply.result()
+                assert received.status == result.status and received.body == payload
+                assert received.headers == result.headers and received.url == result.url
+        assert calls == ["POST", "POST"]
         try:
             page.request("https://fixture.invalid/error")
         except NativeError as error:
@@ -433,18 +449,41 @@ def check_dom_events():
         assert sync == "capture,target,left,target,right"
         assert page.evaluate("eventLog.join()") == sync + ",promise,remove,insert,microtask"
 
-        # Cancelling a running microtask discards its V8 queue. The original
-        # observer must still be able to receive the next batch on this page.
+        # The first mutation queues one notification for the entire frame tree.
+        page.evaluate("""
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const child = frame.contentWindow, childBody = child.document.body, changes = [];
+            const watch = (owner, node, label) => {
+                const mo = new owner.MutationObserver(rs => {
+                    if (!(rs instanceof Array)) throw Error('wrong callback Realm');
+                    for (const r of rs) changes.push(label + ':' + r.attributeName);
+                });
+                mo.observe(node, {attributes:true});
+            };
+            watch(window, left, 'parent');
+            watch(child, childBody, 'child');
+            left.id = 'before';
+            Promise.resolve().then(() => changes.push('promise'));
+            childBody.id = 'before';
+        """)
+        assert page.evaluate("changes.join()") == "parent:id,child:id,promise"
+
+        # Cancelling a running microtask discards its V8 queue. All observers
+        # sharing that queue must receive the next batch without stale records.
         interrupted = page.submit("""
             queueMicrotask(() => { document.title; while (true) {} });
             const attrObserver = new MutationObserver(rs => eventLog.push(...rs.map(r => r.attributeName)));
             attrObserver.observe(left, {attributes:true});
             left.id = "interrupted";
+            childBody.id = 'interrupted';
         """)
         assert queued.wait(3)
         interrupted.cancel()
-        page.evaluate("left.className = 'recovered'")
+        page.evaluate("left.className = childBody.className = 'recovered'")
         assert page.evaluate("eventLog.slice(-2).join()") == "microtask,class"
+        assert (
+            page.evaluate("changes.join()") == "parent:id,child:id,promise,parent:class,child:class"
+        )
 
         # Stop JS after queuing a record but before the microtask checkpoint.
         for close in (False, True):
@@ -559,6 +598,37 @@ def check_messaging():
         trusted = json.loads(page.evaluate("JSON.stringify(messageTrusted)"))
         assert trusted == [True, True], trusted
         assert calls == 1
+        completed.clear()
+        assert (
+            page.evaluate("""
+            const events = [], order = [], test = new MessageChannel();
+            function save(e) { events.push(e); if (events.length === 2) document.title; }
+            test.port1.onmessage = e => order.push('stale');
+            test.port2.postMessage('port');
+            const active = structuredClone(test.port1, {transfer:[test.port1]});
+            active.onmessage = save;
+            addEventListener('message', e => {
+                order.push('A'); Promise.resolve().then(() => order.push('microtask'));
+            });
+            addEventListener('message', e => { order.push('B'); save(e); });
+            postMessage('window', '*');
+            const closed = new MessageChannel().port1;
+            closed.close();
+            if (!(structuredClone(closed, {transfer:[closed]}) instanceof MessagePort)) throw Error();
+            const pair = [1,2], signal = AbortSignal.abort(pair);
+            signal.reason === pair && new CustomEvent('x',{detail:pair}).detail === pair
+        """)
+            == "true"
+        )
+        assert completed.wait(3)
+        assert (
+            page.evaluate("""
+            order.join() === 'A,microtask,B' && events.map(e => e.data).sort().join() === 'port,window'
+                && events.find(e => e.data === 'port').origin === ''
+                && events.every(e => Object.isFrozen(e.ports) && (e.source === window) === (e.data === 'window'))
+        """)
+            == "true"
+        )
 
         if not hasattr(_pyv8c, "Network"):
             return
@@ -729,11 +799,16 @@ def check_navigation():
             elif self.path == "/fallback":
                 body = b"<script nomodule>document.title = 'classic fallback'</script>"
             elif self.path == "/external.js":
-                body = b"trace.push('defer')"
+                body = b"trace.push('defer');window.seenByScript=document.cookie"
             else:
                 self.send_error(404)
                 return
             self.send_response(200)
+            if self.path == "/external.js" and self.headers.get("Cookie") == "seen=1":
+                self.send_header("Set-Cookie", "seen=2; Path=/")
+                self.send_header("Set-Cookie", "hidden=3; Path=/; HttpOnly")
+            if self.path == "/fallback":
+                self.send_header("Set-Cookie", "seen=4; Path=/")
             self.send_header(
                 "Content-Type",
                 "text/html" if self.path in ("/page", "/fallback") else "text/javascript",
@@ -797,7 +872,8 @@ def check_navigation():
                     == "true"
                 )
                 assert page.evaluate("document.title") == "Result"
-                assert page.evaluate("document.cookie") == "seen=1"
+                assert page.evaluate("seenByScript") == "seen=2"
+                assert page.evaluate("document.cookie") == "seen=2"
                 order = page.evaluate("trace.join()")
                 assert order == (
                     "loading,micro,inline,interactive,defer,dcl,between,next,complete,load"
@@ -806,8 +882,11 @@ def check_navigation():
                     ("/page", "seen=1", "fr"),
                     ("/external.js", "seen=1", "fr"),
                 ], requests
-                assert page.goto(base + "/fallback") == base + "/fallback"
-                assert page.evaluate("document.title") == "classic fallback"
+                peer = profile.new_page()
+                assert peer.goto(base + "/fallback") == base + "/fallback"
+                assert peer.evaluate("document.title") == "classic fallback"
+                assert page.evaluate("document.cookie") == "seen=4"
+                peer.close()
                 isolated = browser.new_profile().new_page()
                 isolated.goto(base + "/page")
                 assert isolated.evaluate("document.cookie") == ""

@@ -28,6 +28,7 @@ struct Effect {
     Schedule,
     Cancel,
     Detail,
+    DetailSlot,
     Observer,
     Watch,
     Disconnect,
@@ -52,7 +53,7 @@ struct EffectCommand {
     Create, Link, Unlink, StoreArgument, StoreObject, CopyValue,
     Release, Reject, Dispatch, Hold, Subscribe, Unsubscribe
   } op;
-  Id brand;
+  Id destination;  // Brand for Create/StoreObject; resolver Realm for Reject.
   std::uint64_t object, value;
   const char* name;  // Static string, only for Dispatch.
 };

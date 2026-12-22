@@ -10,6 +10,7 @@ use pyo3::{
     prelude::*,
 };
 use pyv8c_host_client::{self as host, Error, Idl, Override, Owner};
+use pyv8c_web::environment::Environment as Effective;
 use std::{
     ffi::CString,
     sync::Arc,
@@ -47,6 +48,9 @@ fn guard() -> PyResult<()> {
 type Input = (String, String, String, Option<String>, Option<Py<PyAny>>);
 fn process_override((interface, member, kind, fixed, callback): Input) -> PyResult<Override> {
     match (fixed, callback) {
+        (Some(_), None) if Effective::supports(&interface, &member) => {
+            Ok(Override::environment(interface, member, kind)?)
+        }
         (Some(json), None) => Ok(Override::fixed(interface, member, kind, json)?),
         (None, Some(callback)) => {
             let id = CallbackId::register(callback)?;
@@ -75,59 +79,6 @@ impl FrozenIdl {
     fn version(&self) -> &str {
         self.0.version()
     }
-    fn validate(
-        &self,
-        interface: String,
-        member: String,
-        kind: String,
-        fixed: Option<String>,
-    ) -> PyResult<()> {
-        self.0
-            .validate(&interface, &member, &kind, fixed.as_deref())
-            .map_err(NativeError::new_err)
-    }
-}
-
-fn merge_overrides(
-    idl: &Idl,
-    current: &str,
-    entries: &[Input],
-) -> PyResult<pyv8c_web::environment::Environment> {
-    let environment: serde_json::Value =
-        serde_json::from_str(current).map_err(|error| NativeError::new_err(error.to_string()))?;
-    let mut patch = serde_json::json!({});
-    let mut seen = std::collections::HashSet::new();
-    for (interface, member, kind, fixed, callback) in entries {
-        if !seen.insert((interface, member, kind)) {
-            return Err(NativeError::new_err(format!(
-                "duplicate override: {interface}.{member} ({kind})"
-            )));
-        }
-        if fixed.is_some() == callback.is_some() {
-            return Err(NativeError::new_err("expected either a value or callback"));
-        }
-        idl.validate(interface, member, kind, fixed.as_deref())
-            .map_err(NativeError::new_err)?;
-        if let Some((group, field)) = pyv8c_web::environment::Environment::path(interface, member) {
-            if kind != "getter" || callback.is_some() {
-                return Err(NativeError::new_err(format!(
-                    "environment override must be a fixed getter: {interface}.{member}"
-                )));
-            }
-            let value = serde_json::from_str::<serde_json::Value>(fixed.as_deref().unwrap())
-                .map_err(|error| NativeError::new_err(error.to_string()))?;
-            patch[group][field] = value;
-        }
-    }
-    pyv8c_web::environment::Environment::new(
-        idl.version(),
-        Some(
-            &serde_json::Value::Object(environment.as_object().cloned().unwrap_or_default())
-                .to_string(),
-        ),
-        Some(&patch.to_string()),
-    )
-    .map_err(|error| NativeError::new_err(error.to_string()))
 }
 
 #[pyclass(frozen)]
@@ -149,23 +100,67 @@ impl Drop for NativePage {
 }
 
 #[pyclass(frozen)]
-struct Environment(pyv8c_web::environment::Environment);
+struct Environment(Effective, CString);
+
+impl Environment {
+    fn freeze(env: Effective) -> PyResult<Self> {
+        let json = CString::new(env.json())?;
+        Ok(Self(env, json))
+    }
+}
 
 #[pymethods]
 impl Environment {
     #[new]
     #[pyo3(signature=(version,browser=None,profile=None))]
     fn new(version: &str, browser: Option<&str>, profile: Option<&str>) -> PyResult<Self> {
-        pyv8c_web::environment::Environment::new(version, browser, profile)
-            .map(Self)
-            .map_err(|e| NativeError::new_err(e.to_string()))
+        let env = Effective::new(version, browser, profile)
+            .map_err(|e| NativeError::new_err(e.to_string()))?;
+        Self::freeze(env)
     }
     #[getter]
-    fn json(&self) -> String {
-        self.0.json()
+    fn json(&self) -> &str {
+        self.1.to_str().expect("serialized UTF-8 environment")
     }
-    fn with_overrides(&self, idl: &FrozenIdl, entries: Vec<Input>) -> PyResult<Self> {
-        merge_overrides(&idl.0, &self.0.json(), &entries).map(Self)
+    fn with_overrides(
+        &self,
+        idl: &FrozenIdl,
+        entries: Vec<Input>,
+    ) -> PyResult<Option<(Self, bool)>> {
+        let mut patch = serde_json::json!({});
+        for (interface, member, kind, fixed, callback) in entries {
+            idl.0
+                .member(&interface, &member, &kind)
+                .map_err(NativeError::new_err)?;
+            let path = Effective::path(&interface, &member);
+            if path.is_some() && (kind != "getter" || callback.is_some()) {
+                return Err(NativeError::new_err(format!(
+                    "environment override must be a fixed getter: {interface}.{member}"
+                )));
+            }
+            if let Some(json) = fixed {
+                let value = serde_json::from_str::<serde_json::Value>(&json)
+                    .map_err(|e| NativeError::new_err(e.to_string()))?;
+                if let Some((group, field)) = path {
+                    patch[group][field] = value;
+                } else if value.is_array() || value.is_object() {
+                    return Err(NativeError::new_err("Expected a scalar override"));
+                }
+            }
+        }
+        if patch.as_object().is_none_or(|o| o.is_empty()) {
+            return Ok(None);
+        }
+        let next = self
+            .0
+            .with_patch(&patch.to_string())
+            .map_err(|e| NativeError::new_err(e.to_string()))?;
+        if next.shares_snapshot(&self.0) {
+            return Ok(None);
+        }
+        let headers_changed = next.user_agent() != self.0.user_agent()
+            || next.accept_language() != self.0.accept_language();
+        Ok(Some((Self::freeze(next)?, headers_changed)))
     }
 }
 
@@ -203,14 +198,13 @@ impl NativePage {
     fn new(
         py: Python<'_>,
         idl: &FrozenIdl,
-        environment: String,
+        environment: &Environment,
         entries: Vec<Input>,
         network: Option<&Bound<'_, PyAny>>,
         trace: Option<String>,
     ) -> PyResult<Self> {
         guard()?;
-        let environment = merge_overrides(&idl.0, &environment, &entries)?;
-        let environment = Some(CString::new(environment.json())?);
+        let environment = Some(environment.1.clone());
         let overrides = entries
             .into_iter()
             .map(process_override)
@@ -324,13 +318,8 @@ impl NativePage {
         py: Python<'_>,
         request: navigation::Input,
         timeout: f64,
-    ) -> PyResult<navigation::Output> {
-        guard()?;
-        let end = deadline(timeout)?;
-        let request = navigation::input(request);
-        py.detach(|| self.owner().request(request, end))
-            .map(navigation::output)
-            .map_err(operation_error)
+    ) -> PyResult<Py<PyAny>> {
+        self.submit_request(py, request, timeout)?.result(py, None)
     }
     #[cfg(feature = "navigation")]
     fn submit_request(

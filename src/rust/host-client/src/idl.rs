@@ -1,14 +1,29 @@
 //! Browser-local immutable IDL input. Native linking and cached plans remain
 //! in the single engine DLL used by every page.
 use crate::engine::{self, Sink};
-use std::{ffi::c_void, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    sync::{Arc, OnceLock},
+};
+
+pub struct Member {
+    pub interface: String,
+    pub key: String,
+    pub action: String,
+}
+impl Member {
+    fn name(&self) -> (&str, &str, &str) {
+        (&self.interface, &self.key, &self.action)
+    }
+}
+type Catalog = (String, Vec<(u32, String, String, String)>);
 pub struct Idl {
     version: String,
     bytes: Arc<[u8]>,
-    members: String,
+    members: BTreeMap<u32, Member>,
+    by_name: OnceLock<Vec<u32>>,
 }
-unsafe impl Send for Idl {}
-unsafe impl Sync for Idl {}
 unsafe extern "C" fn collect(data: *mut c_void, p: *const u8, len: usize) {
     if len == 0 {
         return;
@@ -19,22 +34,6 @@ unsafe extern "C" fn collect(data: *mut c_void, p: *const u8, len: usize) {
 }
 impl Idl {
     pub fn load(bytes: Arc<[u8]>) -> Result<Self, String> {
-        let mut version = String::new();
-        let status = unsafe {
-            engine::nr_engine_validate_idl(
-                bytes.as_ptr(),
-                bytes.len(),
-                collect as Sink,
-                std::ptr::from_mut(&mut version).cast(),
-            )
-        };
-        if status != 0 {
-            return Err(if version.is_empty() {
-                "Invalid IDL archive".into()
-            } else {
-                version
-            });
-        }
         let mut catalog = String::new();
         let status = unsafe {
             engine::nr_engine_catalog_idl(
@@ -51,10 +50,28 @@ impl Idl {
                 catalog
             });
         }
+        let (version, rows): Catalog = serde_json::from_str(&catalog).map_err(|e| e.to_string())?;
+        let mut members = BTreeMap::new();
+        for (id, interface, key, action) in rows {
+            if members
+                .insert(
+                    id,
+                    Member {
+                        interface,
+                        key,
+                        action,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate catalog slot".into());
+            }
+        }
         Ok(Self {
             version,
             bytes,
-            members: catalog,
+            members,
+            by_name: OnceLock::new(),
         })
     }
     pub fn version(&self) -> &str {
@@ -63,40 +80,25 @@ impl Idl {
     pub fn bytes(&self) -> Arc<[u8]> {
         self.bytes.clone()
     }
-    pub fn members(&self) -> &str {
+    pub fn members(&self) -> &BTreeMap<u32, Member> {
         &self.members
     }
-    pub fn validate(
-        &self,
-        interface: &str,
-        key: &str,
-        kind: &str,
-        fixed: Option<&str>,
-    ) -> Result<(), String> {
-        let (version, rows): (String, Vec<(u32, String, String, String)>) =
-            serde_json::from_str(&self.members).map_err(|e| e.to_string())?;
-        if version != self.version {
-            return Err("Invalid linked IDL version".into());
-        }
-        let matching = rows
-            .iter()
-            .filter(|(_, i, k, a)| i == interface && k == key && a == kind)
-            .count();
-        if matching == 0 {
+    pub fn member(&self, interface: &str, key: &str, kind: &str) -> Result<u32, String> {
+        // Most browsers have no overrides. Index names only on first lookup.
+        let ids = self.by_name.get_or_init(|| {
+            let mut rows: Vec<_> = self.members.iter().collect();
+            rows.sort_unstable_by_key(|(_, m)| m.name());
+            rows.into_iter().map(|(&id, _)| id).collect()
+        });
+        let target = (interface, key, kind);
+        let index = ids.partition_point(|id| self.members[id].name() < target);
+        let matches = |id: &&u32| self.members[*id].name() == target;
+        let Some(&slot) = ids.get(index).filter(matches) else {
             return Err(format!("unknown or protected {kind}: {interface}.{key}"));
-        }
-        if matching > 1 {
+        };
+        if ids.get(index + 1).filter(matches).is_some() {
             return Err(format!("ambiguous {kind}: {interface}.{key}"));
         }
-        if let Some(value) = fixed {
-            let parsed: serde_json::Value =
-                serde_json::from_str(value).map_err(|e| e.to_string())?;
-            if parsed.is_object()
-                || parsed.is_array() && !(interface == "Navigator" && key == "languages")
-            {
-                return Err("Expected a scalar override".into());
-            }
-        }
-        Ok(())
+        Ok(slot)
     }
 }

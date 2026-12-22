@@ -100,7 +100,7 @@ pub(crate) fn create(s: &mut Session, realm: u32, arguments: &[Arg<'_>]) -> Opti
     s.messages.bind_worker(realm, object.handle, endpoint ^ 1);
     let ticket = s.allocate_id();
     let meta = serde_json::json!({"destination":"worker", "id":endpoint, "url":url.as_str(), "name":name, "referrer":referrer, "inline":inline, "credentials":credentials}).to_string().into_bytes();
-    s.messages.worker_ticket(ticket, object.handle, endpoint);
+    s.messages.worker_ticket(ticket, object.handle);
     s.messages.outgoing.push((ticket, meta, body));
     Some(Return::Bound(object.handle))
 }
@@ -122,7 +122,7 @@ pub(crate) fn operation(
             Some(Return::Undefined)
         }
         ("MessagePort", "close", Action::Method) => {
-            s.messages.release(receiver);
+            s.messages.close_port(receiver);
             Some(Return::Undefined)
         }
         ("Worker", "terminate", Action::Method) => {

@@ -116,6 +116,32 @@ bool ServiceInputs::Read(State& state, const Info& info) {
   return true;
 }
 
+v8::MaybeLocal<v8::Array> State::StringList(v8::Local<v8::Context> ctx, const ServiceReply& out) {
+  if (out.kind != ServiceReply::Strings || !out.data || out.size < 2) return {};
+  std::span units(out.data, out.size);
+  auto read = [&] {
+    const auto n = units[0] | (static_cast<Id>(units[1]) << 16);
+    units = units.subspan(2);
+    return n;
+  };
+  const auto count = read();
+  if (count > units.size() / 2) return {};
+  return v8::Array::New(ctx, count, [&]() -> v8::MaybeLocal<v8::Value> {
+    if (units.size() < 2) {
+      TypeError(vm, "Invalid string table");
+      return {};
+    }
+    const auto n = read();
+    if (n > units.size() || n > v8::String::kMaxLength) {
+      TypeError(vm, "Invalid string length");
+      return {};
+    }
+    auto key = v8::String::NewFromTwoByte(vm, units.data(), v8::NewStringType::kNormal, static_cast<int>(n));
+    units = units.subspan(n);
+    return key;
+  });
+}
+
 void State::Service(Id index, const Info& info) {
   auto ctx = vm->GetCurrentContext();
   const auto& slot = view.slots[index];
@@ -127,6 +153,15 @@ void State::Service(Id index, const Info& info) {
   const auto supplied = static_cast<Id>(info.Length());
   if (supplied < slot.required) return TypeError(vm, "Missing required argument");
 
+  // Rust marks only immutable getters. Check the receiver before probing
+  // its own Realm-local value, even for a borrowed accessor.
+  v8::Local<v8::Private> key;
+  if (slot.cache == absent) {
+    key = v8::Private::ForApi(vm, Text(slot.member));
+    v8::Local<v8::Value> cached;
+    if (!info.This()->GetPrivate(ctx, key).ToLocal(&cached)) return;
+    if (!cached->IsUndefined()) return info.GetReturnValue().Set(cached);
+  }
   ServiceInputs input({view.parameters + slot.first, slot.count}, supplied);
   if (!input.Read(*this, info)) return;
   auto args = input.values();
@@ -134,7 +169,7 @@ void State::Service(Id index, const Info& info) {
     auto doc = ctx->GetEmbedderData(base);
     if (!doc->IsObject()) return TypeError(vm, "Missing document");
     id = Unwrap(doc.As<v8::Object>());
-  } else if (global && slot.cache) {
+  } else if (global && slot.cache && slot.cache != absent) {
     id = ctx->GetEmbedderData(base + slot.cache)->IsObject();
   }
   ServiceReply out{};
@@ -142,15 +177,19 @@ void State::Service(Id index, const Info& info) {
     throw std::runtime_error("Service failed");
   // Consume all borrowed output, including links, before a nested script
   // can mutate the backing storage or detach the current Realm.
-  ReturnService(index, info, out, ctx);
+  ReturnService(info, out, ctx);
+  if (out.external_changed) AccountExternal(bindings_external_bytes(session));
+  if (!key.IsEmpty() && !vm->IsExecutionTerminating()) {
+    auto value = info.GetReturnValue().Get();
+    if (!value->IsUndefined() && !info.This()->SetPrivate(ctx, key, value).FromMaybe(false)) return;
+  }
   if (out.pending && !vm->IsExecutionTerminating()) {
     auto result = RunLoad(RealmId(ctx), true);
     if (result.status == Result::Exception) throw std::runtime_error(result.text);
   }
 }
 
-void State::ReturnService(Id index, const Info& info, const ServiceReply& out, v8::Local<v8::Context> ctx) {
-  const auto& slot = view.slots[index];
+void State::ReturnService(const Info& info, const ServiceReply& out, v8::Local<v8::Context> ctx) {
   const auto base = kBrands + view.count;
   if (out.kind == ServiceReply::Bind) Bind(info.This(), out.handle, out.brand);
   if (out.kind != ServiceReply::Object && !LinkObjects(ctx, info.This(), out)) return;
@@ -164,24 +203,19 @@ void State::ReturnService(Id index, const Info& info, const ServiceReply& out, v
       return result.Set(out.number != 0);
     case ServiceReply::Number:
       return result.Set(out.number);
-    case ServiceReply::String:
-    case ServiceReply::FrozenArray: {
+    case ServiceReply::String: {
       v8::Local<v8::String> text;
       if (!v8::String::NewFromTwoByte(vm, out.data, v8::NewStringType::kNormal, static_cast<int>(out.size))
                .ToLocal(&text))
         return;
-      if (out.kind == ServiceReply::String) return result.Set(text);
-      // Immutable sequences are attached to the receiver, so a method borrowed
-      // from another Realm cannot re-wrap them in the caller's Context.
-      auto key = v8::Private::ForApi(vm, Text(slot.member));
-      v8::Local<v8::Value> value;
-      if (!info.This()->GetPrivate(ctx, key).ToLocal(&value)) return;
-      if (!value->IsUndefined()) return result.Set(value);
+      return result.Set(text);
+    }
+    case ServiceReply::Strings: {
+      v8::Local<v8::Array> value;
       v8::Local<v8::Context> realm;
       if (!info.This()->GetCreationContext().ToLocal(&realm)) return;
-      if (v8::JSON::Parse(realm, text).ToLocal(&value) && value->IsArray() &&
-          value.As<v8::Object>()->SetIntegrityLevel(realm, v8::IntegrityLevel::kFrozen).FromMaybe(false) &&
-          info.This()->SetPrivate(realm, key, value).FromMaybe(false))
+      if (StringList(realm, out).ToLocal(&value) &&
+          value->SetIntegrityLevel(realm, v8::IntegrityLevel::kFrozen).FromMaybe(false))
         result.Set(value);
       return;
     }

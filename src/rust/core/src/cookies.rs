@@ -4,8 +4,10 @@ use cookie_store::{Cookie, CookieDomain};
 use std::sync::Mutex;
 use url::Url;
 
+/// The transport alone may update cookies. Engine sessions borrow a read-only
+/// view of this jar; neither the HTTP client nor transport callbacks escape.
 #[derive(Default)]
-pub(super) struct Jar(Mutex<Vec<Cookie<'static>>>);
+pub struct CookieJar(Mutex<Vec<Cookie<'static>>>);
 
 pub(super) fn same_site(a: &Url, b: &Url) -> bool {
     let site = |url: &Url| {
@@ -15,8 +17,16 @@ pub(super) fn same_site(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && site(a) == site(b)
 }
 
-impl Jar {
-    pub fn header(&self, url: &Url, local: bool, script_access: bool) -> Option<String> {
+impl CookieJar {
+    pub fn script_value(&self, url: &str) -> String {
+        Url::parse(url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .and_then(|url| self.header(&url, true, true))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn header(&self, url: &Url, local: bool, script_access: bool) -> Option<String> {
         let jar = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut selected: Vec<_> = jar
             .iter()
@@ -43,7 +53,7 @@ impl Jar {
         }
         Some(header)
     }
-    pub fn store(&self, url: &Url, local: bool, line: &str) {
+    pub(super) fn store(&self, url: &Url, local: bool, line: &str) {
         if line.len() > 4096
             || line
                 .split(';')

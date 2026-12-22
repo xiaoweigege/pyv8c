@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Blob {
     data: Arc<Vec<u8>>,
     range: Range<usize>,
@@ -127,6 +127,15 @@ impl Blob {
 
     pub fn file(&self) -> Option<&File> {
         self.file.as_deref()
+    }
+
+    /// Project immutable bytes as a response Blob without exposing File metadata.
+    pub fn into_body(mut self, mime: &str) -> Self {
+        self.file = None;
+        if !self.mime.eq_ignore_ascii_case(mime) {
+            self.mime = mime_type(&mime.encode_utf16().collect::<Vec<_>>());
+        }
+        self
     }
 
     pub fn slice(&self, start: f64, end: f64, mime: &[u16]) -> Self {

@@ -25,10 +25,10 @@ pub(crate) enum Return {
     Deferred(Read),
     Pending(u64, Option<u64>),
     RejectReason(u64),
-    Buffer(Vec<u8>),
+    Payload(Read, u64),
     Json(Vec<u16>),
-    Cached(u64, Box<Return>),
-    Actions(u64),
+    Actions(u32, u64),
+    ExternalBytes(usize),
 }
 
 pub(crate) enum Read {
@@ -64,6 +64,7 @@ enum Kind {
     RejectReason,
     Actions,
     Deadline,
+    ExternalBytes,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -138,6 +139,10 @@ impl Return {
         let mut out = DataReply::default();
         out.kind = match self {
             Self::Undefined => Kind::Undefined,
+            Self::ExternalBytes(bytes) => {
+                out.size = bytes;
+                Kind::ExternalBytes
+            }
             Self::Null => Kind::Null,
             Self::Boolean(b) => {
                 out.handle = b.into();
@@ -152,11 +157,8 @@ impl Return {
                 Kind::Date
             }
             Self::Json(text) => return Some(DataReply::payload(Kind::Json, Storage::Text(text))),
-            Self::Buffer(bytes) => {
-                return Some(DataReply::payload(Kind::Buffer, Storage::Bytes(bytes)));
-            }
-            Self::Cached(token, value) => {
-                let mut reply = value.lower(session, realm)?;
+            Self::Payload(read, token) => {
+                let mut reply = read.complete();
                 reply.related = token;
                 return Some(reply);
             }
@@ -169,7 +171,8 @@ impl Return {
                 out.handle = signal;
                 Kind::RejectReason
             }
-            Self::Actions(token) => {
+            Self::Actions(owner, token) => {
+                out.related = owner.into();
                 out.handle = token;
                 Kind::Actions
             }
@@ -194,7 +197,7 @@ impl Return {
             }
             Self::Bound(id) => {
                 out.handle = id;
-                out.related = 1;
+                out.related = u64::from(crate::events::attach(session, id));
                 Kind::Bind
             }
             Self::Bind(value) => {

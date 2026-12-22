@@ -27,36 +27,42 @@ Local<Promise::Resolver> Take(State& state, std::uint64_t ticket) {
 }
 }  // namespace
 
-void ReturnPromise(State& state, const Info& info, std::uint64_t ticket, std::uint64_t root) {
+void ReturnPromise(State& state, Local<Context> owner, const Info& info, std::uint64_t ticket, std::uint64_t root) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
   Local<Promise::Resolver> resolver;
   if (!Promise::Resolver::New(ctx).ToLocal(&resolver)) {
-    bindings_discard_delivery(state.session, state.RealmId(ctx), ticket);
+    bindings_discard_delivery(state.session, state.RealmId(owner), ticket);
     return;
   }
   if (ticket) {
     auto keep = state.Lookup(root);
     if ((!keep.IsEmpty() && !resolver->SetPrivate(ctx, Private::New(vm), keep).FromMaybe(false)) ||
-        Pending(state, ctx)->Set(ctx, BigInt::NewFromUnsigned(vm, ticket), resolver).IsEmpty()) {
-      bindings_discard_delivery(state.session, state.RealmId(ctx), ticket);
+        Pending(state, owner)->Set(owner, BigInt::NewFromUnsigned(vm, ticket), resolver).IsEmpty()) {
+      bindings_discard_delivery(state.session, state.RealmId(owner), ticket);
       return;
     }
   }
   info.GetReturnValue().Set(resolver->GetPromise());
 }
 
-bool RejectPending(State& state, std::uint64_t ticket, Local<Value> reason) {
+bool RejectPending(State& state, Id realm, std::uint64_t ticket, Local<Value> reason) {
+  auto ctx = state.FindContext(realm);
+  if (ctx.IsEmpty()) return true;  // Retired while an earlier action ran JS.
+  Context::Scope scope(ctx);
   auto resolver = Take(state, ticket);
-  return !resolver.IsEmpty() && resolver->Reject(state.vm->GetCurrentContext(), reason).FromMaybe(false);
+  return !resolver.IsEmpty() && resolver->Reject(ctx, reason).FromMaybe(false);
 }
 
-bool ApplyActions(State& state, std::uint64_t sequence, bool top_level) {
+bool ApplyActions(State& state, const DataReply& actions, bool top_level) {
   auto* vm = state.vm;
-  auto ctx = vm->GetCurrentContext();
+  const auto realm = static_cast<Id>(actions.related);
+  auto ctx = state.FindContext(realm);
+  if (ctx.IsEmpty()) return false;
+  Context::Scope scope(ctx);
   while (!vm->IsExecutionTerminating()) {
     EngineAction step{};
-    if (!bindings_next_action(state.session, state.RealmId(ctx), sequence, &step))
+    if (!bindings_next_action(state.session, realm, actions.handle, &step))
       throw std::logic_error("Invalid engine action");
     switch (step.kind) {
       case EngineAction::Done: return true;
@@ -71,6 +77,13 @@ bool ApplyActions(State& state, std::uint64_t sequence, bool top_level) {
         auto target = state.Lookup(step.target);
         if (target.IsEmpty() || !Pending(state, ctx)->Delete(ctx, BigInt::NewFromUnsigned(vm, step.ticket)).FromMaybe(false))
           return false;
+        break;
+      }
+      case EngineAction::Invalidate: {
+        auto target = state.Lookup(step.target);
+        Local<String> key;
+        if (target.IsEmpty() || !String::NewFromUtf8(vm, step.name).ToLocal(&key) ||
+            target->DeletePrivate(ctx, Private::ForApi(vm, key)).IsNothing()) return false;
         break;
       }
       case EngineAction::Dispatch:
@@ -167,7 +180,7 @@ Result Bindings::RunTask(Realm& realm) {
       return {Result::Exception, "Could not take queued message"};
     const auto target = queue_target ? queue_target : bridge::GlobalId(*state_, ctx);
     if (!target) return {Result::Exception, "Missing message target"};
-    const auto* delivery_error = bridge::DeliverMessage(*state_, ctx, target, delivery, false);
+    const auto* delivery_error = bridge::DeliverMessage(*state_, ctx, target, delivery, true);
     if (vm->IsExecutionTerminating()) return {Result::Terminated, {}};
     if (auto* queue = ctx->GetMicrotaskQueue()) queue->PerformCheckpoint(vm);
     if (vm->IsExecutionTerminating()) return {Result::Terminated, {}};
@@ -179,7 +192,7 @@ Result Bindings::RunTask(Realm& realm) {
   v8::Local<v8::Value> callback, key;
   bool ok;
   if (payload.kind == bridge::DataReply::Actions) {
-    ok = bridge::ApplyActions(*state_, payload.handle, true);
+    ok = bridge::ApplyActions(*state_, payload, true);
   } else if (payload.kind == bridge::DataReply::Deadline) {
     ok = bridge::DeliverDeadline(*state_, payload.handle);
   } else if (task.resolver) {

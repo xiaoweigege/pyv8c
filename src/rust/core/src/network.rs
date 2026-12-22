@@ -1,6 +1,6 @@
 //! Per-profile HTTP client and cookie store. All public entry points take plain
 //! data; a navigation never borrows an engine, page or Python object.
-use crate::cookies::{Jar, same_site};
+use crate::cookies::{CookieJar, same_site};
 use crate::{Environment, FetchOptions, FetchResponse, Hook, Request, Response, request::Hooks};
 use anyhow::{Context, Result, bail, ensure};
 use http::header::{LOCATION, SET_COOKIE};
@@ -45,7 +45,7 @@ pub struct Session(Arc<Profile>);
 struct Profile {
     environment: Environment,
     closed: Cancel,
-    jar: Jar,
+    jar: Arc<CookieJar>,
     hooks: Option<Hooks>,
     io: Mutex<Option<Arc<Transport>>>,
 }
@@ -91,7 +91,7 @@ impl Session {
             hooks: Hooks::new(interceptor, loader)?,
             environment,
             closed: Cancel::default(),
-            jar: Jar::default(),
+            jar: Arc::default(),
             io: Mutex::default(),
         })))
     }
@@ -104,10 +104,11 @@ impl Session {
     }
 
     pub fn cookie(&self, url: &str) -> String {
-        Url::parse(url)
-            .ok()
-            .and_then(|url| self.0.jar.header(&url, true, true))
-            .unwrap_or_default()
+        self.0.jar.script_value(url)
+    }
+
+    pub fn cookies(&self) -> Arc<CookieJar> {
+        self.0.jar.clone()
     }
 
     fn transport(&self) -> Result<Arc<Transport>> {

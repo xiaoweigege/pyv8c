@@ -6,7 +6,7 @@ use pyv8c_core::{Hook, HttpError, Request, Response, Session};
 use std::{cell::Cell, sync::Arc};
 
 pub type Input = (String, String, Vec<(String, String)>, Vec<u8>);
-pub type Output = (u16, Vec<u8>, Vec<(String, Vec<u8>)>, String);
+type Output = (u16, Vec<u8>, Vec<(String, Vec<u8>)>, String);
 
 thread_local! { static INVOKING: Cell<bool> = const{Cell::new(false)}; }
 pub fn in_hook() -> bool {
@@ -64,7 +64,7 @@ impl Network {
         let transport = py
             .detach(move || Session::with_hooks(env, interceptor, loader))
             .map_err(|e| NativeError::new_err(e.to_string()))?;
-        let profile = crate::host::ProfileState::new().map_err(NativeError::new_err)?;
+        let profile = crate::host::ProfileState::new(&transport).map_err(NativeError::new_err)?;
         Ok(Self { transport, profile })
     }
     fn close(&self, py: Python<'_>) {
@@ -84,7 +84,4 @@ pub fn input((url, method, headers, body): Input) -> Request {
         headers,
         body,
     }
-}
-pub fn output(out: Response) -> Output {
-    (out.status, out.body, out.headers, out.url)
 }

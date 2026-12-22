@@ -95,7 +95,7 @@ impl RequestView {
 }
 
 /// HPR1 uses little-endian lengths for URL and headers, then a raw byte body.
-pub(super) fn encode(response: Response) -> Result<Vec<u8>, i32> {
+pub(super) fn encode(response: &Response) -> Result<Vec<u8>, i32> {
     fn length(out: &mut Vec<u8>, n: usize) -> Result<(), i32> {
         out.extend_from_slice(&u32::try_from(n).map_err(|_| OVERFLOW)?.to_le_bytes());
         Ok(())
@@ -110,9 +110,9 @@ pub(super) fn encode(response: Response) -> Result<Vec<u8>, i32> {
     out.extend_from_slice(&response.status.to_le_bytes());
     field(&mut out, response.url.as_bytes())?;
     length(&mut out, response.headers.len())?;
-    for (name, value) in response.headers {
+    for (name, value) in &response.headers {
         field(&mut out, name.as_bytes())?;
-        field(&mut out, &value)?;
+        field(&mut out, value)?;
     }
     out.extend_from_slice(&response.body);
     Ok(out)

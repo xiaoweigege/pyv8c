@@ -9,7 +9,7 @@ type Notice = Box<dyn FnOnce() + Send>;
 pub(crate) struct Slot<T> {
     ready: Condvar,
     listeners: Mutex<Vec<Notice>>,
-    // Cloning a large HTTP response must not hold up unrelated waiters.
+    // Readers borrow the published value without holding the listener lock.
     result: OnceLock<Result<T, Error>>,
 }
 impl<T> Slot<T> {
@@ -34,10 +34,7 @@ impl<T> Slot<T> {
             notify(listener);
         }
     }
-    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<T, Error>
-    where
-        T: Clone,
-    {
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<&T, Error> {
         if self.result.get().is_none() {
             let start = Instant::now();
             let guard = self.listeners.lock().unwrap();
@@ -55,7 +52,11 @@ impl<T> Slot<T> {
                 None => drop(self.ready.wait_while(guard, waiting).unwrap()),
             }
         }
-        self.result.get().cloned().unwrap_or(Err(Error::Timeout))
+        self.result
+            .get()
+            .ok_or(Error::Timeout)?
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -95,10 +96,9 @@ impl<T> Operation<T> {
             pending.push(Box::new(listener));
         }
     }
-    pub fn result(&self, timeout: Option<Duration>) -> Result<T, Error>
-    where
-        T: Clone,
-    {
+    /// Each waiter owns its timeout. A completed value stays valid for the
+    /// lifetime of this operation, even after the owner has closed.
+    pub fn result_ref(&self, timeout: Option<Duration>) -> Result<&T, Error> {
         if crate::in_callback() {
             return Err(Error::Failed("Cannot wait from an owner callback".into()));
         }

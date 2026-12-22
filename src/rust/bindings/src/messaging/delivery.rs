@@ -4,11 +4,8 @@ use super::*;
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct Delivery {
-    pub ticket: u64,
     pub bytes: *const u8,
     pub byte_count: usize,
-    pub origin: *const u16,
-    pub origin_length: usize,
     pub flags: u32,
     pub event: DataObject,
     pub objects: *const DataObject,
@@ -19,24 +16,28 @@ pub(crate) struct Delivery {
 impl Delivery {
     pub const FAILED: u32 = 1;
 }
-const _: () = assert!(size_of::<Delivery>() == 96 && std::mem::offset_of!(Delivery, event) == 48);
+const _: () = assert!(size_of::<Delivery>() == 72 && std::mem::offset_of!(Delivery, event) == 24);
 pub(super) struct Lease {
     _packet: Packet,
     _objects: Vec<DataObject>,
     _ports: Vec<DataObject>,
-    origin: Vec<u16>,
-    target: u64,
+    pub(super) target: u64,
 }
 impl State {
     pub(super) fn take_endpoint(&self, target: u64, realm: u32) -> Option<Binding> {
-        self.handles.get(&target).copied().or_else(|| {
+        if target != 0 {
+            self.handles
+                .get(&target)
+                .copied()
+                .filter(|b| b.realm == realm && b.started)
+        } else {
             self.windows.get(&realm).map(|endpoint| Binding {
                 realm,
                 endpoint: *endpoint,
                 kind: Kind::Global,
                 started: true,
             })
-        })
+        }
     }
 }
 pub(crate) fn take_message(s: &mut Session, target: u64, realm: u32) -> Option<Delivery> {
@@ -100,25 +101,15 @@ pub(crate) fn take_message(s: &mut Session, target: u64, realm: u32) -> Option<D
         _ if s.messages.worker().is_some() => 0,
         _ => s
             .timelines
-            .get(&realm)
-            .and_then(|_| {
-                s.timelines.iter().find_map(|(&id, t)| {
-                    (id == packet.source)
-                        .then_some(t.window)
-                        .flatten()
-                        .map(|(global, _)| global)
-                })
-            })
+            .get(&packet.source)
+            .and_then(|t| t.window)
+            .map(|(global, _)| global)
             .unwrap_or(0),
     };
     if !failed {
-        s.messages.event_meta.insert(
-            event_handle,
-            EventMeta {
-                origin: origin.clone(),
-                source,
-            },
-        );
+        s.messages
+            .event_meta
+            .insert(event_handle, EventMeta { origin, source });
     }
     s.messages.leases.insert(
         event_handle,
@@ -126,17 +117,13 @@ pub(crate) fn take_message(s: &mut Session, target: u64, realm: u32) -> Option<D
             _packet: packet,
             _objects: objects,
             _ports: port_objects,
-            origin,
             target,
         },
     );
     let lease = s.messages.leases.get(&event_handle)?;
     let delivery = Delivery {
-        ticket: event_handle,
         bytes: lease._packet.bytes.as_ptr(),
         byte_count: lease._packet.bytes.len(),
-        origin: lease.origin.as_ptr(),
-        origin_length: lease.origin.len(),
         flags: if failed { Delivery::FAILED } else { 0 },
         event: DataObject {
             handle: event_handle,
@@ -160,16 +147,10 @@ unsafe extern "C" fn bindings_take_message(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_finish_message(s: *mut Session, event: u64) {
-    if let Some(s) = unsafe { s.as_mut() } {
-        if let Some(lease) = s.messages.leases.remove(&event)
-            && s.messages.finished_workers.contains(&lease.target)
-        {
-            let realm = s.messages.handles.get(&lease.target).map_or(0, |b| b.realm);
-            if !s.messages.runnable(realm) {
-                s.messages.finished_workers.remove(&lease.target);
-                s.messages.release_finished(lease.target);
-            }
-        }
-        s.messages.event_meta.remove(&event);
+    // The wrapper owns event_meta until release(), including after dispatch.
+    if let Some(s) = unsafe { s.as_mut() }
+        && let Some(lease) = s.messages.leases.remove(&event)
+    {
+        s.messages.drain_finished(lease.target);
     }
 }

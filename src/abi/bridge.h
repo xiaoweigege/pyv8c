@@ -47,6 +47,7 @@ enum class ShapeIn : std::uint16_t {
 };
 struct Slot {
   Id owner, member;
+  // Service cache: 0 none, positive Context slot, absent private receiver value.
   Route route;
   Id first, count, required, cache;
   std::uint16_t returns_promise;
@@ -106,10 +107,10 @@ struct ServiceInput {
 struct ObjectLink {
   std::uint64_t handle, anchor, document;
   Id brand;
-  enum : Id { Member, Retain, Snapshot, SameObject, Create, Notify, Enqueue } kind;
+  enum : Id { Member, Retain, Release, SameObject, Create, Notify, Enqueue } kind;
 };
 struct ServiceReply {
-  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, FrozenArray, Throw, Bind, Window, Document } kind;
+  enum : Id { Undefined, Null, Boolean, Number, String, Object, Singleton, Strings, Throw, Bind, Window, Document } kind;
   Id brand;
   std::uint64_t handle;
   double number;
@@ -118,12 +119,13 @@ struct ServiceReply {
   const ObjectLink* links;
   std::size_t link_count;
   bool pending;
+  bool external_changed;
 };
 static_assert(sizeof(ObjectLink) == 32 && sizeof(ServiceReply) == 64 && sizeof(ServiceInput) == 24 && offsetof(ServiceInput, data) == 16);
 // One owner-local instruction. Pointers are borrowed until reentry, never
 // retained across a JS invocation. Targets are native IDs, not handles.
 struct LoadStep {
-  enum : Id { Done, Create, Drop, Script, Lifecycle, Dispatch, Links, Retain, Release } kind;
+  enum : Id { Done, Create, Drop, Script, Lifecycle, Dispatch, Links, Retain, Release, RejectTypeError } kind;
   Id realm;
   std::uint64_t target;
   const char* data;
@@ -132,6 +134,7 @@ struct LoadStep {
   union {
     std::size_t url_len;   // Script
     std::uint64_t ticket;  // Retain, Release
+    std::size_t checkpoint;  // RejectTypeError: end of a rejection batch
   };
   ServiceReply result;
 };
@@ -164,12 +167,13 @@ Session* bindings_open(const std::uint8_t*, std::size_t, std::uint64_t, const ch
 bool bindings_stub(Session*, Id, std::uint64_t, bool, std::uint64_t* handle) noexcept;
 const char* bindings_report(Session*, bool, std::size_t*) noexcept;
 void bindings_close(Session*) noexcept;
-Id bindings_override(const Session*, const char*, const char*, const char*, const char*) noexcept;
+Id bindings_override(const Session*, const char*, const char*, const char*, const char*, bool) noexcept;
 bool bindings_receiver(const Session*, Id, std::uint64_t, bool) noexcept;
 bool bindings_is_node(const Session*, std::uint64_t handle) noexcept;
 bool bindings_is_native(const Session*, std::uint64_t, Id interface_name) noexcept;
 bool bindings_accepts(const Session*, Id slot, std::uint64_t object) noexcept;
 bool bindings_call(Session*, Id slot, std::uint64_t object, const double*, std::size_t, Reply*) noexcept;
 void bindings_release(Session*, std::uint64_t object) noexcept;
+std::size_t bindings_external_bytes(const Session*) noexcept;
 }
 }  // namespace pyv8c::bridge

@@ -3,7 +3,7 @@
 use crate::{INVALID, Reply, call};
 use anyhow::{Context, Result, ensure};
 use pyv8c_core::Environment;
-use pyv8c_host_client::{Idl, Override};
+use pyv8c_host_client::{Idl, Member, Override};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 use std::{
@@ -68,17 +68,10 @@ fn invoke(callback: Callback, user: usize, args: &str) -> Result<String, String>
     if status == 0 { Ok(text) } else { Err(text) }
 }
 
-type CatalogRow = (u32, String, String, String);
-struct Member {
-    interface: String,
-    key: String,
-    action: String,
-}
 pub struct Config {
     pub bytes: Arc<[u8]>,
     idl: Idl,
     pub environment: Environment,
-    members: BTreeMap<u32, Member>,
 }
 
 fn read(path: &str) -> Result<Vec<u8>> {
@@ -95,27 +88,7 @@ impl Config {
     fn load(path: &str, defaults: &str, patch: Option<&str>) -> Result<(Self, String)> {
         let bytes: Arc<[u8]> = read(path)?.into();
         let idl = Idl::load(bytes.clone()).map_err(anyhow::Error::msg)?;
-        let (version, rows): (String, Vec<CatalogRow>) = serde_json::from_str(idl.members())?;
-        ensure!(
-            version == idl.version(),
-            "IDL member catalog version mismatch"
-        );
-        let mut members = BTreeMap::new();
-        for (id, interface, key, action) in rows {
-            ensure!(
-                members
-                    .insert(
-                        id,
-                        Member {
-                            interface,
-                            key,
-                            action
-                        }
-                    )
-                    .is_none(),
-                "duplicate catalog slot"
-            );
-        }
+        let version = idl.version().to_owned();
         let environment: Environment = serde_json::from_slice(&read(defaults)?)?;
         let environment = if let Some(json) = patch {
             environment.with_patch(json)?
@@ -127,22 +100,15 @@ impl Config {
                 bytes,
                 idl,
                 environment,
-                members,
             },
             version,
         ))
     }
     fn member(&self, action: &str, name: &str) -> Result<u32> {
         let (owner, key) = name.split_once('.').context("expected Interface.member")?;
-        let mut matches = self
-            .members
-            .iter()
-            .filter(|(_, m)| m.interface == owner && m.key == key && m.action == action);
-        let (&id, _) = matches
-            .next()
-            .with_context(|| format!("unknown {action}: {name}"))?;
-        ensure!(matches.next().is_none(), "ambiguous {action}: {name}");
-        Ok(id)
+        self.idl
+            .member(owner, key, action)
+            .map_err(anyhow::Error::msg)
     }
     // Profile transport consumes only UA and Accept-Language. Non-network
     // settings are supplied per page as entries from this same linked IDL.
@@ -204,23 +170,30 @@ impl Config {
         entries: &[Entry],
         profile: &Environment,
     ) -> Result<(Vec<Override>, Environment)> {
-        ensure!(entries.len() <= self.members.len(), "too many overrides");
+        ensure!(
+            entries.len() <= self.idl.members().len(),
+            "too many overrides"
+        );
         let mut seen = HashSet::new();
         let mut result = Vec::new();
         let mut patch = json!({});
         for entry in entries {
             ensure!(seen.insert(entry.id), "duplicate extension");
-            let member = self.members.get(&entry.id).context("unknown extension")?;
+            let member = self
+                .idl
+                .members()
+                .get(&entry.id)
+                .context("unknown extension")?;
             let Member {
                 interface,
                 key,
                 action,
             } = member;
-            self.idl
-                .validate(interface, key, action, None)
-                .map_err(anyhow::Error::msg)?;
             ensure!(
-                self.member(action, &format!("{interface}.{key}"))? == entry.id,
+                self.idl
+                    .member(interface, key, action)
+                    .map_err(anyhow::Error::msg)?
+                    == entry.id,
                 "invalid extension id"
             );
             ensure!(
@@ -240,9 +213,6 @@ impl Config {
                 ensure!(action == "getter", "fixed value requires a getter");
                 let raw = unsafe { text(entry.json)? };
                 let value: Value = serde_json::from_str(raw)?;
-                self.idl
-                    .validate(interface, key, action, Some(raw))
-                    .map_err(anyhow::Error::msg)?;
                 if let Some((group, field)) = Environment::path(interface, key) {
                     patch[group][field] = value;
                     continue;
@@ -286,17 +256,8 @@ impl<'de> Visitor<'de> for Fixed<'_> {
             if batch.contains_key(&id) {
                 return Err(A::Error::custom("duplicate member"));
             }
-            let member = &self.0.members[&id];
+            let member = &self.0.idl.members()[&id];
             let json = CString::new(value.to_string()).map_err(A::Error::custom)?;
-            self.0
-                .idl
-                .validate(
-                    &member.interface,
-                    &member.key,
-                    "getter",
-                    Some(&json.to_string_lossy()),
-                )
-                .map_err(A::Error::custom)?;
             if let Some((group, key)) = Environment::path(&member.interface, &member.key) {
                 environment[group][key] = value;
             } else if value.is_array() || value.is_object() {
@@ -412,7 +373,7 @@ unsafe extern "C" fn nr_config_environment(
         let languages = CString::new(env.accept_language())?;
         let output = env.json();
         let mut values = Vec::new();
-        for (&id, member) in &config.members {
+        for (&id, member) in config.idl.members() {
             if member.action == "getter"
                 && let Some(value) = env.value(&member.interface, &member.key)
             {

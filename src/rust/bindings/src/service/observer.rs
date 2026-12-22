@@ -34,7 +34,7 @@ struct Release {
 const _: () = assert!(size_of::<Release>() == 24);
 
 impl super::Services {
-    fn unpin(&mut self, cleanup: impl IntoIterator<Item = Cleanup>) -> Action {
+    fn unpin(&mut self, cleanup: impl IntoIterator<Item = Cleanup>, queue_document: u64) -> Action {
         let releases = &mut self.mutations.releases;
         releases.clear();
         for Cleanup {
@@ -60,7 +60,7 @@ impl super::Services {
             if release_callback {
                 releases.push(Release {
                     observer,
-                    target: 0,
+                    target: queue_document,
                     kind: Unpin::Callback,
                 });
             }
@@ -117,7 +117,14 @@ pub(crate) fn operation(
             let realm = u32::try_from(argument).ok()?;
             session.timelines.get(&realm)?;
             let id = session.insert(Object::mutation_observer());
-            session.services.mutations.observers.register(id, realm);
+            // The owner shares one V8 queue with the entire frame tree. A
+            // replacement top-level document starts a new notification epoch.
+            let agent = session.services.loading.root(realm);
+            session
+                .services
+                .mutations
+                .observers
+                .register(id, realm, agent);
             Some(Action::new(Effect::Observer, id))
         }
         "observe" => {
@@ -132,7 +139,7 @@ pub(crate) fn operation(
         "disconnect" => {
             let services = &mut session.services;
             let cleanup = services.mutations.observers.disconnect(receiver);
-            Some(services.unpin([cleanup]))
+            Some(services.unpin([cleanup], 0))
         }
         "takeRecords" => {
             let state = &mut session.services.mutations;
@@ -235,15 +242,10 @@ impl Session {
                     Some(old) => self.queue_record(delivery.observer, &mutation, old)?,
                     None => 0,
                 };
-                self.services.graph.retain(
-                    delivery.observer,
-                    record,
-                    if delivery.enqueue {
-                        Edge::Enqueue
-                    } else {
-                        Edge::Notify
-                    },
-                );
+                let document = self.timelines.get(&delivery.agent)?.window?.1;
+                self.services
+                    .graph
+                    .notify(delivery.observer, record, document, delivery.enqueue);
             }
         }
         Some(())
@@ -313,7 +315,9 @@ extern "C" fn bindings_observer_reset(
         // cancellation or navigation. No slice is live on this entry.
         s.services.mutations.ids = Vec::new();
         s.services.mutations.releases = Vec::new();
-        let cleanup = s.services.mutations.observers.reset(realm, retiring);
-        Some(s.services.unpin(cleanup))
+        let agent = s.services.loading.root(realm);
+        let document = s.timelines.get(&agent)?.window.map_or(0, |(_, doc)| doc);
+        let cleanup = s.services.mutations.observers.reset(realm, agent, retiring);
+        Some(s.services.unpin(cleanup, document))
     })
 }

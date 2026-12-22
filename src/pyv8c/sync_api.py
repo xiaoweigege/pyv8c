@@ -187,9 +187,11 @@ class Profile:
         self._closed = False
         self._pages: weakref.WeakSet[Page] = weakref.WeakSet()
 
-    def _apply_override_environment(self, environment: _pyv8c.Environment) -> None:
+    def _apply_override_environment(
+        self, environment: _pyv8c.Environment, headers_changed: bool
+    ) -> None:
         network = None
-        if self._network is not None:
+        if headers_changed and self._network is not None:
             interceptor, loader = self._hooks
             network = _pyv8c.Network(
                 environment,
@@ -255,7 +257,7 @@ class Page:
         self._trace_used = self._trace is not None
         self._page = _pyv8c.NativePage(
             profile.browser._idl,
-            profile._environment.json,
+            profile._environment,
             profile.web_api_overrides._snapshot(),
             profile._network,
             self._trace._command() if self._trace is not None else None,

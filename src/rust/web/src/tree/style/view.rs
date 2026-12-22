@@ -261,7 +261,7 @@ impl View {
             Self::Sheets(doc) => tree.style_nodes(*doc).count(),
             Self::Rules(_, sheet) => sheet.len(),
             Self::Computed(n, _) => tree
-                .flush(*n, viewport)
+                .flush(*n, viewport, true)
                 .and_then(|s| s.styles.get(n))
                 .map_or(0, |p| p.len()),
             _ => self.read_declaration(tree, |d| d.0.len())?,
@@ -277,7 +277,7 @@ impl View {
             }
             Self::Rules(n, s) => Reply::View(Self::Rule(*n, s.clone(), s.item(i)?)),
             Self::Computed(n, _) => V::Text(
-                tree.flush(*n, viewport)?
+                tree.flush(*n, viewport, true)?
                     .styles
                     .get(n)?
                     .keys()
@@ -335,7 +335,7 @@ impl View {
             let v = if *pseudo {
                 String::new()
             } else {
-                tree.flush(*n, viewport)
+                tree.flush(*n, viewport, super::layout::needs_geometry(name))
                     .and_then(|s| s.styles.get(n))
                     .map(|p| cssom::computed(p, name))
                     .unwrap_or_default()

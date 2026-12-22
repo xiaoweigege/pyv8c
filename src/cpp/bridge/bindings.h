@@ -2,12 +2,6 @@
 #include "runtime/realm.h"
 #include <span>
 
-namespace pyv8c::bridge {
-using ByteSink = void(*)(void*,const std::uint8_t*,std::size_t);
-}
-extern "C" int bindings_version(const std::uint8_t*,std::size_t,pyv8c::bridge::ByteSink,void*) noexcept;
-extern "C" int bindings_catalog(const std::uint8_t*,std::size_t,pyv8c::bridge::ByteSink,void*) noexcept;
-
 namespace pyv8c {
 namespace bridge {
 struct State;

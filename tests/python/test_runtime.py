@@ -180,6 +180,33 @@ def test_fetch_cancellation_and_retirement():
             page.close()
         assert cookies == [None, None, None]
 
+        # A parent handler can still observe a child's network error during replacement.
+        for signal in entered, release, returned, delivered:
+            signal.clear()
+        page = profile.new_page()
+        page.goto("https://fixture.invalid/start")
+        try:
+            page.evaluate("""
+                const frame = document.body.appendChild(document.createElement('iframe'));
+                const old = frame.contentDocument, ErrorType = frame.contentWindow.TypeError;
+                const sequence = [];
+                frame.contentWindow.fetch('/blocked').then(() => document.hasFocus(), e => {
+                    sequence.push(e instanceof ErrorType, frame.contentDocument === old);
+                });
+                frame.addEventListener('load', () => { sequence.push('load'); document.title; });
+            """)
+            assert entered.wait(3)
+            page.evaluate(
+                "frame.srcdoc = '<p>next</p>'; queueMicrotask(() => sequence.push('micro'))"
+            )
+            assert delivered.wait(3)
+            assert page.evaluate("sequence.join()") == "micro,true,true,load"
+        finally:
+            release.set()
+        assert returned.wait(3)
+        assert not stale.is_set()
+        page.close()
+
 
 def test_document_resource_cancellation():
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()

@@ -58,7 +58,8 @@ impl super::LiveNode {
 struct Snapshot {
     viewport: Viewport,
     styles: HashMap<NodeId, Properties>,
-    boxes: HashMap<NodeId, Geometry>,
+    // None means a style-only read has run the cascade but not the solver.
+    boxes: Option<HashMap<NodeId, Geometry>>,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -68,9 +69,19 @@ pub(super) struct State {
 impl Tree {
     pub(super) fn invalidate_style(&mut self, id: NodeId) {
         let doc = self[id].document;
-        self.clear_layout(doc);
+        // Only the connected tree participates in the document snapshot.
+        // A removal/insertion already invalidates via its old/new parent.
+        if self
+            .documents
+            .get(&doc)
+            .is_some_and(|d| d.style.current.is_some())
+            && self.root(id) == doc
+        {
+            self.clear_layout(doc);
+        }
     }
     pub(super) fn invalidate_sheet(&mut self, id: NodeId) {
+        self.invalidate_style(id);
         let doc = self[id].document;
         let sheet = match self[id].kind {
             3 => self[id].parent,
@@ -81,7 +92,6 @@ impl Tree {
         let Some(document) = self.documents.get_mut(&doc) else {
             return;
         };
-        document.style.current = None;
         if let Some(sheet) = sheet {
             document.style.sheets.remove(&sheet);
         }
@@ -91,17 +101,19 @@ impl Tree {
             doc.style.current = None;
         }
     }
-    fn flush(&mut self, id: NodeId, viewport: Option<Viewport>) -> Option<&Snapshot> {
+    fn flush(
+        &mut self,
+        id: NodeId,
+        viewport: Option<Viewport>,
+        geometry: bool,
+    ) -> Option<&Snapshot> {
         let viewport = viewport?;
         let doc = self[id].document;
-        if self
-            .documents
-            .get(&doc)?
-            .style
-            .current
-            .as_ref()
-            .is_none_or(|s| s.viewport != viewport)
-        {
+        let cached = &self.documents.get(&doc)?.style.current;
+        let mut snapshot = if cached.as_ref().is_none_or(|s| s.viewport != viewport) {
+            if !self.connected(id) {
+                return None;
+            }
             // A CSSOM wrapper and a new cascade read the very same parsed rules.
             let missing: Vec<_> = self
                 .style_nodes(doc)
@@ -110,17 +122,26 @@ impl Tree {
             for id in missing {
                 self.sheet(id);
             }
-            let mut styles = cascade::compute(self, doc, viewport);
-            let boxes = layout::solve(self, doc, viewport, &mut styles);
-            self.documents.get_mut(&doc)?.style.current = Some(Box::new(Snapshot {
+            Box::new(Snapshot {
                 viewport,
-                styles,
-                boxes,
-            }));
+                styles: cascade::compute(self, doc, viewport),
+                boxes: None,
+            })
+        } else if geometry && cached.as_ref()?.boxes.is_none() {
+            self.documents.get_mut(&doc)?.style.current.take()?
+        } else {
+            return self.documents.get(&doc)?.style.current.as_deref();
+        };
+        if geometry {
+            snapshot.boxes = Some(layout::solve(self, doc, viewport, &mut snapshot.styles));
         }
-        self.documents.get(&doc)?.style.current.as_deref()
+        Some(self.documents.get_mut(&doc)?.style.current.insert(snapshot))
     }
     pub fn geometry(&mut self, id: NodeId, viewport: Option<Viewport>) -> Option<Geometry> {
-        self.flush(id, viewport)?.boxes.get(&id).copied()
+        self.flush(id, viewport, true)?
+            .boxes
+            .as_ref()?
+            .get(&id)
+            .copied()
     }
 }

@@ -32,7 +32,8 @@ class WebAPIOverrides:
             staged = {**self._entries, **batch}
             entries = [(*key, value, fn) for key, (value, fn) in staged.items()]
             environment = profile._environment.with_overrides(profile.browser._idl, entries)
-            profile._apply_override_environment(environment)
+            if environment is not None:
+                profile._apply_override_environment(*environment)
             self._entries = staged
 
     def _snapshot(self):

@@ -66,37 +66,7 @@ struct EngineSession {
   }
 };
 
-namespace {
-std::int32_t ReadIdl(std::int32_t (*read)(const std::uint8_t *, std::size_t,
-                                          pyv8c::bridge::ByteSink, void *),
-                     const std::uint8_t *idl, std::size_t size, Sink sink,
-                     void *data) noexcept {
-  if (!idl || !size || !sink)
-    return 1;
-  try {
-    std::pair<Sink, void *> relay{sink, data};
-    return read(
-        idl, size,
-        [](void *out, const std::uint8_t *bytes, std::size_t len) {
-          auto *p = static_cast<std::pair<Sink, void *> *>(out);
-          p->first(p->second, reinterpret_cast<const char *>(bytes), len);
-        },
-        &relay);
-  } catch (...) {
-    return 255;
-  }
-}
-} // namespace
-std::int32_t nr_engine_validate_idl(const std::uint8_t *idl, std::size_t size,
-                                    Sink sink, void *data) noexcept {
-  return ReadIdl(bindings_version, idl, size, sink, data);
-}
-std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
-                                   Sink sink, void *data) noexcept {
-  return ReadIdl(bindings_catalog, idl, size, sink, data);
-}
-
-std::uint32_t nr_engine_abi() noexcept { return 0x4e52000bU; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e52000cU; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)

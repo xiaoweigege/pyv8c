@@ -1,4 +1,5 @@
 #include "bridge/state.h"
+#include "bridge/data.h"
 #include "bridge/effects.h"
 #include <effects.h>
 #include <cstdio>
@@ -90,6 +91,14 @@ Result State::RunLoad(Id origin, bool nested) {
       throw std::logic_error("Invalid load target");
     bool ok = true;
     switch (step.kind) {
+      case LoadStep::RejectTypeError: {
+        DataReply error{};
+        error.kind = DataReply::TypeError;
+        error.data = step.data;
+        error.size = step.len;
+        ok = Settle(*this, ctx, step.target, error);
+        break;
+      }
       case LoadStep::Links:
         ok = LinkObjects(ctx, doc, step.result);
         break;
@@ -115,9 +124,10 @@ Result State::RunLoad(Id origin, bool nested) {
     }
     if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
     if (!ok || caught.HasCaught()) return {Result::Exception, "Engine load action failed"};
-    const bool invoked = step.kind == LoadStep::Script || step.kind == LoadStep::Lifecycle ||
-                         step.kind == LoadStep::Dispatch;
-    if (!nested && invoked && queue) queue->PerformCheckpoint(vm);
+    const bool checkpoint = step.kind == LoadStep::Script || step.kind == LoadStep::Lifecycle ||
+                            step.kind == LoadStep::Dispatch ||
+                            (step.kind == LoadStep::RejectTypeError && step.checkpoint);
+    if (!nested && checkpoint && queue) queue->PerformCheckpoint(vm);
     if (caught.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
   }
   return {Result::Terminated, {}};

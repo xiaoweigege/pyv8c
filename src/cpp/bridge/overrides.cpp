@@ -4,8 +4,7 @@
 namespace pyv8c {
 void Bindings::Override(const char* interface_name, const char* key, const char* kind, const char* fixed,
                         Fn callback, void* data) {
-  if ((!fixed) == (!callback)) throw std::invalid_argument("Provide one override target");
-  auto id = bridge::bindings_override(state_->session, interface_name, key, kind, fixed);
+  auto id = bridge::bindings_override(state_->session, interface_name, key, kind, fixed, callback != nullptr);
   if (id == bridge::absent || !state_->overrides.try_emplace(id, fixed ? fixed : "", callback, data).second)
     throw std::invalid_argument("Invalid or duplicate Web API override");
 }

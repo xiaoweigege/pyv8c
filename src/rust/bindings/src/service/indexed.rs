@@ -162,30 +162,6 @@ unsafe extern "C" fn bindings_set_named(
         s.finish_links(out)
     })
 }
-// Encode the array directly in UTF-16 so even lone surrogates round-trip
-// through V8's JSON parser without a lossy conversion through Rust String.
-fn storage_keys<'a>(keys: impl Iterator<Item = &'a [u16]>, buf: &mut Vec<u16>) {
-    buf.clear();
-    buf.push(b'[' as u16);
-    for (i, key) in keys.enumerate() {
-        if i != 0 {
-            buf.push(b',' as u16);
-        }
-        buf.push(b'"' as u16);
-        for &ch in key {
-            match ch {
-                0..=31 => buf.extend(format!("\\u{ch:04x}").encode_utf16()),
-                34 | 92 => {
-                    buf.push(b'\\' as u16);
-                    buf.push(ch);
-                }
-                _ => buf.push(ch),
-            }
-        }
-        buf.push(b'"' as u16);
-    }
-    buf.push(b']' as u16);
-}
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_keys(s: &mut Session, handle: u64, names: bool, out: &mut Output) -> bool {
@@ -196,13 +172,7 @@ extern "C" fn bindings_keys(s: &mut Session, handle: u64, names: bool, out: &mut
         let state = &mut s.services;
         if let Some(area) = s.objects.get(&handle).and_then(Storage::area) {
             *out = if names {
-                storage_keys(area.keys(), &mut state.output);
-                Output {
-                    kind: Kind::FrozenArray,
-                    ptr: state.output.as_ptr(),
-                    len: state.output.len(),
-                    ..Default::default()
-                }
+                super::string_list(&mut state.output, area.keys().map(|k| k.iter().copied()))?
             } else {
                 Output {
                     kind: Kind::Number,
@@ -217,15 +187,10 @@ extern "C" fn bindings_keys(s: &mut Session, handle: u64, names: bool, out: &mut
             return Some(());
         };
         *out = if names {
-            let json = serde_json::to_string(&list.names(&state.tree)).ok()?;
-            state.output.clear();
-            state.output.extend(json.encode_utf16());
-            Output {
-                kind: Kind::FrozenArray,
-                ptr: state.output.as_ptr(),
-                len: state.output.len(),
-                ..Default::default()
-            }
+            super::string_list(
+                &mut state.output,
+                list.names(&state.tree).iter().map(|s| s.encode_utf16()),
+            )?
         } else {
             Output {
                 kind: Kind::Number,

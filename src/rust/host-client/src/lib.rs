@@ -3,7 +3,7 @@
 mod engine;
 pub use engine::ProfileState;
 mod idl;
-pub use idl::Idl;
+pub use idl::{Idl, Member};
 #[cfg(feature = "navigation")]
 mod navigation;
 mod operation;

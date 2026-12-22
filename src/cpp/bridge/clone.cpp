@@ -281,7 +281,7 @@ bool Detach(const LocalVector<ArrayBuffer>& buffers) {
 }
 }  // namespace
 
-void Serialize(State& state, Id slot, const Info& info, std::span<const DataArg> args,
+void Serialize(State& state, Id slot, Id realm, const Info& info, std::span<const DataArg> args,
                const LocalVector<Value>& transfer) {
   auto* vm = state.vm;
   LocalVector<ArrayBuffer> buffers(vm);
@@ -300,10 +300,9 @@ void Serialize(State& state, Id slot, const Info& info, std::span<const DataArg>
     if (!bytes) return;
     ClonePacket packet{};
     packet.receiver = info.This() == vm->GetCurrentContext()->Global()
-                          ? GlobalId(state, vm->GetCurrentContext())
-                          : state.Unwrap(info.This());
+        ? GlobalId(state, vm->GetCurrentContext()) : state.Unwrap(info.This());
     packet.slot = slot;
-    packet.realm = state.RealmId(vm->GetCurrentContext());
+    packet.realm = realm;
     auto incumbent = vm->GetIncumbentContext();
     packet.caller = incumbent.IsEmpty() ? packet.realm : state.RealmId(incumbent);
     packet.args = args.data(); packet.arg_count = args.size();
@@ -358,7 +357,6 @@ MaybeLocal<Value> Deserialize(State& state, Local<Context> ctx, std::span<const 
 
 const char* DeliverMessage(State& state, Local<Context> ctx, std::uint64_t target,
                            const Delivery& delivery, bool top_level) {
-  (void)top_level;
   struct Finish {
     State& state;
     const Delivery& delivery;
@@ -369,10 +367,10 @@ const char* DeliverMessage(State& state, Local<Context> ctx, std::uint64_t targe
       release_if_unwrapped(delivery.event);
       if (delivery.objects) for (const auto& object : std::span(delivery.objects, delivery.object_count)) release_if_unwrapped(object);
       if (delivery.ports) for (const auto& object : std::span(delivery.ports, delivery.port_count)) release_if_unwrapped(object);
-      bindings_finish_message(state.session, delivery.ticket);
+      bindings_finish_message(state.session, delivery.event.handle);
     }
   } finish{state, delivery};
-  if (delivery.event.handle != delivery.ticket ||
+  if (!delivery.event.handle ||
       (!delivery.bytes && delivery.byte_count) || (!delivery.objects && delivery.object_count) ||
       (!delivery.ports && delivery.port_count)) return "invalid message delivery record";
 
@@ -384,6 +382,8 @@ const char* DeliverMessage(State& state, Local<Context> ctx, std::uint64_t targe
     values.push_back(value);
   }
   auto ports = Array::New(state.vm, values.data(), values.size());
+  if (!ports->SetIntegrityLevel(ctx, IntegrityLevel::kFrozen).FromMaybe(false))
+    return "could not freeze transferred ports";
   auto event = state.Wrap(ctx, delivery.event.brand, delivery.event.handle);
   if (event.IsEmpty() || event->InternalFieldCount() < 2) return "could not wrap MessageEvent";
   if (!(delivery.flags & Delivery::Failed)) {
@@ -396,6 +396,6 @@ const char* DeliverMessage(State& state, Local<Context> ctx, std::uint64_t targe
     event->SetInternalField(1, Array::New(state.vm, details, 2));
   }
   // The Rust event dispatcher marks browser-scheduled message events trusted.
-  return DispatchNativeEvent(state, target, event) ? nullptr : "could not initialize MessageEvent dispatch";
+  return DispatchNativeEvent(state, target, event, top_level) ? nullptr : "could not initialize MessageEvent dispatch";
 }
 }  // namespace pyv8c::bridge

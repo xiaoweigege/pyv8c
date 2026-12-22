@@ -6,6 +6,7 @@ mod network;
 mod request;
 
 pub use anyhow::Error as HttpError;
+pub use cookies::CookieJar;
 pub use document::{Document, DocumentResource, Node};
 pub use fetch::{FetchOptions, FetchResponse};
 pub use network::{Cancel, Session};

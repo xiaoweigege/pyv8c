@@ -42,6 +42,14 @@ void Unpin(State& state, Local<Context> ctx, const Effect& action) {
     }
     if (release.kind == ObserverRelease::Callback) {
       observer->DeletePrivate(ctx, CallbackKey(state.vm)).FromMaybe(false);
+      // A retiring frame can still be pinned by the shared queue's task.
+      // Keep that task in place for observers from surviving frames.
+      auto document = state.Lookup(release.target);
+      Local<Context> owner;
+      if (!document.IsEmpty() && document->GetCreationContext().ToLocal(&owner)) {
+        auto pending = owner->GetEmbedderData(state.ObserverKey());
+        if (pending->IsSet()) pending.As<Set>()->Delete(owner, observer).FromMaybe(false);
+      }
       continue;
     }
     auto target = state.Lookup(release.target);
@@ -81,14 +89,23 @@ void Notify(const Info& info) try {
     if (!bindings_observer_deliver(state.session, state.Unwrap(observer), &action))
       throw std::logic_error("Failed to deliver notification");
     if (action.kind != Effect::Invoke) continue;
-    auto records = Materialize(state, observer, action);
+    // Web IDL converts the record sequence in the callback Realm, which
+    // need not own the observer or the shared notification task.
     Local<Value> callback;
-    if (!observer->GetPrivate(ctx, CallbackKey(vm)).ToLocal(&callback) || !callback->IsFunction()) return;
+    if (!observer->GetPrivate(ctx, CallbackKey(vm)).ToLocal(&callback) || !callback->IsFunction()) {
+      Pins(observer)->Clear();
+      continue;
+    }
+    Local<Context> creation;
+    if (!callback.As<Function>()->GetCreationContext().ToLocal(&creation))
+      throw std::logic_error("Missing callback Realm");
+    Context::Scope scope(creation);
+    auto records = Materialize(state, observer, action);
     Local<Value> args[]{records, observer};
     TryCatch errors(vm);
     errors.SetVerbose(true);
     Local<Value> ignored;
-    if (!callback.As<Function>()->Call(ctx, observer, 2, args).ToLocal(&ignored) && errors.HasTerminated()) {
+    if (!callback.As<Function>()->Call(creation, observer, 2, args).ToLocal(&ignored) && errors.HasTerminated()) {
       errors.ReThrow();
       return;
     }
@@ -138,8 +155,9 @@ void ApplyObserver(State& state, const Info& info, const Effect& action) {
 }
 
 bool QueueObservation(State& state, Local<Object> observer, const ObjectLink& link) {
+  auto document = state.Lookup(link.document);
   Local<Context> ctx;
-  if (!observer->GetCreationContext().ToLocal(&ctx)) return false;
+  if (document.IsEmpty() || !document->GetCreationContext().ToLocal(&ctx)) return false;
   Context::Scope scope(ctx);
   if (link.anchor) {
     auto record = state.Lookup(link.anchor);
@@ -148,11 +166,13 @@ bool QueueObservation(State& state, Local<Object> observer, const ObjectLink& li
   auto* vm = state.vm;
   auto key = state.ObserverKey();
   if (link.kind == ObjectLink::Enqueue) {
+    auto* queue = ctx->GetMicrotaskQueue();
+    if (!queue) return false;
     auto pending = Set::New(vm);
     Local<Function> task;
     if (!Function::New(ctx, Notify, pending, 0, ConstructorBehavior::kThrow).ToLocal(&task)) return false;
     ctx->SetEmbedderData(key, pending);
-    if (auto* queue = ctx->GetMicrotaskQueue()) queue->EnqueueMicrotask(vm, task);
+    queue->EnqueueMicrotask(vm, task);
   }
   auto pending = ctx->GetEmbedderData(key);
   return pending->IsSet() && !pending.As<Set>()->Add(ctx, observer).IsEmpty();

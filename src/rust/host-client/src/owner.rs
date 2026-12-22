@@ -499,7 +499,7 @@ impl Owner {
                     overrides,
                     None,
                     wake,
-                    profile_state.as_deref(),
+                    profile_state,
                 ) {
                     Ok(session) => session,
                     Err(error) => {
@@ -680,10 +680,6 @@ impl Owner {
             .map_err(|_| Error::Failed("Invalid document generation".to_owned()))
     }
     #[cfg(feature = "navigation")]
-    pub fn request(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
-        self.submit_request(request, deadline)?.result(None)
-    }
-    #[cfg(feature = "navigation")]
     pub fn submit_request(
         &self,
         request: Request,
@@ -728,7 +724,8 @@ impl Owner {
     #[cfg(feature = "navigation")]
     pub fn goto(&self, url: &str, deadline: Instant) -> Reply {
         self.submit_navigation(url.to_owned(), deadline)?
-            .result(None)
+            .result_ref(None)
+            .cloned()
     }
     #[cfg(feature = "navigation")]
     pub fn submit_navigation(&self, url: String, deadline: Instant) -> Result<Operation, Error> {
@@ -789,8 +786,9 @@ impl Owner {
     }
     fn call(&self, work: Work, deadline: Option<Instant>) -> Reply {
         let operation = self.enqueue(work, deadline, false)?;
-        let result =
-            operation.result(deadline.map(|end| end.saturating_duration_since(Instant::now())));
+        let result = operation
+            .result_ref(deadline.map(|end| end.saturating_duration_since(Instant::now())))
+            .cloned();
         if matches!(result, Err(Error::Timeout)) {
             operation.abort(Error::Timeout);
         }

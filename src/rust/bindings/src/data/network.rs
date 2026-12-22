@@ -32,16 +32,14 @@ enum Target {
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Reply {
-    pub url: String,
-    pub status: u16,
-    pub status_text: String,
-    pub headers: Vec<(String, String)>,
-    pub redirected: bool,
+struct Metadata {
+    url: String,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    redirected: bool,
     #[serde(rename = "type")]
     kind: String,
-    #[serde(skip)]
-    pub body: Vec<u8>,
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,7 +52,8 @@ pub(super) enum Failure {
 struct Failed {
     error: Failure,
 }
-pub(super) type Outcome = Result<Reply, Failure>;
+pub(super) type Outcome = Result<Response, Failure>;
+pub(crate) const FETCH_FAILURE: &str = "Failed to fetch";
 
 impl Resources {
     pub(crate) fn outgoing(&self) -> bool {
@@ -65,6 +64,11 @@ impl Resources {
     }
     pub(crate) fn release(&mut self, handle: u64) {
         self.clients.remove(&handle);
+    }
+    pub(crate) fn pending_promises(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pending
+            .iter()
+            .filter_map(|(&id, target)| matches!(target, Target::Promise(..)).then_some(id))
     }
     pub(crate) fn retire(&mut self, commands: &mut Vec<(u64, Vec<u8>)>) {
         self.reset();
@@ -115,34 +119,36 @@ impl Resources {
     }
 }
 
-pub(crate) fn abort(session: &mut Session, signal: u64) -> Vec<u64> {
+pub(crate) fn abort(session: &mut Session, signal: u64) -> Vec<(u32, u64)> {
     let mut tickets = vec![];
-    for t in session.timelines.values_mut() {
+    for (&realm, t) in &mut session.timelines {
         let start = tickets.len();
         tickets.extend(t.resources.pending.iter().filter_map(|(&ticket, target)| {
-            matches!(target,Target::Promise(Some(s),_) if *s==signal).then_some(ticket)
+            matches!(target,Target::Promise(Some(s),_) if *s==signal).then_some((realm, ticket))
         }));
-        for &ticket in &tickets[start..] {
+        for &(_, ticket) in &tickets[start..] {
             t.resources.cancel(ticket);
         }
     }
+    // One signal may span several windows; timeline HashMap order isn't observable order.
+    tickets.sort_unstable_by_key(|&(_, ticket)| ticket);
     tickets
 }
 
 fn acquire(url: &str, method: &str, source: Option<Blob>) -> Outcome {
     let blob = source.filter(|_| method == "GET").ok_or(Failure::Network)?;
-    Ok(Reply {
-        url: url.split('#').next().unwrap_or_default().into(),
-        status: 200,
-        status_text: "OK".into(),
-        headers: vec![
+    Ok(Response::network(
+        url.split('#').next().unwrap_or_default().into(),
+        200,
+        "OK".into(),
+        vec![
             ("content-length".into(), blob.bytes().len().to_string()),
             ("content-type".into(), blob.mime().into()),
         ],
-        redirected: false,
-        kind: "basic".into(),
-        body: blob.bytes().to_vec(),
-    })
+        blob,
+        false,
+        "basic",
+    ))
 }
 fn submit(
     s: &mut Session,
@@ -208,29 +214,13 @@ pub(crate) fn deliver(s: &mut Session, realm: u32) -> Option<(u64, super::result
     let (ticket, outcome) = resources.ready.pop_front()?;
     let result = match resources.pending.remove(&ticket)? {
         Target::Promise(_, head) => match outcome {
-            Ok(r) => {
-                let kind = match r.kind.as_str() {
-                    "basic" => "basic",
-                    "cors" => "cors",
-                    "opaque" => "opaque",
-                    "opaqueredirect" => "opaqueredirect",
-                    _ => return None,
-                };
-                let mut object = Response::network(
-                    r.url,
-                    r.status,
-                    r.status_text,
-                    r.headers,
-                    r.body,
-                    r.redirected,
-                    kind,
-                );
+            Ok(mut response) => {
                 if head {
-                    Response::object_mut(&mut object)?.body = None;
+                    response.body = None;
                 }
-                Return::Object(s.insert(object))
+                Return::Object(s.insert(response.object()))
             }
-            Err(_) => Return::TypeError("Failed to fetch"),
+            Err(_) => Return::TypeError(FETCH_FAILURE),
         },
         Target::Events(target) => xhr::complete(s, realm, target, ticket, outcome)?,
     };
@@ -296,7 +286,7 @@ unsafe extern "C" fn bindings_resource_complete(
     size: usize,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        if meta.is_null() || (size != 0 && body.is_null()) {
+        if meta.is_null() || (size != 0 && body.is_null()) || len.max(size) > isize::MAX as usize {
             return false;
         }
         let bytes = unsafe { slice::from_raw_parts(meta, len) };
@@ -316,10 +306,26 @@ unsafe extern "C" fn bindings_resource_complete(
         else {
             return true;
         };
-        let outcome = match serde_json::from_slice::<Reply>(bytes) {
-            Ok(mut reply) => {
-                reply.body = payload.to_vec();
-                Ok(reply)
+        let outcome = match serde_json::from_slice::<Metadata>(bytes) {
+            Ok(r) => {
+                let kind = match r.kind.as_str() {
+                    "basic" => "basic",
+                    "cors" => "cors",
+                    "opaque" => "opaque",
+                    "opaqueredirect" => "opaqueredirect",
+                    _ => return false,
+                };
+                // The transport loan ends here. Subsequent readers share this
+                // immutable backing until conversion to a writable JS buffer.
+                Ok(Response::network(
+                    r.url,
+                    r.status,
+                    r.status_text,
+                    r.headers,
+                    Blob::from_bytes(payload.to_vec(), ""),
+                    r.redirected,
+                    kind,
+                ))
             }
             Err(_) => match serde_json::from_slice::<Failed>(bytes) {
                 Ok(failure) => Err(failure.error),

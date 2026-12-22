@@ -69,6 +69,7 @@ struct Arg {
 #[derive(Copy, Clone)]
 enum Domain {
     Data(data::Domain),
+    Environment,
     Style,
 }
 
