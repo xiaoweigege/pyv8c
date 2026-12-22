@@ -19,6 +19,6 @@ struct DataResult final : DataReply {
   DataResult(const DataResult&) = delete;
   ~DataResult() { if (storage) bindings_data_drop(storage); }
 };
-bool ReadData(State&, Id, const Info&, DataResult&, v8::LocalVector<v8::Value>& transfer);
+bool ReadData(State&, Id, const Info&, DataResult&);
 v8::Local<v8::Value> DataValue(v8::Isolate*, const DataReply&);
 }  // namespace pyv8c::bridge

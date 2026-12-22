@@ -15,7 +15,9 @@ struct Session;
 }
 class Bindings final {
  public:
-  Bindings(Engine&, std::span<const std::uint8_t> idl);
+  using Wake = void (*)(void*);
+  Bindings(Engine&, std::span<const std::uint8_t> idl, std::uint64_t worker_id = 0,
+           const char* worker_url = nullptr, Wake wake = nullptr, void* wake_data = nullptr);
   std::string_view Diagnostics(bool reset);
   using TraceSink = void (*)(void*, const char*, std::size_t);
   bool Trace(std::string_view command, TraceSink, void*) noexcept;

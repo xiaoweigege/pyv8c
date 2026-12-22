@@ -1,5 +1,7 @@
 #include "bridge/effects.h"
 #include "bridge/data.h"
+#include "bridge/clone.h"
+#include <messaging.h>
 #include <effects.h>
 #include <stdexcept>
 
@@ -149,7 +151,7 @@ Result Bindings::RunTask(Realm& realm) {
   if (!bridge::bindings_begin_task(state_->session, realm.id(), &payload, &task))
     throw std::logic_error("Invalid task destination");
   const auto id = task.timer;
-  if (!task.load && !id && !task.resolver && payload.kind == bridge::DataReply::Undefined) return {Result::Ok, {}};
+  if (!task.load && !task.delivery && !id && !task.resolver && payload.kind == bridge::DataReply::Undefined) return {Result::Ok, {}};
   Firing firing{id ? state_->session : nullptr, task.realm};
   auto* vm = state_->vm;
   v8::Isolate::Scope entered(vm);
@@ -158,6 +160,20 @@ Result Bindings::RunTask(Realm& realm) {
   const auto ctx = task.realm == realm.id() ? realm.context() : state_->FindContext(task.realm);
   if (ctx.IsEmpty()) throw std::logic_error("Missing task context");
   v8::Context::Scope scope(ctx);
+  if (task.delivery) {
+    const auto queue_target = task.resolver;
+    bridge::Delivery delivery{};
+    if (!bridge::bindings_take_message(state_->session, queue_target, task.realm, &delivery))
+      return {Result::Exception, "Could not take queued message"};
+    const auto target = queue_target ? queue_target : bridge::GlobalId(*state_, ctx);
+    if (!target) return {Result::Exception, "Missing message target"};
+    const auto* delivery_error = bridge::DeliverMessage(*state_, ctx, target, delivery, false);
+    if (vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+    if (auto* queue = ctx->GetMicrotaskQueue()) queue->PerformCheckpoint(vm);
+    if (vm->IsExecutionTerminating()) return {Result::Terminated, {}};
+    return {delivery_error ? Result::Exception : Result::Ok,
+            delivery_error ? std::string("Could not dispatch queued message: ") + delivery_error : std::string{}};
+  }
   v8::TryCatch caught(vm);
   v8::Local<v8::Map> table;
   v8::Local<v8::Value> callback, key;

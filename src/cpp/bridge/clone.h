@@ -1,6 +1,15 @@
 #pragma once
 #include "bridge/state.h"
+#include <data.h>
+#include <messaging.h>
 
 namespace pyv8c::bridge {
-void StructuredClone(State&, const Info&, const v8::LocalVector<v8::Value>& transfer);
+void Serialize(State&, Id slot, const Info&, std::span<const DataArg>,
+               const v8::LocalVector<v8::Value>& transfer);
+// Takes ownership of the native snapshots. The caller already owns and roots
+// the imported transfers; the graph reuses their existing V8 wrappers.
+v8::MaybeLocal<v8::Value> Deserialize(State&, v8::Local<v8::Context>, std::span<const std::uint8_t>,
+                                      std::span<const DataObject> objects, std::span<const DataObject> ports,
+                                      bool own_ports = true);
+const char* DeliverMessage(State&, v8::Local<v8::Context>, std::uint64_t target, const Delivery&, bool top_level);
 }  // namespace pyv8c::bridge

@@ -12,6 +12,16 @@ use pyv8c_idl::signature::Auxiliary;
 const RESIZABLE: u32 = 16;
 const MISSING: u32 = 32;
 const SHORT_OVERLOAD: u32 = 64;
+const EXTERNAL: u32 = 128;
+fn optional_named(ty: &Type, name: &str) -> bool {
+    ty.kind == "named"
+        && ty.annotations.is_empty()
+        && ty
+            .name
+            .as_deref()
+            .and_then(|value| value.strip_prefix("optional "))
+            == Some(name)
+}
 impl Parameter {
     pub(super) fn leaf(kind: C) -> Self {
         Self {
@@ -50,8 +60,13 @@ impl Input {
                     && ty.annotations.is_empty()
                     && ty.inner.as_deref().is_some_and(|inner| p.matches(inner))
             }
-            Text => named(ty, "USVString") || named(ty, "DOMString"),
-            Boolean => named(ty, "boolean"),
+            Text => {
+                named(ty, "USVString")
+                    || named(ty, "DOMString")
+                    || named(ty, "optional USVString")
+                    || named(ty, "optional DOMString")
+            }
+            Boolean => named(ty, "boolean") || named(ty, "optional boolean"),
             Integer => named(ty, "long long"),
             ClampedInteger => {
                 ty.kind == "named"
@@ -59,7 +74,7 @@ impl Input {
                     && ty.annotations == ["Clamp"]
             }
             Dictionary(name, _) | SubsetDictionary(name, _) | Native(name) | Enum(name, _) => {
-                named(ty, name)
+                named(ty, name) || optional_named(ty, name)
             }
             Sequence(item) => {
                 ty.kind == "sequence"
@@ -97,7 +112,7 @@ impl Input {
                         .is_some_and(|t| Union(&[Buffer, View]).matches(t))
             }
             WriteBack(..) => named(ty, "Uint8Array"),
-            Serialize => named(ty, "any"),
+            Serialize | Publish(_) => named(ty, "any"),
             Object => named(ty, "object"),
             AnyNull => named(ty, "any"),
             Callable => false, // synthetic forEach, not an ordinary IDL overload
@@ -181,6 +196,27 @@ impl Builder<'_> {
             let s = matches.next().context("incompatible data arguments")?;
             ensure!(matches.next().is_none(), "ambiguous data arguments");
             slot.required = s.required_arguments.try_into()?;
+            // Both the options signature and its positional overload must match.
+            if let Some(Input::Publish(positional)) = inputs.first() {
+                ensure!(
+                    overloads.len() == 2
+                        && overloads.iter().any(|alt| {
+                            alt.arguments.len() == positional.len() + 1
+                                && alt.required_arguments == 2
+                                && alt.arguments[0].optionality == Optionality::Required
+                                && Input::Serialize.matches(&alt.arguments[0].ty)
+                                && alt.arguments[1..].iter().zip(*positional).all(|(a, p)| {
+                                    a.optionality != Optionality::Variadic
+                                        && p.accepts(
+                                            &a.ty,
+                                            a.optionality == Optionality::Optional,
+                                            a.default.as_deref(),
+                                        )
+                                })
+                        }),
+                    "missing graph overload"
+                );
+            }
             // Only a trusted signature can opt in to an omitted argument.
             // A missing argument is distinct from an explicit JS undefined.
             if let Some(pos) = inputs.iter().position(|p| matches!(p, Input::Overload(_))) {
@@ -413,6 +449,15 @@ impl Builder<'_> {
             }
             Callable => leaf(C::Callable),
             Serialize => leaf(C::Serialize),
+            Publish(positional) => {
+                let args = positional
+                    .iter()
+                    .map(|&p| self.data_node(p, None))
+                    .collect::<Result<_>>()?;
+                let mut node = self.composite(C::Serialize, args)?;
+                node.flags |= EXTERNAL;
+                node
+            }
             Object => leaf(C::Object),
             AnyNull => leaf(C::AnyNull),
         })

@@ -61,7 +61,7 @@ struct Parameter {
     Number, Sequence, Record, Dictionary, Union, Enumeration, ArrayBuffer, View, Native,
     WriteBack, Callable, Serialize, Object, AnyNull, Json, ByteString
   } kind;
-  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16, Missing = 32, ShortOverload = 64 };
+  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16, Missing = 32, ShortOverload = 64, External = 128 };
   Id flags;
   Id name, reserved_field;
 };
@@ -70,7 +70,7 @@ struct Arg {
   double fallback;
 };
 struct View {
-  Id version, size, window, count;
+  Id version, size, global, count;
   const Interface* interfaces;
   const Member* members;
   const Slot* slots;
@@ -156,7 +156,8 @@ bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
 bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_t, ServiceReply*) noexcept;
 bool bindings_environment(Session*, const char*, size_t) noexcept;
 bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;
-Session* bindings_open(const std::uint8_t*, std::size_t, View*, char*, std::size_t) noexcept;
+using Wake = void (*)(void*);
+Session* bindings_open(const std::uint8_t*, std::size_t, std::uint64_t, const char*, Wake, void*, View*, char*, std::size_t) noexcept;
 // Validate and record a placeholder. Only a constructor returns a new handle.
 bool bindings_stub(Session*, Id, std::uint64_t, bool, std::uint64_t* handle) noexcept;
 const char* bindings_report(Session*, bool, std::size_t*) noexcept;

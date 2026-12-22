@@ -153,7 +153,12 @@ fn submit(
 ) -> Option<u64> {
     let id = s.allocate_id();
     let t = s.timelines.get_mut(&realm)?;
-    let origin = s.services.loading.origin(realm).unwrap_or("null");
+    let origin = s
+        .services
+        .loading
+        .origin(realm)
+        .or_else(|| s.messages.worker().map(|w| w.origin.as_str()))
+        .unwrap_or("null");
     if request.url.starts_with("blob:") {
         // Acquire while the URL still exists, then queue even local delivery.
         let result = acquire(
@@ -242,6 +247,18 @@ unsafe extern "C" fn bindings_resources(
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let load = &mut s.services.loading;
+        for (ticket, meta, body) in s.messages.outgoing.drain(..) {
+            unsafe {
+                emit(
+                    data,
+                    ticket,
+                    meta.as_ptr(),
+                    meta.len(),
+                    body.as_ptr(),
+                    body.len(),
+                )
+            };
+        }
         for (ticket, meta) in load.outgoing.drain(..) {
             unsafe { emit(data, ticket, meta.as_ptr(), meta.len(), std::ptr::null(), 0) };
         }
@@ -289,7 +306,7 @@ unsafe extern "C" fn bindings_resource_complete(
         } else {
             unsafe { slice::from_raw_parts(body, size) }
         };
-        if load.complete(id, bytes, payload) {
+        if s.messages.complete(id, bytes) || load.complete(id, bytes, payload) {
             return true;
         }
         let Some((_, t)) = s

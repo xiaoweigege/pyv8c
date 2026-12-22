@@ -61,9 +61,31 @@ pub fn event(
     composed: bool,
     custom: bool,
 ) -> Object {
-    Object::new(
+    event_type(
         if custom { "CustomEvent" } else { "Event" },
         custom.then_some("Event"),
+        kind,
+        bubbles,
+        cancelable,
+        composed,
+    )
+}
+
+pub fn message_event(kind: &[u16]) -> Object {
+    event_type("MessageEvent", Some("Event"), kind, false, false, false)
+}
+
+fn event_type(
+    interface: &'static str,
+    base: Option<&'static str>,
+    kind: &[u16],
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+) -> Object {
+    Object::new(
+        interface,
+        base,
         Event {
             progress: None,
             kind: kind.into(),

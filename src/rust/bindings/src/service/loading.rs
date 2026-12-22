@@ -171,6 +171,12 @@ impl Loading {
     pub(crate) fn root(&self, realm: Realm) -> Realm {
         self.documents.get(&realm).map_or(realm, |d| d.root)
     }
+    pub(crate) fn serialized_origin(&self, realm: Realm) -> Option<&str> {
+        self.documents.get(&realm).map(|doc| doc.origin.as_str())
+    }
+    pub(crate) fn referrer(&self, realm: Realm) -> Option<&str> {
+        self.documents.get(&realm).map(|doc| doc.referrer.as_str())
+    }
     pub(crate) fn origin(&self, realm: Realm) -> Option<&str> {
         let doc = self.documents.get(&realm)?;
         Some(if doc.origin == "null" {

@@ -5,6 +5,7 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use crate::overrides::{Entry, Override};
+use crate::owner::Wake;
 pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 unsafe extern "C" {
     pub fn nr_engine_abi() -> u32;
@@ -22,6 +23,10 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         sink: Sink,
         data: *mut c_void,
+        worker_id: u64,
+        worker_url: *const c_char,
+        wake: unsafe extern "C" fn(*mut c_void),
+        wake_data: *mut c_void,
     ) -> i32;
     fn nr_engine_eval(
         page: *mut c_void,
@@ -29,6 +34,7 @@ unsafe extern "C" {
         len: usize,
         filename: *const u8,
         filename_len: usize,
+        stringify: bool,
         sink: Sink,
         data: *mut c_void,
     ) -> i32;
@@ -83,6 +89,7 @@ pub(crate) enum TaskWait {
     #[cfg(feature = "navigation")]
     Loaded,
     Resources,
+    Exit,
     Deadline(Duration),
     Idle,
 }
@@ -98,7 +105,13 @@ pub(crate) enum TaskError {
     Failed(String),
 }
 
-pub struct Session(NonNull<c_void>, Vec<Override>);
+pub struct Session {
+    ptr: NonNull<c_void>,
+    // The DLL unregisters all callbacks during nr_engine_destroy, before
+    // Rust releases the stable storage borrowed by those callbacks.
+    _overrides: Vec<Override>,
+    _wake: Box<Wake>,
+}
 pub struct Interrupt(NonNull<c_void>);
 // The owner unpublishes this under the same mutex before resetting or dropping
 // the session. V8 explicitly permits TerminateExecution from another thread.
@@ -114,7 +127,16 @@ impl Session {
         idl: &[u8],
         environment: Option<&CStr>,
         overrides: Vec<Override>,
+        worker: Option<(u64, &CStr)>,
+        wake: Wake,
     ) -> Result<Self, String> {
+        unsafe extern "C" fn notify(data: *mut c_void) {
+            // The registered endpoint holds the DLL-side lock throughout
+            // this signal. Never acquire an owner lock on this path.
+            unsafe { &*data.cast::<Wake>() }.send();
+        }
+        let wake = Box::new(wake);
+        let (id, url) = worker.map_or((0, std::ptr::null()), |(id, url)| (id, url.as_ptr()));
         let entries: Vec<_> = overrides.iter().map(Override::entry).collect();
         let mut out = std::ptr::null_mut();
         let mut text = String::new();
@@ -128,17 +150,25 @@ impl Session {
                 &mut out,
                 collect,
                 std::ptr::from_mut(&mut text).cast(),
+                id,
+                url,
+                notify,
+                std::ptr::from_ref(wake.as_ref()).cast_mut().cast(),
             )
         };
         if status != 0 {
             return Err(format!("Realm creation failed ({status}): {text}"));
         }
         NonNull::new(out)
-            .map(|handle| Self(handle, overrides))
+            .map(|ptr| Self {
+                ptr,
+                _overrides: overrides,
+                _wake: wake,
+            })
             .ok_or_else(|| "Empty session".into())
     }
     pub fn interrupt(&self) -> Interrupt {
-        Interrupt(self.0)
+        Interrupt(self.ptr)
     }
     pub fn diagnostics(&self, reset: bool) -> Result<String, String> {
         self.call(|p, sink, data| unsafe { nr_engine_diagnostics(p, reset, sink, data) })
@@ -149,9 +179,10 @@ impl Session {
         })
     }
     pub fn task_wait(&self) -> TaskWait {
-        match unsafe { nr_engine_task_wait(self.0.as_ptr()) } {
+        match unsafe { nr_engine_task_wait(self.ptr.as_ptr()) } {
             u64::MAX => TaskWait::Idle,
             n if n == u64::MAX - 1 => TaskWait::Resources,
+            n if n == u64::MAX - 3 => TaskWait::Exit,
             #[cfg(feature = "navigation")]
             n if n == u64::MAX - 2 => TaskWait::Loaded,
             nanos => TaskWait::Deadline(Duration::from_nanos(nanos)),
@@ -184,14 +215,18 @@ impl Session {
         }
         let mut batch = Vec::new();
         let ok = unsafe {
-            nr_engine_resources(self.0.as_ptr(), emit, std::ptr::from_mut(&mut batch).cast())
+            nr_engine_resources(
+                self.ptr.as_ptr(),
+                emit,
+                std::ptr::from_mut(&mut batch).cast(),
+            )
         };
         ok.then_some(batch)
     }
     pub fn resource_complete(&self, ticket: u64, meta: &[u8], body: &[u8]) -> bool {
         unsafe {
             nr_engine_resource_complete(
-                self.0.as_ptr(),
+                self.ptr.as_ptr(),
                 ticket,
                 meta.as_ptr(),
                 meta.len(),
@@ -200,9 +235,23 @@ impl Session {
             )
         }
     }
-    pub fn run_task(&self) -> Result<(), TaskError> {
-        let (status, text) =
-            self.invoke(|p, sink, data| unsafe { nr_engine_task_run(p, sink, data) });
+    pub fn run_task(&self, entry: Option<(&[u8], &str)>) -> Result<(), TaskError> {
+        let (status, text) = self.invoke(|p, sink, data| unsafe {
+            if let Some((source, url)) = entry {
+                nr_engine_eval(
+                    p,
+                    source.as_ptr(),
+                    source.len(),
+                    url.as_ptr(),
+                    url.len(),
+                    false,
+                    sink,
+                    data,
+                )
+            } else {
+                nr_engine_task_run(p, sink, data)
+            }
+        });
         match status {
             0 => Ok(()),
             2 => Err(TaskError::Terminated),
@@ -210,7 +259,7 @@ impl Session {
         }
     }
     pub fn reset(&self) {
-        unsafe { nr_engine_reset(self.0.as_ptr()) }
+        unsafe { nr_engine_reset(self.ptr.as_ptr()) }
     }
     #[cfg(feature = "navigation")]
     pub fn commit(&self, snapshot: &[u8], elapsed: Duration) -> Result<String, String> {
@@ -227,7 +276,7 @@ impl Session {
     }
     #[cfg(feature = "navigation")]
     pub fn cancel_load(&self) {
-        unsafe { nr_engine_cancel_load(self.0.as_ptr()) }
+        unsafe { nr_engine_cancel_load(self.ptr.as_ptr()) }
     }
     pub fn evaluate(&self, source: &str, filename: &str) -> Result<String, String> {
         self.call(|p, sink, data| unsafe {
@@ -237,6 +286,7 @@ impl Session {
                 source.len(),
                 filename.as_ptr(),
                 filename.len(),
+                true,
                 sink,
                 data,
             )
@@ -245,7 +295,7 @@ impl Session {
     fn invoke(&self, run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32) -> (i32, String) {
         let mut text = String::new();
         let status = run(
-            self.0.as_ptr(),
+            self.ptr.as_ptr(),
             collect,
             std::ptr::from_mut(&mut text).cast(),
         );
@@ -265,7 +315,6 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        unsafe { nr_engine_destroy(self.0.as_ptr()) }
-        self.1.clear();
+        unsafe { nr_engine_destroy(self.ptr.as_ptr()) }
     }
 }

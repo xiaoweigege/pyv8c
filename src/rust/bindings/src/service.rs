@@ -11,7 +11,7 @@ use super::{
 };
 use graph::{Graph, Link};
 use pyv8c_web::{
-    Action,
+    Action, Object,
     document::Snapshot,
     environment::Environment,
     exception::{self, DomException},
@@ -28,6 +28,17 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
             | "frameElement",
             Action::Get,
         ) => Some(&[]),
+        ("WorkerGlobalScope", "location" | "navigator" | "performance" | "origin", Action::Get) => {
+            Some(&[])
+        }
+        ("DedicatedWorkerGlobalScope", "name", Action::Get) => Some(&[]),
+        (
+            "WorkerLocation",
+            "origin" | "protocol" | "host" | "hostname" | "port" | "pathname" | "search" | "hash"
+            | "href",
+            Action::Get,
+        )
+        | ("WorkerLocation", "toString", Action::Method) => Some(&[]),
         ("Document", "defaultView", Action::Get)
         | ("HTMLIFrameElement", "contentWindow" | "contentDocument", Action::Get) => Some(&[]),
         ("Performance", "now", Action::Method) | ("Performance", "timeOrigin", Action::Get) => {
@@ -300,7 +311,52 @@ impl Session {
             reply.kind = Kind::Bind;
             return Some(reply);
         }
-        if row.owner == self.plan.window {
+        let worker_global = self.messages.worker().is_some()
+            && (row.owner == self.plan.global
+                || self.plan.classes.get("WorkerGlobalScope") == Some(&row.owner));
+        if worker_global {
+            let (worker_name, worker_origin) = self
+                .messages
+                .worker()
+                .map(|w| (w.name.clone(), w.origin.clone()))?;
+            match (interface, key) {
+                ("WorkerGlobalScope", "location" | "navigator" | "performance") => {
+                    let brand = match key {
+                        "location" => "WorkerLocation",
+                        "navigator" => "WorkerNavigator",
+                        _ => "Performance",
+                    };
+                    let index = row.cache;
+                    let mut out = Output {
+                        kind: Kind::Singleton,
+                        number: index as f64,
+                        ..Default::default()
+                    };
+                    if index != 0 && receiver == 0 {
+                        out.brand = self.class_id(brand)?;
+                        out.handle = if brand == "Performance" {
+                            let clock = self.timelines.get(&window)?.clock;
+                            let id = self.insert(pyv8c_web::events::target_for("Performance"));
+                            self.services.clocks.insert(id, clock);
+                            id
+                        } else if brand == "WorkerNavigator" {
+                            self.insert(pyv8c_web::environment::object(brand)?)
+                        } else {
+                            self.insert(Object::placeholder(brand, false))
+                        };
+                    }
+                    return Some(out);
+                }
+                ("WorkerGlobalScope", "origin") => {
+                    return self.output(Value::Text(worker_origin));
+                }
+                ("DedicatedWorkerGlobalScope", "name") => {
+                    return self.output(Value::Text(worker_name));
+                }
+                _ => {}
+            }
+        }
+        if row.owner == self.plan.global && !worker_global {
             if window == 0 {
                 return None;
             }
@@ -347,8 +403,17 @@ impl Session {
                 }
                 return Some(out);
             }
-        } else if !super::call::bindings_receiver(self, slot, receiver, false) {
+        } else if !worker_global && !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
+        }
+        if interface == "WorkerLocation" {
+            let info = self.messages.worker()?;
+            if key == "origin" {
+                return self.output(Value::Text(info.origin.clone()));
+            }
+            let url = info.url.as_str();
+            let address = pyv8c_web::values::Address::parse(url, None).ok()?;
+            return self.output(Value::Text(String::from_utf16_lossy(&address.read(key)?)));
         }
         if matches!(
             (interface, key),

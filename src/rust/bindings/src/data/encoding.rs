@@ -5,7 +5,7 @@ pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs
     use Input::*;
     const FLAG: Input = Optional(&Boolean, Some("false"));
     Some(match (owner, key, action) {
-        ("Window", "atob" | "btoa", Action::Method) => &[Text],
+        ("Window" | "WorkerGlobalScope", "atob" | "btoa", Action::Method) => &[Text],
         ("TextDecoder", "constructor", Action::Construct) => &[
             Optional(&Text, Some(r#""utf-8""#)),
             Dictionary(
@@ -38,14 +38,14 @@ pub(super) fn execute(
     args: &[Arg<'_>],
 ) -> Option<Return> {
     Some(match (owner, key, args) {
-        ("Window", "atob", [Arg::Text(text)]) => match encoding::atob(text) {
+        ("Window" | "WorkerGlobalScope", "atob", [Arg::Text(text)]) => match encoding::atob(text) {
             Some(s) => Return::Text(s),
             None => Return::Exception(
                 "InvalidCharacterError",
                 "The string is not correctly encoded.",
             ),
         },
-        ("Window", "btoa", [Arg::Text(text)]) => match encoding::btoa(text) {
+        ("Window" | "WorkerGlobalScope", "btoa", [Arg::Text(text)]) => match encoding::btoa(text) {
             Some(s) => Return::Text(s),
             None => Return::Exception(
                 "InvalidCharacterError",

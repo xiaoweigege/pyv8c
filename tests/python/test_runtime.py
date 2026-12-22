@@ -17,6 +17,8 @@ test_navigation = wheel.check_navigation
 test_data_objects = wheel.check_data_objects
 test_dom_events = wheel.check_dom_events
 test_timers = wheel.check_timers
+test_messaging = wheel.check_messaging
+test_stylesheets = wheel.check_stylesheets
 
 
 def test_style_lifetime_after_adoption():

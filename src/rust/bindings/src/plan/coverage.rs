@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ffi::CStr};
 
 /// Counts callable actions separately from non-callable reflection records.
 pub fn coverage(package: &IdlPackage) -> Result<Value> {
-    let plan = link(package)?;
+    let plan = link(package, Realm::Window)?;
     let name = |offset: u32| {
         CStr::from_bytes_until_nul(&plan.strings[offset as usize..])
             .unwrap()
@@ -57,7 +57,17 @@ pub fn coverage(package: &IdlPackage) -> Result<Value> {
                 None,
             )?;
         }
-        for entry in &plan.members[class.first as usize..(class.first + class.count) as usize] {
+        for (offset, entry) in plan.members
+            [class.first as usize..(class.first + class.count) as usize]
+            .iter()
+            .enumerate()
+        {
+            if plan
+                .inherited_instance_members
+                .contains(&(class.first as usize + offset))
+            {
+                continue;
+            }
             let site = match entry.site {
                 s if s == Site::Interface as u32 => "interface",
                 s if s == Site::Prototype as u32 => "prototype",

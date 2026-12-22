@@ -50,6 +50,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
+    session.messages.retire(realm);
     crate::events::retire(session, realm);
     let load = &mut session.services.loading;
     if let Some(mut t) = session.timelines.remove(&realm)
@@ -65,11 +66,14 @@ extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
 #[unsafe(no_mangle)]
 extern "C" fn bindings_task_wait(session: &mut Session, root: u32) -> u64 {
     let load = &mut session.services.loading;
+    if session.messages.closed() {
+        return u64::MAX - 3;
+    }
     if load.take_success(root) {
         return u64::MAX - 2;
     }
     let load = &session.services.loading;
-    if !load.outgoing.is_empty() {
+    if !load.outgoing.is_empty() || !session.messages.outgoing.is_empty() {
         return u64::MAX - 1;
     }
     session
@@ -80,7 +84,11 @@ extern "C" fn bindings_task_wait(session: &mut Session, root: u32) -> u64 {
             if t.resources.outgoing() {
                 return u64::MAX - 1;
             }
-            if !t.reads.is_empty() || t.resources.runnable() || load.runnable(realm) {
+            if !t.reads.is_empty()
+                || t.resources.runnable()
+                || load.runnable(realm)
+                || session.messages.runnable(realm)
+            {
                 return 0;
             }
             t.timers
@@ -108,6 +116,7 @@ struct Task {
     realm: u32,
     resolver: u64,
     load: bool,
+    delivery: bool,
 }
 const _: () = assert!(size_of::<Task>() == 24);
 
@@ -129,6 +138,7 @@ extern "C" fn bindings_begin_task(
             .filter(|(r, t)| {
                 load.root(**r) == realm
                     && (load.runnable(**r)
+                        || session.messages.runnable(**r)
                         || !t.reads.is_empty()
                         || t.resources.runnable()
                         || t.timers.deadline().is_some_and(|at| at <= now)
@@ -141,8 +151,9 @@ extern "C" fn bindings_begin_task(
         };
         session.services.loading.last = realm;
         let start = session.timelines.get(&realm)?.next_source;
-        for offset in 0..5 {
-            let source = (start + offset) % 5;
+        const SOURCES: u8 = 6;
+        for offset in 0..SOURCES {
+            let source = (start + offset) % SOURCES;
             let t = session.timelines.get_mut(&realm)?;
             let mut selected = Task {
                 realm,
@@ -168,6 +179,13 @@ extern "C" fn bindings_begin_task(
                     }
                     (selected.resolver, *output) = crate::data::network::deliver(session, realm)?;
                 }
+                5 => {
+                    let Some(target) = session.messages.next_delivery(realm) else {
+                        continue;
+                    };
+                    selected.delivery = true;
+                    selected.resolver = target;
+                }
                 4 => {
                     if !session.services.loading.runnable(realm) {
                         continue;
@@ -181,7 +199,7 @@ extern "C" fn bindings_begin_task(
                     *output = DataReply::deadline(id);
                 }
             }
-            session.timelines.get_mut(&realm)?.next_source = (source + 1) % 5;
+            session.timelines.get_mut(&realm)?.next_source = (source + 1) % SOURCES;
             return Some(selected);
         }
         Some(Task::default())

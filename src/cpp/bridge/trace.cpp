@@ -107,7 +107,7 @@ struct Preview {
     } else if (v->IsObject()) {
       out.type = TraceValue::Object;
       if (v == state.vm->GetCurrentContext()->Global()) {
-        out.brand = state.view.window;
+        out.brand = state.view.global;
       } else if ((out.object = state.Unwrap(v.As<Object>())) != 0) {
         out.brand = state.wrappers.at(out.object)->brand;
       }

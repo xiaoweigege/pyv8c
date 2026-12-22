@@ -39,6 +39,13 @@ pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<&'stat
 }
 
 impl Tree {
+    pub(super) fn invalidate_base_uri(&mut self, document: NodeId) {
+        if let Some(state) = self.documents.get_mut(&document) {
+            state.base_version = state.base_version.wrapping_add(1);
+            state.base_uri.get_mut().take();
+        }
+    }
+
     pub fn connected(&self, id: NodeId) -> bool {
         self.contains_id(id) && self.root(id) == self.document(id)
     }
@@ -53,6 +60,7 @@ impl Tree {
         if let Some(state) = self.documents.get_mut(&document) {
             state.fallback_base = Some(base);
         }
+        self.invalidate_base_uri(document);
     }
 
     fn fallback_base(&self, document: NodeId) -> &str {
@@ -62,14 +70,24 @@ impl Tree {
 
     pub fn base_uri(&self, id: NodeId) -> String {
         let document = self.document(id);
+        let state = &self.documents[&document];
+        if let Some((version, value)) = state.base_uri.borrow().as_ref()
+            && *version == state.base_version
+        {
+            return value.clone();
+        }
+        let version = state.base_version;
         let fallback = self.fallback_base(document);
-        self.subtree(document)
+        let value = self
+            .subtree(document)
             .map(|n| &self[n])
             .filter(|n| n.name == "base" && n.namespace == HTML)
             .find_map(|n| n.attr("href"))
             .and_then(|href| Url::parse(fallback).ok()?.join(href).ok())
             .filter(|url| !matches!(url.scheme(), "javascript" | "data"))
-            .map_or_else(|| fallback.to_owned(), String::from)
+            .map_or_else(|| fallback.to_owned(), String::from);
+        *state.base_uri.borrow_mut() = Some((version, value.clone()));
+        value
     }
 
     /// Only immediate text children supply classic inline source.
@@ -109,7 +127,7 @@ impl Tree {
                 ("text", Argument::Text(text)) => self.replace_text(id, text),
                 (_, Argument::Text(text)) => self.set_attr(id, attribute, Some(text)),
                 (_, Argument::Bool(enabled)) => {
-                    if key == "async" {
+                    if key == "async" && !enabled {
                         // Setting false matters even when no attribute exists.
                         self[id].force_async = false;
                     }
@@ -149,15 +167,19 @@ impl Tree {
     }
 
     pub(super) fn resource_attr_changed(&mut self, id: NodeId, name: &str) {
-        let node = &self[id];
-        if node.namespace != HTML {
+        let (is_html, is_base, document) = {
+            let node = &self[id];
+            (node.namespace == HTML, node.name == "base", node.document)
+        };
+        if is_html && is_base && name == "href" {
+            self.invalidate_base_uri(document);
+        }
+        if !is_html {
             return;
         }
+        let node = &self[id];
         let change = match (node.name.as_str(), name) {
-            ("script", "async") => {
-                self[id].force_async = false;
-                return;
-            }
+            ("script", "async") => return,
             ("script", "src")
                 if !node.started && node.attr("src").is_some_and(|s| !s.is_empty()) =>
             {
@@ -215,5 +237,39 @@ impl Tree {
         if !changes.is_empty() && self.connected(parent) {
             self.resources.extend(changes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::arena::{Document, LiveNode};
+
+    #[test]
+    fn base_uri_cache_tracks_href_and_tree_changes() {
+        let mut tree = Tree::default();
+        let document = tree.new_document(Document {
+            url: "https://example.test/dir/page".into(),
+            ..Default::default()
+        });
+        let root = tree.allocate(LiveNode::new(document, 1, "html", ""));
+        tree[document].children.push(root);
+        tree[root].parent = Some(document);
+        assert_eq!(tree.base_uri(root), "https://example.test/dir/page");
+
+        let base = tree.allocate(LiveNode::new(document, 1, "base", ""));
+        tree.set_attr(base, "href", Some("/assets/"));
+        tree[root].children.push(base);
+        tree[base].parent = Some(root);
+        tree.changed(root, &[], &[base], None, None);
+        assert_eq!(tree.base_uri(root), "https://example.test/assets/");
+
+        tree.set_attr(base, "href", Some("/other/"));
+        assert_eq!(tree.base_uri(root), "https://example.test/other/");
+
+        tree[root].children.clear();
+        tree[base].parent = None;
+        tree.changed(root, &[base], &[], None, None);
+        assert_eq!(tree.base_uri(root), "https://example.test/dir/page");
     }
 }

@@ -1,4 +1,5 @@
 #include "bridge/data.h"
+#include "bridge/clone.h"
 #include <bit>
 #include <limits>
 
@@ -42,7 +43,8 @@ class Arguments {
  public:
   Arguments(State& state, DataResult& out)
       : state_(state), out_(out), vm_(state.vm), ctx_(vm_->GetCurrentContext()) {}
-  bool Read(std::span<const Parameter> params, const Info& info, LocalVector<Value>& transfer);
+  bool Read(std::span<const Parameter> params, const Info& info);
+  void Graph(Id slot, std::span<const Parameter> params, const Info& info);
   std::vector<DataArg> args;
 
  private:
@@ -245,7 +247,6 @@ bool Arguments::Convert(const P& p, Local<Value> value) {
       return true;
     }
     case P::Callable: return value->IsFunction() || Invalid(vm_, "Expected a function");
-    case P::Serialize: return true;  // The engine consumes the original JS graph.
     case P::Object:
       if (!value->IsObject()) return Invalid(vm_, "Expected an object");
       return Root(value);
@@ -265,7 +266,54 @@ bool Arguments::Buffer(Local<Value> input, DataArg& out) {
   return true;
 }
 
-bool Arguments::Read(std::span<const P> params, const Info& info, LocalVector<Value>& transfer) {
+void Arguments::Graph(Id slot, std::span<const P> params, const Info& info) {
+  roots_ = Array::New(vm_);
+  if (!(params.front().flags & P::External)) {
+    if (params.size() > 1 && !Convert(params[1], info[1])) return;
+  } else {
+    auto alt = Children(params.front());
+    bool positional = false;
+    Local<Value> sequence_method;
+    if (alt.front().kind == P::Text) {
+      // Web IDL dictionary overloads select dictionary for objects; strings
+      // and primitives select the target-origin overload.
+      positional = static_cast<Id>(info.Length()) > 1 &&
+                   !info[1]->IsObject() && !info[1]->IsNull();
+    } else if (alt.front().kind == P::Sequence && info[1]->IsObject()) {
+      // Read Symbol.iterator exactly once: overload selection and conversion
+      // must observe one getter result.
+      Local<Value> method;
+      if (!info[1].As<Object>()->Get(ctx_, Symbol::GetIterator(vm_)).ToLocal(&method)) return;
+      sequence_method = method;
+      positional = !method->IsNullOrUndefined();
+    }
+    if (positional) {
+      for (Id i = 0; i < alt.size(); ++i) {
+        if (alt[i].kind == P::Sequence) {
+          if (i + 1 >= static_cast<Id>(info.Length())) {
+            if (!Convert(alt[i], Undefined(vm_))) return;
+          } else if (i == 0 && !sequence_method.IsEmpty()) {
+            if (!Sequence(alt[i], info[i+1], sequence_method)) return;
+          } else if (info[i+1]->IsObject()) {
+            Local<Value> method;
+            if (!info[i+1].As<Object>()->Get(ctx_, Symbol::GetIterator(vm_)).ToLocal(&method) ||
+                !Sequence(alt[i], info[i+1], method)) return;
+          } else if (!Convert(alt[i], info[i+1])) return;
+        } else if (!Convert(alt[i], info[i+1])) return;
+      }
+    } else if (!Convert(params[1], info[1])) return;
+  }
+  LocalVector<Value> transfer(vm_);
+  transfer.reserve(roots_->Length());
+  for (Id i = 0; i < roots_->Length(); ++i) {
+    Local<Value> item;
+    if (!roots_->Get(ctx_, i).ToLocal(&item)) return;
+    transfer.push_back(item);
+  }
+  Serialize(state_, slot, info, args, transfer);
+}
+
+bool Arguments::Read(std::span<const P> params, const Info& info) {
   for (Id i = 0; i < params.size(); ++i) {
     auto& p = params[i];
     // The root array must live outside the nested HandleScopes of JS iterators.
@@ -274,14 +322,6 @@ bool Arguments::Read(std::span<const P> params, const Info& info, LocalVector<Va
     if (i >= static_cast<Id>(info.Length()) && (p.flags & P::ShortOverload)) {
       Push(DataArg::Missing);
     } else if (!Convert(p, info[i])) return false;
-  }
-  if (!params.empty() && params.front().kind == P::Serialize) {
-    for (Id i = 0; i < roots_->Length(); ++i) {
-      Local<Value> value;
-      if (!roots_->Get(ctx_, i).ToLocal(&value)) return false;
-      transfer.push_back(value);
-    }
-    return true;
   }
   for (auto& arg : args) {
     if (arg.tag != DataArg::Bytes) continue;
@@ -300,12 +340,15 @@ bool Each(Local<Context> ctx, Local<Value> iterable, const Consume& consume) {
          Iterate(ctx, iterable, method, consume);
 }
 
-bool ReadData(State& state, Id slot, const Info& info, DataResult& out, LocalVector<Value>& transfer) {
+bool ReadData(State& state, Id slot, const Info& info, DataResult& out) {
   Arguments inputs(state, out);
   auto& row = state.view.slots[slot];
   auto params = std::span(state.view.parameters + row.first, row.count);
-  if (!inputs.Read(params, info, transfer)) return false;
-  if (!params.empty() && params.front().kind == Parameter::Serialize) return true;
+  if (!params.empty() && params.front().kind == Parameter::Serialize) {
+    inputs.Graph(slot, params, info);
+    return false;  // The graph adapter sets the V8 result or exception directly.
+  }
+  if (!inputs.Read(params, info)) return false;
   auto realm = state.RealmId(state.vm->GetCurrentContext());
   return bindings_data(state.session, slot, realm, state.Unwrap(info.This()), inputs.args.data(),
                        inputs.args.size(), &out) || Invalid(state.vm, "Invalid data arguments");

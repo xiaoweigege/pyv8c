@@ -268,9 +268,9 @@ impl Session {
         url: String,
         document: &Url,
     ) -> Result<FetchResponse> {
-        // The CSSOM currently exposes every installed rule. Restrict every
-        // hop until an origin-unclean sheet can enforce its own access policy.
-        let options = FetchOptions::new(document.as_str(), "same-origin", "same-origin", "follow")?;
+        // Stylesheets load in no-cors mode. Their bytes remain available to
+        // the style engine; origin-clean CSSOM checks happen at the sheet.
+        let options = FetchOptions::stylesheet(document.as_str())?;
         let request = Request {
             url,
             method: "GET".into(),
@@ -372,7 +372,7 @@ impl Session {
                 url = next;
                 continue;
             }
-            if policy.as_ref().is_some_and(FetchOptions::opaque) {
+            if policy.as_ref().is_some_and(FetchOptions::filter_response) {
                 return Ok(FetchResponse::filtered(None));
             }
             let mut remaining = 32usize * 1024 * 1024;

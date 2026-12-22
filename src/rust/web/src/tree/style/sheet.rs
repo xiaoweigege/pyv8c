@@ -13,6 +13,7 @@ struct Contents {
     rules: RefCell<Vec<Rule>>,
     disabled: Cell<bool>,
     href: Option<String>,
+    origin_clean: bool,
 }
 #[derive(Clone)]
 pub struct Rule(Rc<RefCell<cssom::Rule>>);
@@ -43,7 +44,7 @@ impl Rule {
     }
 }
 impl Sheet {
-    fn new(source: &str, href: Option<String>) -> Self {
+    fn new(source: &str, href: Option<String>, origin_clean: bool) -> Self {
         let rules = cssom::sheet(source)
             .into_iter()
             .map(|text| Rule(Rc::new(RefCell::new(text))))
@@ -52,6 +53,7 @@ impl Sheet {
             rules: RefCell::new(rules),
             disabled: Cell::new(false),
             href,
+            origin_clean,
         }))
     }
     pub fn id(&self) -> usize {
@@ -98,6 +100,9 @@ impl Sheet {
     pub fn href(&self) -> Option<String> {
         self.0.href.clone()
     }
+    pub fn origin_clean(&self) -> bool {
+        self.0.origin_clean
+    }
 }
 impl Tree {
     /// Applying a sheet and blocking parser scripts use the same media subset.
@@ -117,8 +122,14 @@ impl Tree {
             return;
         }
         let doc = self.document(node);
+        let origin_clean = url::Url::parse(&url)
+            .ok()
+            .zip(url::Url::parse(&self.documents[&doc].url).ok())
+            .is_some_and(|(sheet, document)| sheet.origin() == document.origin());
         let state = &mut self.documents.get_mut(&doc).unwrap().style;
-        state.sheets.insert(node, Sheet::new(&source, Some(url)));
+        state
+            .sheets
+            .insert(node, Sheet::new(&source, Some(url), origin_clean));
         state.current = None;
     }
     pub fn clear_stylesheet(&mut self, node: NodeId) {
@@ -185,7 +196,7 @@ impl Tree {
         if let Some(sheet) = self.documents[&doc].style.sheets.get(&id) {
             return Some(sheet.clone());
         }
-        let sheet = Sheet::new(&self.text_content(id), None);
+        let sheet = Sheet::new(&self.text_content(id), None, true);
         self.documents
             .get_mut(&doc)?
             .style

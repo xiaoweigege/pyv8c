@@ -8,6 +8,9 @@ struct EngineSession;
 using ResourceSink = void (*)(void*, std::uint64_t, const std::uint8_t*, std::size_t,
                               const std::uint8_t*, std::size_t);
 using Sink = void (*)(void*, const char*, std::size_t);
+// Borrowed until nr_engine_destroy returns. May run on other threads; the
+// callback only wakes the owner and never calls back into the engine.
+using OwnerWake = void (*)(void*);
 using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
 struct OverrideEntry {
   const char *interface_name, *member, *kind, *fixed;
@@ -23,15 +26,18 @@ __declspec(dllexport) std::int32_t nr_engine_shutdown() noexcept;
 __declspec(dllexport) std::int32_t nr_engine_create(const std::uint8_t* idl, std::size_t idl_len,
                                                     const char* environment, const OverrideEntry*,
                                                     std::size_t count, EngineSession** out, Sink sink,
-                                                    void* data) noexcept;
+                                                    void* data, std::uint64_t worker_id,
+                                                    const char* worker_url, OwnerWake wake,
+                                                    void* wake_data) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_validate_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
 // Source and filename are borrowed UTF-8 spans. Empty filenames denote anonymous scripts.
 __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,
                                                   const char* filename, std::size_t filename_len,
-                                                  Sink sink, void* data) noexcept;
+                                                  bool stringify, Sink sink, void* data) noexcept;
 // Owner only. UINT64_MAX means no deadline; UINT64_MAX-1 requests a drain;
-// UINT64_MAX-2 acknowledges a completed top-level load once.
+// UINT64_MAX-2 acknowledges a completed top-level load once; UINT64_MAX-3
+// requests an orderly exit from this owner's task loop.
 // Synchronous spans; empty metadata cancels a ticket. No V8 entry during drain/completion.
 __declspec(dllexport) bool nr_engine_resources(EngineSession*, ResourceSink, void*) noexcept;
 __declspec(dllexport) bool nr_engine_resource_complete(EngineSession*, std::uint64_t, const std::uint8_t*,

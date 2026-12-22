@@ -173,13 +173,17 @@ fn begin(
     }
     let receiver = args.receiver;
     if let Some(name) = key.strip_prefix("on") {
-        return handler(
+        let output = handler(
             session,
             receiver,
             name,
             plan.actions[slot as usize],
             args.present != 0,
         );
+        if name == "message" && args.present != 0 {
+            session.messages.start(receiver);
+        }
+        return output;
     }
     if matches!(owner, "AbortController" | "AbortSignal" | "Request") {
         return signals::operation(session, owner, key, args, values);
@@ -209,7 +213,7 @@ fn begin(
         }
         return Some(Output::new(Kind::Bind, session.insert(object)));
     }
-    if owner == "Window" {
+    if matches!(owner, "Window" | "WorkerGlobalScope") {
         if key == "queueMicrotask" {
             return Some(Output::new(Kind::Enqueue, 0));
         }
@@ -266,6 +270,9 @@ fn begin(
                 } else {
                     Output::default()
                 };
+                if text.iter().copied().eq("message".encode_utf16()) {
+                    session.messages.start(receiver);
+                }
                 out.refresh = session.effects.signals.changed(target, receiver);
                 if args.argument != 0 {
                     session.effects.signals.watch(receiver, args.argument)?;
@@ -310,6 +317,25 @@ fn begin(
         };
         return dispatch(session, receiver, args.argument, Source::Script);
     }
+    if owner == "MessageEvent"
+        && plan.actions[slot as usize] == Action::Get
+        && key != "isTrusted"
+        && let Some(meta) = session.messages.event_meta.get(&receiver)
+    {
+        return Some(match key {
+            "data" => Output {
+                related: 0,
+                ..Output::new(Kind::Detail, 0)
+            },
+            "ports" => Output {
+                related: 1,
+                ..Output::new(Kind::Detail, 0)
+            },
+            "origin" => Output::slice(Kind::Text, &meta.origin),
+            "source" => Output::new(Kind::Reference, meta.source),
+            _ => return None,
+        });
+    }
     let event = session.objects.get_mut(&receiver)?;
     if plan.actions[slot as usize] == Action::Set {
         match key {
@@ -322,7 +348,10 @@ fn begin(
     }
     let state = events::state(event)?;
     Some(match key {
-        "detail" => Output::new(Kind::Detail, 0),
+        "detail" => Output {
+            related: 2,
+            ..Output::new(Kind::Detail, 0)
+        },
         "lengthComputable" => Output::boolean(state.progress.as_ref()?.computable),
         "loaded" => Output::new(Kind::Number, state.progress.as_ref()?.loaded.to_bits()),
         "total" => Output::new(Kind::Number, state.progress.as_ref()?.total.to_bits()),
@@ -363,6 +392,16 @@ fn dispatch(session: &mut Session, receiver: u64, event: u64, source: Source) ->
     )?;
     session.effects.dispatches.insert(event, dispatch);
     Some(Output::new(Kind::Associate, event))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn bindings_begin_external_event(
+    session: &mut Session,
+    target: u64,
+    event: u64,
+    out: *mut Output,
+) -> bool {
+    reply(out, || dispatch(session, target, event, Source::Host))
 }
 
 // The path slice belongs to the active dispatch and remains stable through
@@ -484,9 +523,22 @@ unsafe extern "C" fn bindings_lifecycle(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_global(session: *mut Session) -> u64 {
+unsafe extern "C" fn bindings_global(session: *mut Session, realm: u32) -> u64 {
     catch_unwind(AssertUnwindSafe(|| {
-        unsafe { session.as_mut() }.map_or(0, |session| session.insert(events::target()))
+        let Some(session) = (unsafe { session.as_mut() }) else {
+            return 0;
+        };
+        if !session.timelines.contains_key(&realm) {
+            return 0;
+        }
+        let brand = if session.messages.worker().is_some() {
+            "DedicatedWorkerGlobalScope"
+        } else {
+            "EventTarget"
+        };
+        let handle = session.insert(events::target_for(brand));
+        session.messages.open(realm, handle);
+        handle
     }))
     .unwrap_or(0)
 }

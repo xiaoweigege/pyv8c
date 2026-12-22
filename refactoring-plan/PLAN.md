@@ -16,7 +16,7 @@
 | W6 | 页面网络。基于已有 Rust 网络实现 Headers、Request、Response、Fetch、XHR、AbortController，接入 Blob URL 读取，验收 Promise、取消与迟到响应 | 已完成（常用异步范围） |
 | W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 已完成（经典脚本与常用 iframe） |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 已完成（常用 CSSOM 与布局） |
-| W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 待实施 |
+| W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 已完成（DedicatedWorker 常用范围） |
 | W10 | 其他浏览器能力。按页面缺口拆分 Storage、Canvas、SVG、媒体等，逐项定义范围和对照样例 | 待实施 |
 
 W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于选择器推进，W4 依赖树和调度。W6 复用 W3、W5，W7 再接动态资源。W8 复用 W2 的匹配器，W9 复用 W3、W5、W6。每批可根据 Trace 反映的实际阻塞调整优先级。
@@ -182,7 +182,7 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 ## W7 已完成 · 文档加载、经典脚本和 iframe
 
 - [主文档与子文档](../src/rust/core/src/document.rs)使用同一份 HTML 快照格式。[解析游标](../src/rust/web/src/tree/parser.rs)将节点挂载到脚本或 iframe 的插入点，脚本查询看不到后续节点。DOM 变更通过[树的连接、断开和属性通知](../src/rust/web/src/tree/resources.rs)进入同一准备流程，无需注册 MutationObserver。
-- [Rust 加载控制器](../src/rust/bindings/src/service/loading.rs)持有每份文档的进度和资源票据。[经典脚本](../src/rust/bindings/src/service/loading/scripts.rs)区分解析阻塞、defer、async、动态有序外链与同步内联。嵌套执行恢复外层 currentScript，移动或克隆已执行脚本不会重跑。interactive 后等待 defer，再派发 DOMContentLoaded。外链和子文档解除阻塞后进入 complete、load。
+- [Rust 加载控制器](../src/rust/bindings/src/service/loading.rs)持有每份文档的进度和资源票据。[经典脚本](../src/rust/bindings/src/service/loading/scripts.rs)区分解析阻塞、defer、async、动态有序外链与同步内联。动态脚本的 `async` IDL setter 与内容属性分开维护，内容属性变更不清除 force-async。模块脚本未实现，因此 classic `nomodule` 是本运行时的 fallback 并执行。嵌套执行恢复外层 currentScript，移动或克隆已执行脚本不会重跑。interactive 后等待 defer，再派发 DOMContentLoaded。外链和子文档解除阻塞后进入 complete、load。
 - [iframe](../src/rust/bindings/src/service/loading/frames.rs)插入时同步创建初始空文档，支持 srcdoc 优先、相对地址、HTTP(S)、嵌套窗口、父子引用与数字索引。替换文档复用 WindowProxy，移除后结束子树，重插创建新窗口。跨源读取 contentDocument 返回 null，直接读取子窗口 document 抛 SecurityError。
 - [owner](../src/rust/host-client/src/owner.rs)等待网络时仍可执行宿主操作。导航从提交至顶层 load 回调结束共用原票据和截止时间。取消使旧请求、解析和成功通知失效；仍挂载的文档可以继续执行后来插入的脚本。[V8 适配器](../src/cpp/bridge/realms.cpp)执行 Rust 下发的 Context、引用、脚本、事件动作。移除旧的宿主脚本、ready、事件逐项调用入口；内部 Engine ABI 为 `0x4e520009`，绑定计划 11，公开 Host SDK 保持 16。
 - [覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md#W7-文档加载与子窗口)：两版 IDL 分别新增 26 个 Rust 服务动作、14 个事件动作。已有全局引用路由的行为修正不重复计数。
@@ -213,10 +213,10 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 
 - [声明与级联](../src/rust/web/src/tree/style/cascade.rs)：优先级、源码顺序、important、继承、自定义属性、var 回退及循环、calc、相对单位和常用盒简写。节点保留有序行内声明，直接设置属性会重新解析，逐项写入通过统一 DOM 入口反射并通知 MutationObserver。规则编辑与 style 元素文本独立；替换文本会解除旧表的关联。
 - [样式与几何](../src/rust/web/src/tree/style.rs)：Document 持有按带代次 NodeId 索引的解析规则、计算样式和几何结果。DOM、表单或样式变化使该文档失效，下次读取时共同计算。子文档使用 iframe 的内容盒。`getComputedStyle()` 为实时只读视图，`getBoundingClientRect()` 和 `getClientRects()` 为快照，节点移动、收养与文档退役不复用过期结果。
-- [外链](../src/rust/bindings/src/service/loading/stylesheets.rs)：复用 W7 的文档请求、票据、脚本资格和加载屏障。支持同源 HTTP(S) 样式、逐跳检查、动态加载、移除与迟到丢弃。匹配的解析器样式表阻塞后续普通和 defer 脚本。
+- [外链](../src/rust/bindings/src/service/loading/stylesheets.rs)：复用 W7 的文档请求、票据、脚本资格和加载屏障。支持同源及跨源 HTTP(S) 样式、逐跳检查、动态加载、移除与迟到丢弃；跨源 CSS 可应用，但未授权的 `cssRules` / `rules` 读取抛 `SecurityError`。匹配的解析器样式表阻塞后续普通和 defer 脚本。
 - [绑定](../src/rust/bindings/src/service/style.rs)：Rust 在链接阶段确定执行域，内部 Binding Plan 12 补齐通用动态属性读写、字符串索引和参数子类型校验。C++ 不识别 CSS 名称。两套 IDL 各有 [73 个动作](../docs/WEB-API-BRIDGE-COVERAGE.md#W8-样式和布局)从占位转为 Rust 服务。默认边框简写按 DomRules 区分 Chrome 145 与 154 的序列化。
 
-**范围。** [实现边界](../docs/ARCHITECTURE.md#样式和布局)：常用 CSS 属性、light DOM、基本媒体类型与二维变换。文本度量近似，未覆盖完整行内排版、字体塑形、伪元素、通用 at-rule、跨源或构造样式表、像素绘制。Grid 只支持有界显式轨道，release 盒树按 96 层保护 owner 栈。
+**范围。** [实现边界](../docs/ARCHITECTURE.md#样式和布局)：常用 CSS 属性、light DOM、基本媒体类型与二维变换。文本度量近似，未覆盖完整行内排版、字体塑形、伪元素、通用 at-rule、构造样式表、完整跨源 CSSOM 授权或像素绘制。跨源 CSS 可应用，未授权的规则读取会被拒绝。Grid 只支持有界显式轨道，release 盒树按 96 层保护 owner 栈。
 
 ### W8 验收
 
@@ -236,6 +236,21 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 **待定位。** 该导航页面不读取布局。吞吐分别下降 1.60% 和 6.15%，每页 CPU 分别增加 3.88% 和 4.05%。3.15t 交换顺序后仍有回退，P95 上升 8.54%。应在相同负载下拆分 Context 安装、DOM 挂载与资源调度成本，不能直接归因于 Taffy。
 
 另测 200 个子元素的布局，脚本每次同时核验 `offsetWidth` 和保留的计算样式 `width`。五轮中位数：3.15 / 3.15t 缓存命中（每轮 10,000 次）为 2.07 / 2.09 µs；每次切换祖先 class、自定义属性变化后重算（每轮 24 次）为 7.39 / 7.45 ms。当前按整个文档重算，尚无子树增量失效。以上均为本机结果，未修改基线。
+
+## W9 已完成 · DedicatedWorker 与跨 Realm 消息
+
+- **Rust ownership。** [Message broker](../src/rust/bindings/src/messaging.rs) 只跨 owner 搬运结构化数据、transfer endpoint 和唤醒通知。DedicatedWorker 使用独立 owner、Isolate 和 Session；父页与 Worker 的消息都排入目标 owner 的任务队列。MessageChannel / MessagePort 在 Rust 保存 endpoint 身份、排队状态、transfer、start、close 与资源回收。
+- **启动与生命周期。** Worker 入口请求复用 Profile 网络与 Cookie 配置，创建者文档代次取消迟到结果；classic HTTP(S)、Blob、data URL 和 Worker 全局 postMessage 已连通。terminate、close、owner 退役清理运行线程。模块 Worker、SharedWorker、ServiceWorker 与 importScripts 尚未实现。
+- **克隆与事件。** `postMessage` 与 structuredClone 共用 ArrayBuffer、typed view、原生对象和 MessagePort 的校验与传输。消息事件由 Rust EventTarget 安排，消息和 Worker error 为 trusted；Worker 的 `MessageEvent.source` 为 null，符合 145 / 154 本机 Chrome 对照。跨 owner 的 WindowProxy source 尚未覆盖。
+- **失败清理。** 出队后若接收对象准备失败，会撤销未发布的对象句柄并丢弃转移 endpoint。MessagePort 两次有序投递与 endpoint discard 有回归；普通 Worker 加载失败产生 `Event` 而不是 `ErrorEvent`，这是 Chrome 实测到的行为。
+
+### W9 验收与审查
+
+- 通过定向 Worker / MessagePort 测试：transfer 后旧包装器保持无操作状态、消息顺序与 trusted 标志、Worker 双向 source、凭据 omit/same-origin、Worker 失败事件及 Cookie。分离跨源 CSS 样式表由 W8 审查补入回归。
+- Chrome 145.0.7632.162 与 154.0.8030.0 的离线探针确认：DedicatedWorker 发给创建页面的 `MessageEvent.source` 为 null；Worker 收到 Window 消息时 `event.source` 也为 null；Worker 脚本加载失败的 error 事件不是 `ErrorEvent`；跨源 CSS 可应用且 `cssRules` 抛 SecurityError。
+- W9 相对 W8 在 145 / 154 Window 计划中各有 27 个动作转入 Rust 路由（17 个 `rust_effect`、10 个 `rust_data`）。两版 `tools.idl.audit` 均通过；审计保留实例模板中的继承副本，同时按声明接口统计动作，不重复计数祖先 slot。
+- 增量 C++ / Rust 构建及原生 CTest 3/3 通过；bindings 定向计划测试通过，`pyv8c-web` 10/10 通过。新 wheel 的完整 Python 测试在 3.15 和 3.15t 均通过，Chrome 145 / 154 × 3.15 / 3.15t 四组完整对照均通过。
+- W8 审查确认分离节点 `getComputedStyle()` 在 Chrome 145 / 154 与当前实现均返回空字符串，原先报告的“缺计算样式”不构成缺陷。Release 盒树 96 层上限仍可能截断更深后代几何；本轮没有提高递归上限。W8 样式和布局热点需用独立 CSS 基准测量，导航基准不读取几何，不能作为布局性能结论。基址 URL 增加文档级版本缓存，仅在 `<base href>` 或包含 base 的结构变更时失效，避免资源解析对静态 DOM 重复扫描。
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

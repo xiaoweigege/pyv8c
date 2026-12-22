@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import json
 import sys
 import tempfile
 import threading
@@ -518,6 +519,166 @@ def check_timers():
         assert len(calls) == before + 2
 
 
+def check_messaging():
+    completed = threading.Event()
+    calls = 0
+
+    with Browser() as browser:
+        profile = browser.new_profile()
+
+        @profile.web_api_overrides.getter("Document", "title")
+        def notify():
+            nonlocal calls
+            calls += 1
+            completed.set()
+            return ""
+
+        page = profile.new_page()
+        result = page.evaluate("""
+            const channel = new MessageChannel(), received = globalThis.received = [];
+            globalThis.messageTrusted = [];
+            const old = channel.port2;
+            const moved = structuredClone(old, {transfer:[old]});
+            let oldUsable = true;
+            try { old.start(); old.postMessage('detached'); old.close(); }
+            catch (_) { oldUsable = false; }
+            channel.port1.onmessage = event => {
+                received.push(event.data);
+                messageTrusted.push(event.isTrusted);
+                if (received.length === 2) document.title;
+            };
+            moved.postMessage(1); moved.postMessage(2);
+            JSON.stringify({oldUsable, brand: old instanceof MessagePort, received});
+        """)
+        assert completed.wait(3), "MessagePort messages did not wake the owner"
+        # Read the synchronous result via a global since evaluate itself returns
+        # only once the script's microtask checkpoint has completed.
+        snapshot = json.loads(result)
+        assert snapshot["oldUsable"] and snapshot["brand"]
+        assert json.loads(page.evaluate("JSON.stringify(received)")) == [1, 2]
+        trusted = json.loads(page.evaluate("JSON.stringify(messageTrusted)"))
+        assert trusted == [True, True], trusted
+        assert calls == 1
+
+        if not hasattr(_pyv8c, "Network"):
+            return
+
+        requests = []
+
+        def load(request):
+            requests.append((request.url, dict(request.headers).get("cookie")))
+            if request.url.endswith("/worker.js"):
+                return Response(
+                    200,
+                    b"onmessage=e=>postMessage({value:e.data,origin:e.origin,sourceIsNull:e.source===null})",
+                    (("content-type", b"text/javascript"),),
+                )
+            if request.url.endswith("/missing.js"):
+                return Response(
+                    404,
+                    b"",
+                    (("content-type", b"text/javascript"),),
+                )
+            return Response(
+                200,
+                b"<title>messaging</title>",
+                (("set-cookie", b"sid=present; Path=/"),),
+            )
+
+        # Use a fresh Profile so the loader observes both worker script requests.
+        profile.close()
+        profile = browser.new_profile(loader=load)
+
+        @profile.web_api_overrides.getter("Document", "title")
+        def notify_worker():
+            completed.set()
+            return ""
+
+        page = profile.new_page()
+        page.goto("https://fixture.invalid/start")
+        for credentials in ("omit", "same-origin"):
+            completed.clear()
+            page.evaluate(
+                """
+                {
+                const worker = new Worker('/worker.js', {credentials:arguments[0]});
+                worker.onmessage = event => {
+                    globalThis.workerResult = [event.origin, event.data.origin,
+                        event.data.value, event.source === worker, event.source === null, event.isTrusted,
+                        event.data.sourceIsNull];
+                    document.title;
+                };
+                worker.onerror = event => {
+                    globalThis.workerError = [event.type, event.isTrusted];
+                    document.title;
+                };
+                worker.postMessage('ping');
+                }
+                """.replace("arguments[0]", json.dumps(credentials))
+            )
+            woke = completed.wait(3)
+            observed = page.evaluate("JSON.stringify([typeof workerResult, typeof workerError])")
+            assert woke, f"Worker message did not wake the owner: {requests}, {observed}"
+            assert json.loads(page.evaluate("JSON.stringify(workerResult)")) == [
+                "https://fixture.invalid",
+                "https://fixture.invalid",
+                "ping",
+                False,
+                True,
+                True,
+                True,
+            ]
+
+        completed.clear()
+        page.evaluate("""
+            const failed = new Worker('/missing.js');
+            failed.onerror = event => {
+                globalThis.workerFailure = [event.type, event.isTrusted, event.target === failed,
+                    event instanceof Event, event instanceof ErrorEvent];
+                document.title;
+            };
+        """)
+        assert completed.wait(3), "Worker error did not wake the owner"
+        assert json.loads(page.evaluate("JSON.stringify(workerFailure)")) == [
+            "error", True, True, True, False
+        ]
+        worker_requests = [item for item in requests if item[0].endswith("/worker.js")]
+        assert len(worker_requests) == 2, worker_requests
+        assert worker_requests[0][1] is None, worker_requests
+        assert worker_requests[1][1] == "sid=present", worker_requests
+
+
+def check_stylesheets():
+    requests = []
+
+    def load(request):
+        requests.append(request.url)
+        if request.url.endswith('/cross.css'):
+            return Response(
+                200,
+                b'#target { color: rgb(12, 34, 56); }',
+                (("content-type", b"text/css"),),
+            )
+        return Response(
+            200,
+            b"<!doctype html><link rel='stylesheet' href='https://cdn.fixture.invalid/cross.css'>"
+            b"<div id='target'>styled</div>",
+            (("content-type", b"text/html"),),
+        )
+
+    with Browser() as browser:
+        page = browser.new_profile(loader=load).new_page()
+        page.goto("https://fixture.invalid/page")
+        result = json.loads(page.evaluate("""JSON.stringify((() => {
+            const link = document.querySelector('link');
+            let rules;
+            try { rules = link.sheet.cssRules.length; } catch (error) { rules = error.name; }
+            return [getComputedStyle(document.getElementById('target')).color, rules];
+        })())"""))
+        assert result == ["rgb(12, 34, 56)", "SecurityError"], (result, requests)
+        assert "https://cdn.fixture.invalid/cross.css" in requests, requests
+
+
 def check_navigation():
     started = threading.Event()
     redirect = threading.Event()
@@ -559,6 +720,8 @@ def check_navigation():
                     ({toString(){trace.push('coerced')}})
                 </script><script src="/external.js" defer></script>
                 <script>trace.push('inline')</script>"""
+            elif self.path == "/fallback":
+                body = b"<script nomodule>document.title = 'classic fallback'</script>"
             elif self.path == "/external.js":
                 body = b"trace.push('defer')"
             else:
@@ -566,7 +729,8 @@ def check_navigation():
                 return
             self.send_response(200)
             self.send_header(
-                "Content-Type", "text/html" if self.path == "/page" else "text/javascript"
+                "Content-Type",
+                "text/html" if self.path in ("/page", "/fallback") else "text/javascript"
             )
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -586,6 +750,16 @@ def check_navigation():
                     return True
 
                 page = profile.new_page()
+                assert json.loads(page.evaluate("""JSON.stringify((() => {
+                    const attribute = document.createElement('script');
+                    attribute.setAttribute('async', '');
+                    attribute.removeAttribute('async');
+                    const property = document.createElement('script');
+                    property.async = false;
+                    property.setAttribute('async', '');
+                    property.removeAttribute('async');
+                    return [attribute.async, property.async];
+                })())""")) == [True, False]
                 assert (
                     page.evaluate("""(() => {
                   const node = document.createElement('p'), live = document.body.children;
@@ -624,6 +798,8 @@ def check_navigation():
                     ("/page", "seen=1", "fr"),
                     ("/external.js", "seen=1", "fr"),
                 ], requests
+                assert page.goto(base + "/fallback") == base + "/fallback"
+                assert page.evaluate("document.title") == "classic fallback"
                 isolated = browser.new_profile().new_page()
                 isolated.goto(base + "/page")
                 assert isolated.evaluate("document.cookie") == ""
@@ -719,7 +895,9 @@ if __name__ == "__main__":
         check_callbacks()
         check_requests()
         check_navigation()
+        check_stylesheets()
         check_dom_events()
         check_timers()
+    check_messaging()
     asyncio.run(check_async())
     print(sys.version, "GIL", sys._is_gil_enabled(), "OK")

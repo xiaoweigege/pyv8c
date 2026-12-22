@@ -9,8 +9,9 @@
 #include <vector>
 
 namespace pyv8c {
-Bindings::Bindings(Engine& engine, std::span<const uint8_t> idl)
-    : state_(std::make_unique<bridge::State>(engine.isolate(), idl)) {}
+Bindings::Bindings(Engine& engine, std::span<const uint8_t> idl, std::uint64_t worker_id,
+                   const char* worker_url, Wake wake, void* wake_data)
+    : state_(std::make_unique<bridge::State>(engine.isolate(), idl, worker_id, worker_url, wake, wake_data)) {}
 std::string_view Bindings::Diagnostics(bool reset) {
   size_t size = 0;
   auto* bytes = bindings_report(state_->session, reset, &size);
@@ -23,7 +24,7 @@ Realm::Installer Bindings::installer(std::uint64_t elapsed_ns) {
   return [this, elapsed_ns](v8::Isolate* vm, v8::MicrotaskQueue* queue) {
     if (vm != state_->vm) throw std::logic_error("binding plan belongs to another isolate");
     const auto id = bridge::bindings_open_timeline(state_->session, elapsed_ns);
-    if (!id) throw std::runtime_error("Failed to create Window timeline");
+    if (!id) throw std::runtime_error("Failed to create Realm timeline");
     try {
       const auto ctx = state_->Install(queue, id);
       if (ctx.IsEmpty()) throw std::runtime_error("Realm installation failed");
@@ -74,11 +75,13 @@ void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
   ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
 }
 
-State::State(v8::Isolate* isolate, std::span<const uint8_t> idl) : vm(isolate) {
+State::State(v8::Isolate* isolate, std::span<const uint8_t> idl, std::uint64_t worker_id,
+             const char* worker_url, Bindings::Wake wake, void* wake_data) : vm(isolate) {
   char error[1024]{};
-  session = bindings_open(idl.data(), idl.size(), &view, error, sizeof(error));
+  session = bindings_open(idl.data(), idl.size(), worker_id, worker_url, wake, wake_data,
+                          &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
-  if (view.version != 12 || view.size != sizeof(View) || view.window >= view.count) {
+  if (view.version != 13 || view.size != sizeof(View) || view.global >= view.count) {
     bindings_close(session);
     throw std::runtime_error("Invalid IDL plan ABI");
   }

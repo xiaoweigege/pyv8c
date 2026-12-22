@@ -3,7 +3,7 @@ use super::{Blob, DomException, Object, Session, publish};
 use crate::collections::Slice;
 use std::ffi::c_void;
 
-pub(super) enum Return {
+pub(crate) enum Return {
     Undefined,
     Null,
     Boolean(bool),
@@ -11,6 +11,7 @@ pub(super) enum Return {
     Text(Vec<u16>),
     Strings(Vec<String>),
     Bind(Object),
+    Bound(u64),
     Object(u64),
     SameObject(u64),
     TypeError(&'static str),
@@ -190,6 +191,11 @@ impl Return {
                 out = DataReply::payload(Kind::Encoded, Storage::Bytes(bytes));
                 out.number = read as f64;
                 Kind::Encoded
+            }
+            Self::Bound(id) => {
+                out.handle = id;
+                out.related = 1;
+                Kind::Bind
             }
             Self::Bind(value) => {
                 out.handle = session.insert(value);

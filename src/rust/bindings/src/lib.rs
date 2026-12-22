@@ -4,6 +4,7 @@ mod collections;
 mod data;
 mod environment;
 mod events;
+mod messaging;
 mod overrides;
 mod plan;
 mod service;
@@ -28,7 +29,7 @@ struct Interface {
     named: plan::PropertyPolicy,
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Member {
     name: u32,
     site: u32,
@@ -78,13 +79,14 @@ struct Plan {
     static_slots: std::collections::HashSet<u32>,
     interfaces: Vec<Interface>,
     members: Vec<Member>,
+    inherited_instance_members: std::collections::HashSet<usize>,
     strings: Vec<u8>,
     slots: Vec<Slot>,
     args: Vec<Arg>,
     parameters: Vec<plan::Parameter>,
     functions: Vec<Option<pyv8c_web::Capability>>,
     domains: Vec<Option<Domain>>,
-    window: u32,
+    global: u32,
 }
 pub use plan::coverage::coverage;
 

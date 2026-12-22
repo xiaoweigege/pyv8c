@@ -1,6 +1,8 @@
-//! One page owner. The active interrupt is published and retired under the
+//! One page or dedicated worker owner. The active interrupt is published and retired under the
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
 mod resources;
+#[cfg(feature = "navigation")]
+mod worker;
 
 #[cfg(feature = "navigation")]
 use crate::navigation::Load;
@@ -33,7 +35,26 @@ pub enum Error {
 }
 type Reply = Result<String, Error>;
 type Shared = Arc<Mutex<State>>;
+// A wake from another Isolate never owns the channel. Removing pending on
+// shutdown still disconnects an idle receiver even with live endpoints.
+pub(crate) struct Wake(std::sync::Weak<mpsc::Sender<Message>>);
+impl Wake {
+    pub(crate) fn send(&self) {
+        if let Some(sender) = self.0.upgrade() {
+            let _ = sender.send(Message::Wake);
+        }
+    }
+}
+#[derive(Clone)]
+struct Settings {
+    clock: Clock,
+    idl: Arc<[u8]>,
+    environment: Option<CString>,
+    network: Option<Network>,
+}
+
 enum Message {
+    Wake,
     Job(Job),
     #[cfg(feature = "navigation")]
     Resource(resources::Delivery),
@@ -83,9 +104,14 @@ impl RequestTicket {
         }
     }
 }
+#[cfg(feature = "navigation")]
+pub(super) struct WorkerOwner {
+    pub owner: Shared,
+    pub thread: JoinHandle<()>,
+}
 #[derive(Default)]
 pub(crate) struct State {
-    pending: Option<mpsc::Sender<Message>>,
+    pending: Option<Arc<mpsc::Sender<Message>>>,
     active: Option<(u64, Interrupt)>,
     next: u64,
     jobs: HashMap<u64, Waiting>,
@@ -99,9 +125,23 @@ pub(crate) struct State {
     #[cfg(feature = "navigation")]
     generation: u64,
     #[cfg(feature = "navigation")]
-    resources: HashMap<u64, Cancel>,
+    resources: HashMap<u64, resources::Ticket>,
+    #[cfg(feature = "navigation")]
+    workers: HashMap<u64, WorkerOwner>,
 }
 impl State {
+    fn channel() -> (Shared, mpsc::Receiver<Message>, Wake) {
+        let (sender, receive) = mpsc::channel();
+        let pending = Arc::new(sender);
+        let wake = Wake(Arc::downgrade(&pending));
+        let state = Arc::new(Mutex::new(Self {
+            pending: Some(pending),
+            #[cfg(feature = "navigation")]
+            generation: 1,
+            ..Self::default()
+        }));
+        (state, receive, wake)
+    }
     #[cfg(feature = "navigation")]
     fn committed(shared: &Shared, load: Option<Load>) -> u64 {
         // Only a successful engine commit retires the previous document.
@@ -239,13 +279,20 @@ impl State {
         }
         let jobs = std::mem::take(&mut state.jobs);
         #[cfg(feature = "navigation")]
-        let requests = {
-            state.retire_resources();
-            std::mem::take(&mut state.requests)
+        let (requests, resources) = {
+            let requests = std::mem::take(&mut state.requests);
+            let resources = std::mem::take(&mut state.resources)
+                .into_values()
+                .collect::<Vec<_>>();
+            (requests, resources)
         };
         drop(state);
         #[cfg(feature = "navigation")]
         RequestTicket::retire(requests, Error::Closed);
+        #[cfg(feature = "navigation")]
+        for resource in resources {
+            resource.cancel();
+        }
         for waiting in jobs.into_values() {
             waiting.slot.complete(Err(Error::Closed));
         }
@@ -258,12 +305,42 @@ fn next_job(
     receive: &mpsc::Receiver<Message>,
     session: &Session,
     shared: &Shared,
-    clock: &Clock,
-    network: Option<&Network>,
+    settings: &Settings,
+) -> Option<Job> {
+    loop {
+        match next_message(receive, session, shared, settings)? {
+            Message::Wake => continue,
+            Message::Job(job) => return Some(job),
+            #[cfg(feature = "navigation")]
+            Message::CancelLoad(id) => {
+                let mut state = shared.lock().unwrap();
+                if state.loading.as_ref().is_some_and(|load| load.id == id) {
+                    state.loading = None;
+                    drop(state);
+                    session.cancel_load();
+                }
+            }
+            #[cfg(feature = "navigation")]
+            Message::Resource(delivery) => {
+                if !delivery.finish(session, shared) {
+                    State::stop(shared);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn next_message(
+    receive: &mpsc::Receiver<Message>,
+    session: &Session,
+    shared: &Shared,
+    settings: &Settings,
 ) -> Option<Message> {
     let mut ran_task = false;
     loop {
         let delay = match session.task_wait() {
+            TaskWait::Exit => return None,
             TaskWait::Idle => return receive.recv().ok(),
             #[cfg(feature = "navigation")]
             TaskWait::Loaded => {
@@ -271,7 +348,7 @@ fn next_job(
                 continue;
             }
             TaskWait::Resources => {
-                if !resources::drain(session, shared, network) {
+                if !resources::drain(session, shared, settings) {
                     State::stop(shared);
                     return None;
                 }
@@ -295,7 +372,7 @@ fn next_job(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !run_task(session, shared, clock) {
+        if !run_task(session, shared, &settings.clock, None) {
             State::stop(shared);
             return None;
         }
@@ -303,7 +380,12 @@ fn next_job(
     }
 }
 
-fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
+fn run_task(
+    session: &Session,
+    shared: &Shared,
+    clock: &Clock,
+    entry: Option<(&[u8], &str)>,
+) -> bool {
     let mut state = shared.lock().unwrap();
     #[cfg(feature = "navigation")]
     let loading = state.loading.as_ref().map(|load| (load.id, load.deadline));
@@ -333,7 +415,7 @@ fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
     };
     state.active = Some((id, session.interrupt()));
     drop(state);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_task()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_task(entry)));
     let closed = {
         let mut state = shared.lock().unwrap();
         state.active = None;
@@ -359,7 +441,7 @@ fn run_task(session: &Session, shared: &Shared, clock: &Clock) -> bool {
         Err(_) => return false,
     };
     let _ = writeln!(std::io::stderr().lock(), "pyv8c task: {message}");
-    !closed
+    !closed && entry.is_none()
 }
 
 // Declared before the engine session: drop order ensures the signal follows
@@ -393,23 +475,30 @@ impl Owner {
         #[cfg(feature = "navigation")]
         let profile = network.clone().ok_or("Missing Profile network")?;
         let clock = Clock::get()?;
-        let task_clock = clock.clone();
+        let settings = Settings {
+            clock: clock.clone(),
+            idl,
+            environment,
+            network: network.clone(),
+        };
         let stopped = Slot::new();
         let signal = stopped.clone();
-        let (send, receive) = mpsc::channel::<Message>();
-        let state = Arc::new(Mutex::new(State {
-            pending: Some(send),
-            #[cfg(feature = "navigation")]
-            generation: 1,
-            ..State::default()
-        }));
+        let (state, receive, wake) = State::channel();
         let shared = Arc::clone(&state);
         let (ready, result) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("pyv8c-page".into())
             .spawn(move || {
                 let _done = Finished(signal);
-                let session = match Session::open(&idl, environment.as_deref(), overrides) {
+                #[cfg(feature = "navigation")]
+                let _children = worker::Children(&shared);
+                let session = match Session::open(
+                    &settings.idl,
+                    settings.environment.as_deref(),
+                    overrides,
+                    None,
+                    wake,
+                ) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -433,30 +522,7 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(message) =
-                    next_job(&receive, &session, &shared, &task_clock, network.as_ref())
-                {
-                    let job = match message {
-                        Message::Job(job) => job,
-                        #[cfg(feature = "navigation")]
-                        Message::CancelLoad(id) => {
-                            let mut state = shared.lock().unwrap();
-                            if state.loading.as_ref().is_some_and(|load| load.id == id) {
-                                state.loading = None;
-                                drop(state);
-                                session.cancel_load();
-                            }
-                            continue;
-                        }
-                        #[cfg(feature = "navigation")]
-                        Message::Resource(delivery) => {
-                            if !delivery.finish(&session, &shared) {
-                                State::stop(&shared);
-                                break;
-                            }
-                            continue;
-                        }
-                    };
+                while let Some(job) = next_job(&receive, &session, &shared, &settings) {
                     let trace_waiter = {
                         let mut state = shared.lock().unwrap();
                         if state.pending.is_none() {

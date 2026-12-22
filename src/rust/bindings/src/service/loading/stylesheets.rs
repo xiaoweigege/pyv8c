@@ -101,10 +101,7 @@ impl Session {
         doc.stylesheets.pending.insert(node, (id, blocking));
         let Some(url) = resolve(href, Some(&tree.base_uri(node)))
             .ok()
-            .filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.origin().ascii_serialization() == doc.origin
-            })
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
         else {
             doc.stylesheets.complete(node, None);
             return;

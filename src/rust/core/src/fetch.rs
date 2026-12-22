@@ -40,6 +40,7 @@ pub struct FetchOptions {
     redirect: Redirect,
     crossed: bool,
     tainted: bool,
+    filter_opaque: bool,
 }
 
 impl FetchOptions {
@@ -85,7 +86,15 @@ impl FetchOptions {
             redirect,
             crossed: false,
             tainted: false,
+            filter_opaque: true,
         })
+    }
+
+    pub(crate) fn stylesheet(document: &str) -> Result<Self> {
+        let mut options = Self::new(document, "no-cors", "same-origin", "follow")?;
+        // CSS is opaque to script but the style engine must consume its bytes.
+        options.filter_opaque = false;
+        Ok(options)
     }
 
     fn origin(&self) -> String {
@@ -111,6 +120,9 @@ impl FetchOptions {
     }
     pub(crate) fn opaque(&self) -> bool {
         self.crossed && self.mode == Mode::NoCors
+    }
+    pub(crate) fn filter_response(&self) -> bool {
+        self.filter_opaque && self.opaque()
     }
     pub(crate) fn redirect(&mut self, current: &Url, next: &Url) -> Result<bool> {
         match self.redirect {

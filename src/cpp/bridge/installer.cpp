@@ -57,7 +57,7 @@ struct Installation {
     auto instance = fn->InstanceTemplate();
     // Wrapper identity and V8-visible reachability edges respectively.
     instance->SetInternalFieldCount(2);
-    if (i == view.window) State::Protect(instance);
+    if (i == view.global && std::string_view(view.strings + row.name) == "Window") State::Protect(instance);
     if (row.indexed || (state.trace_probes && state.trace_probes[i]))
       state.AttachProperties(instance, i);
     for (const auto& m : state.Members(row)) {
@@ -212,7 +212,7 @@ struct Installation {
           templates.back().Reset(vm, MakeTemplate(i));
       }
     }
-    ctx = Context::New(vm, nullptr, templates[view.window].Get(vm)->InstanceTemplate(), proxy, {}, queue);
+    ctx = Context::New(vm, nullptr, templates[view.global].Get(vm)->InstanceTemplate(), proxy, {}, queue);
     if (ctx.IsEmpty()) return {};
     Context::Scope scope(ctx);
     // State and templates survive navigation. These identifiers belong to the Context.

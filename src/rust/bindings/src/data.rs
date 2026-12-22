@@ -12,7 +12,8 @@ pub(crate) mod xhr;
 use crate::call::Session;
 use crate::reply;
 use pyv8c_web::{Action, Object, binary::Blob, exception::DomException};
-use result::{DataReply, Return};
+use result::DataReply;
+pub(crate) use result::Return;
 use std::{ffi::c_void, slice};
 
 // Trusted signatures describe domain inputs, not V8 argument positions.
@@ -46,6 +47,7 @@ pub(crate) enum Input {
     WriteBack(&'static str, [&'static str; 2]),
     Callable,
     Serialize,
+    Publish(Inputs),
     Object,
     AnyNull,
 }
@@ -58,6 +60,9 @@ pub(crate) enum Domain {
     Url,
     Binary,
     Clone,
+    Publish,
+    Worker,
+    Messaging,
     Xhr,
     Http,
     Encoding,
@@ -65,17 +70,59 @@ pub(crate) enum Domain {
 
 pub(crate) fn link(owner: &str, key: &str, action: Action) -> Option<(Domain, Inputs)> {
     use Input::*;
-    if owner == "Window" && key == "structuredClone" && action == Action::Method {
+    if action == Action::Method
+        && let Some(signature) = transfer::signature(owner, key)
+    {
+        return Some(signature);
+    }
+    if owner == "Worker" && action == Action::Construct {
         return Some((
-            Domain::Clone,
+            Domain::Worker,
             &[
-                Serialize,
+                Union(&[Text, Native("TrustedScriptURL")]),
                 Dictionary(
-                    "StructuredSerializeOptions",
-                    &[("transfer", Optional(&Sequence(&Object), Some("[]")))],
+                    "WorkerOptions",
+                    &[
+                        (
+                            "credentials",
+                            Optional(
+                                &Enum("RequestCredentials", &["omit", "same-origin", "include"]),
+                                Some(r#""same-origin""#),
+                            ),
+                        ),
+                        ("name", Optional(&Text, Some(r#""""#))),
+                        (
+                            "type",
+                            Optional(
+                                &Enum("WorkerType", &["classic", "module"]),
+                                Some(r#""classic""#),
+                            ),
+                        ),
+                    ],
                 ),
             ],
         ));
+    }
+    if matches!(
+        owner,
+        "MessageChannel"
+            | "MessagePort"
+            | "Worker"
+            | "DedicatedWorkerGlobalScope"
+            | "WorkerGlobalScope"
+    ) && matches!(
+        (owner, key, action),
+        ("MessageChannel", "constructor", Action::Construct)
+            | ("MessageChannel", "port1" | "port2", Action::Get)
+            | ("MessagePort", "start" | "close", Action::Method)
+            | ("Worker", "terminate", Action::Method)
+            | (
+                "DedicatedWorkerGlobalScope" | "WorkerGlobalScope",
+                "close",
+                Action::Method
+            )
+    ) {
+        return Some((Domain::Messaging, &[]));
     }
     url::signature(owner, key, action)
         .map(|p| (Domain::Url, p))
@@ -90,7 +137,7 @@ pub(crate) fn link(owner: &str, key: &str, action: Action) -> Option<(Domain, In
         })
 }
 
-enum Arg<'a> {
+pub(crate) enum Arg<'a> {
     Missing,
     Text(&'a [u16]),
     Bytes(&'a [u8]),
@@ -107,11 +154,11 @@ struct DataArg {
     payload: u64,
     data: *const c_void,
 }
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 #[repr(C)]
-struct DataObject {
-    handle: u64,
-    brand: u32,
+pub(crate) struct DataObject {
+    pub(crate) handle: u64,
+    pub(crate) brand: u32,
 }
 const _: () = assert!(size_of::<DataArg>() == 24 && size_of::<DataObject>() == 16);
 
@@ -180,7 +227,11 @@ unsafe extern "C" fn bindings_data(
             return None;
         };
         let result = match domain {
-            Domain::Clone => return None, // consumed directly by the V8 graph adapter
+            Domain::Clone | Domain::Publish => return None, // handled by the graph adapter
+            Domain::Worker => crate::messaging::create(session, realm, &args),
+            Domain::Messaging => {
+                crate::messaging::operation(session, owner, key, action, receiver, realm)
+            }
             Domain::Url => url::execute(session, owner, key, action, receiver, realm, &args),
             Domain::Binary => binary::execute(session, owner, key, action, receiver, &args),
             Domain::Xhr => xhr::execute(session, key, action, receiver, realm, &args),
@@ -191,7 +242,7 @@ unsafe extern "C" fn bindings_data(
     })
 }
 
-fn publish(session: &mut Session, value: Object) -> Option<DataObject> {
+pub(crate) fn publish(session: &mut Session, value: Object) -> Option<DataObject> {
     let brand = *session.plan.classes.get(value.interface())?;
     Some(DataObject {
         handle: session.insert(value),

@@ -40,7 +40,7 @@ std::uint64_t GlobalId(State& state, Local<Context> ctx) {
   type->SetInternalFieldCount(2);
   Local<Object> wrapper;
   if (!type->NewInstance(ctx).ToLocal(&wrapper)) return 0;
-  auto id = bindings_global(state.session);
+  auto id = bindings_global(state.session, state.RealmId(ctx));
   state.Bind(wrapper, id);
   wrapper->SetInternalField(1, ctx->Global());
   return ctx->Global()->SetPrivate(ctx, key, wrapper).FromMaybe(false) ? id : 0;
@@ -356,6 +356,20 @@ bool DispatchTrusted(State& state, std::uint64_t id, const char* name, bool top_
   return Trusted(state, Target(state, id), id, name, false, top_level);
 }
 
+bool DispatchNativeEvent(State& state, std::uint64_t target, Local<Object> event) {
+  if (event.IsEmpty() || state.vm->IsExecutionTerminating()) return false;
+  const auto id = state.Unwrap(event);
+  Effect output{};
+  if (!id || !bindings_begin_external_event(state.session, target, id, &output) ||
+      output.kind != Effect::Associate || output.value != id) return false;
+  EffectArgs args{};
+  args.receiver = target;
+  args.argument = id;
+  bool accepted = false;
+  Dispatch(state, Target(state, target), event, args, accepted, false);
+  return !state.vm->IsExecutionTerminating();
+}
+
 bool DispatchLifecycle(Local<Context> ctx, bool window, const char* name, bool bubbles, bool top_level) {
   auto data = ctx->GetEmbedderData(State::kState);
   auto& state = *static_cast<State*>(data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
@@ -546,8 +560,17 @@ void ExecuteEffect(State& state, Id slot, const Info& info) {
       if (output.related && !RetainRelated(state, receiver, output.value)) return;
       if (!retained.IsEmpty()) receiver->SetInternalField(1, retained);
       return;
-    case Effect::Detail:
-      return info.GetReturnValue().Set(receiver->GetInternalField(1).As<Value>());
+    case Effect::Detail: {
+      auto detail = receiver->GetInternalField(1).As<Value>();
+      if (detail->IsArray() && output.related < 2 && detail.As<v8::Array>()->Length() == 2) {
+        Local<Value> value;
+        if (detail.As<v8::Array>()->Get(ctx, static_cast<std::uint32_t>(output.related)).ToLocal(&value))
+          info.GetReturnValue().Set(value);
+      } else {
+        info.GetReturnValue().Set(detail);
+      }
+      return;
+    }
     case Effect::Release:
       Release(ctx, callbacks, info[1], v8::BigInt::NewFromUnsigned(vm, output.value));
       return;

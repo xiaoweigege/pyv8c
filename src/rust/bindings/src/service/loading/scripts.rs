@@ -128,7 +128,9 @@ impl Session {
             String::new()
         };
         tree.mark_script_started(node);
-        if !doc.allow_scripts || tree[node].attr("nomodule").is_some() {
+        // This runtime does not load module scripts, so classic nomodule
+        // scripts are its fallback path rather than something to suppress.
+        if !doc.allow_scripts {
             return;
         }
         let Some(src) = src else {

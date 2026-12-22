@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub fn object(brand: &'static str) -> Option<crate::Object> {
     match brand {
-        "Navigator" => Some(crate::Object::new(brand, None, ())),
+        "Navigator" | "WorkerNavigator" => Some(crate::Object::new(brand, None, ())),
         "Screen" => Some(crate::events::target_for(brand)),
         _ => None,
     }

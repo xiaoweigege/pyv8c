@@ -29,8 +29,8 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 299 | 80 | 138 | 7866 | 394 |
-| 154.0.8030.0 | 917 | 299 | 80 | 139 | 8196 | 394 |
+| 145.0.7632.162 | 896 | 299 | 97 | 148 | 7839 | 394 |
+| 154.0.8030.0 | 917 | 299 | 97 | 149 | 8169 | 394 |
 
 ### W8 样式和布局
 
@@ -40,11 +40,21 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 | --- | ---: | --- |
 | Window、Document、CSSStyleDeclaration | 13 | getComputedStyle、styleSheets、有序声明、值与优先级、只读错误 |
 | Element、HTMLElement、SVGElement、DOMRectList | 19 | style 读写、offset/client/scroll 尺寸、矩形和列表 |
-| HTMLStyleElement、HTMLLinkElement | 18 | 样式表关联、禁用状态、同源 HTTP(S) 资源与属性反射 |
+| HTMLStyleElement、HTMLLinkElement | 18 | 样式表关联、禁用状态、同源及跨源 HTTP(S) 应用、属性反射；跨源 `cssRules` 受 origin-clean 检查 |
 | StyleSheet、CSSStyleSheet、StyleSheetList | 13 | 作者样式表、规则列表、插入和删除、所属节点 |
 | CSSRule、CSSStyleRule、CSSRuleList | 10 | 样式规则、选择器、声明和序号访问 |
 
-[版本对照](../tools/compare_chrome.py)覆盖真实页面读写、已用尺寸和动态变化，不能据此推断完整 CSS 属性表、任意选择器、跨源样式表或像素级渲染兼容。范围见[样式和布局](ARCHITECTURE.md#样式和布局)。
+[版本对照](../tools/compare_chrome.py)覆盖真实页面读写、已用尺寸和动态变化，不能据此推断完整 CSS 属性表、任意选择器或像素级渲染兼容。分离节点 computed style 与 145 / 154 Chrome 一致为空；深树几何受 96 层上限影响。范围见[样式和布局](ARCHITECTURE.md#样式和布局)。
+
+### W9 DedicatedWorker 与消息通道
+
+Rust bindings 持有每个 owner 的端点、队列、transfer 与 Worker 状态；C++ 仅序列化 V8 值、发布接收 Realm wrapper 并执行 Rust 的事件/任务动作。已接通 DedicatedWorker classic HTTP(S)、Blob、data URL、MessageChannel / MessagePort、Window↔Worker 消息、Worker 错误通知、终止与导航/关闭取消。跨 owner 的消息为结构化数据和 transfer endpoint，不传活的 V8 或 Python 对象。
+
+相对 W8，145 与 154 的 Window 链接计划各有 27 个动作从占位转为 Rust 路由：17 个 `rust_effect`、10 个 `rust_data`。当前覆盖报告按 IDL 声明语义计数；为 V8 实例模板复制的继承行仍会安装，但不会重复统计其祖先 slot。
+
+已验证：重复 post 的顺序、transfer 后原 MessagePort 操作、`MessageEvent.isTrusted`、Worker→Window 与 Window→Worker 的 `source`、credentials 与 Cookie、失败资源的 `error` 事件，以及消息解码失败时 endpoint 回收。两版 Chrome 均显示 dedicated Worker 发出的 message `event.source === null`；加载失败的 error 事件为普通 `Event`，不是 `ErrorEvent`。
+
+限制：module Worker、SharedWorker、ServiceWorker、importScripts、Worker 内网络请求 API 和跨 owner WindowProxy source 尚未实现。IDL 安装成员数包含为原生实例模板复制的继承属性；覆盖动作数按声明接口去重，二者不可混为一谈。
 
 ### W7 文档加载与子窗口
 
@@ -52,7 +62,7 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | 范围 | 动作数 | 实际行为 |
 | --- | ---: | --- |
-| HTMLScriptElement | 12 | src、text、type、async、defer、noModule 的读写及经典脚本准备、执行和防重入 |
+| HTMLScriptElement | 12 | src、text、type、async、defer、noModule 的读写及经典脚本准备、执行和防重入；内容属性与 async IDL 状态分开，模块未实现时运行 classic nomodule fallback |
 | HTMLIFrameElement | 6 | src、srcdoc 的读写，contentWindow、contentDocument 的身份与同源限制 |
 | Document、Window | 5 | currentScript、defaultView、length、closed、frameElement |
 | Node、HTMLBaseElement | 3 | baseURI 和 href，外部脚本、相对地址与继承基础 URL |

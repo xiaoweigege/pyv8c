@@ -88,15 +88,21 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - [Blob/File](../src/rust/web/src/binary.rs)在创建时快照字节，切片和克隆共享不可写存储。Blob URL 在创建它的 Realm 中登记，撤销阻止后续获取，已有读取仍持有快照。读取在 Rust 选中的独立任务中交付，Promise 后续反应进入 V8 队列。文档退役清除本 Realm 的登记与待交付读取。同文档的 Fetch 和异步 XHR 可以获取 Blob URL。
 - [编解码](../src/rust/web/src/encoding.rs)由 Rust 管理，TextDecoder 的增量状态按实例隔离。[结构化克隆](../src/cpp/bridge/clone.cpp)使用 V8 的 ValueSerializer / ValueDeserializer 处理 JS 图。Rust [对象模型](../src/rust/web/src/lib.rs)决定可克隆的原生类型。[Rust 传输策略](../src/rust/bindings/src/data/transfer.rs)先按类型和重复身份检查列表，序列化运行 getter 后再判断分离和可转移状态。接收端创建完成才提交 ArrayBuffer 分离，用户 getter 自身造成的修改不会回滚。
 
+## Worker 与消息边界
+
+独立执行体需要在新 owner 上按所选 IDL 全局模板创建 Isolate 和 Context。引擎接口只接收创建参数、不可变入口字节与唤醒通知；关闭通过已有中断能力，退出后解除唤醒引用。Rust 决定加载、取消、端点归属、消息排队、投递和退役。跨线程只交接所有权明确的字节、原生值快照及端点标识，不传 Session 或 JS 句柄。
+
+已有结构化克隆只在一次同步调用中使用 V8 对象。跨 Isolate 传输需要通用的图编码、解码和可转移宿主对象协议。C++ 只读取 V8 身份和缓冲区、执行转换、在目标 Realm 重建图并保活事件关联的 JS 值；Rust 决定转移资格和提交。序列化期间不能持有 Rust 借用或锁，失败不提前分离缓冲区或移动端点。消息事件复用 EventTarget 和 owner 任务入口，退出时清理队列、未交付数据及弱包装器关联。
+
 ## 样式和布局
 
 - **所有权。** [Rust 活动树](../src/rust/web/src/tree/style.rs)是布局输入。节点按需解析行内声明，CSSOM 编辑保持声明顺序，并通过普通属性写入路径产生变更记录。直接替换属性清除解析缓存。[文档样式表](../src/rust/web/src/tree/style/sheet.rs)持有解析后的规则；insertRule、deleteRule 和规则声明编辑不回写 style 元素的文本，替换文本会分离旧表。
 - **计算。** [级联](../src/rust/web/src/tree/style/cascade.rs)用 cssparser 和现有 selectors 处理声明、匹配、优先级及继承，用 csscolorparser 解析颜色。百分比保留到包含块确定。[Taffy](../src/rust/web/src/tree/style/layout.rs)只在一次计算中持有临时盒树，求解块、Flex 与 Grid。Rust 再计算实际使用值、偏移、客户区、滚动范围和二维变换。没有第二份 DOM 或跨调用的布局节点指针。
 - **失效。** 每个 Document 以带代次的 NodeId 索引同一份计算样式和几何结果。解析、树移动、属性、文本、表单状态或规则变更会使当前文档失效；下次读取时按当前视口重算，退役后释放结果。顶层取 Profile 视口，子文档取 iframe 未变换的内容盒。保留的计算样式随节点收养更新，DOMRect 和 DOMRectList 是快照。
 - **桥接。** [Rust 绑定](../src/rust/bindings/src/service/style.rs)决定视图身份和引用边。V8 用堆内边保活同一元素的行内声明、可达的节点和矩形列表成员。弱回调回收句柄。可写动态名称复用[通用属性协议](ABI.md#内存和线程)，C++ 只做 V8 拦截、转换和包装，不识别 CSS 名称。默认路径不经过 Python。
-- **外链。** [样式表请求](../src/rust/bindings/src/service/loading/stylesheets.rs)复用文档资源票据和 Profile 的逐跳请求策略，当前仅接收同源 HTTP(S) 及 UTF-8 文本。匹配的解析器样式表阻塞后续普通和 defer 脚本；异步脚本独立。移除、替换链接或文档退役会取消旧请求，迟到结果不能安装样式。
+- **外链。** [样式表请求](../src/rust/bindings/src/service/loading/stylesheets.rs)复用文档资源票据和 Profile 的逐跳请求策略，接收同源及跨源 HTTP(S) UTF-8 文本。跨源样式可应用，CSSOM 对未授权的 `cssRules` / `rules` 读取抛 `SecurityError`；目前还不能用 ACAO 将跨源表标记为可读。匹配的解析器样式表阻塞后续普通和 defer 脚本；异步脚本独立。移除、替换链接或文档退役会取消旧请求，迟到结果不能安装样式。
 
-当前覆盖常用属性与简写、基础选择器、var/calc、相对单位和常用布局。动态属性枚举仅包含已支持的名称。媒体条件限空值、all 和 screen；未实现通用 at-rule、伪元素、构造样式表、跨源样式表、完整字体与行内排版或绘制。Grid 只处理有界显式轨道，release 构建的布局盒深度上限为 96，超过限制的子树不生成盒，DOM 本身不截断。
+当前覆盖常用属性与简写、基础选择器、var/calc、相对单位和常用布局。动态属性枚举仅包含已支持的名称。媒体条件限空值、all 和 screen；未实现通用 at-rule、伪元素、构造样式表、跨源 CSSOM 的授权读取、完整字体与行内排版或绘制。Grid 只处理有界显式轨道，release 构建的布局盒深度上限为 96，超过限制的子树不生成盒，DOM 本身不截断。
 
 ## 文档加载与子窗口
 
@@ -108,7 +114,13 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 
 [窗口关系](../src/rust/bindings/src/service/loading/frames.rs)以 iframe 节点身份关联活动 Realm。插入时同步创建初始空文档，srcdoc 优先于 src。导航复用窗口代理并换掉 Context；移除后结束整个子树，重插分配新窗口。Rust 根据继承关系、最终 URL 和 sandbox 的同源与脚本限制分配访问身份，[V8 适配器](../src/cpp/bridge/realms.cpp)执行 Context 切换，按 Rust 返回的允许项处理跨源读取。
 
-当前只支持完整缓冲后的 HTML 和经典脚本。未实现流式分词、document.write、模块图、HTML 内联事件属性、完整 CSP/MIME 与 sandbox、站点隔离或跨窗口消息。iframe 使用同一 Isolate 和微任务队列；当前限制为每棵页面树至多 1,000 个 iframe、嵌套 32 层。子文档解析与网络任务不为每个 iframe 另建执行线程。
+当前只支持完整缓冲后的 HTML 和经典脚本。模块脚本未实现，经典 `nomodule` 脚本会按该运行时的 classic fallback 执行。未实现流式分词、document.write、模块图、HTML 内联事件属性、完整 CSP/MIME 与 sandbox、站点隔离或跨窗口消息。iframe 使用同一 Isolate 和微任务队列；当前限制为每棵页面树至多 1,000 个 iframe、嵌套 32 层。子文档解析与网络任务不为每个 iframe 另建执行线程。
+
+## Worker 与跨 Realm 消息
+
+[Rust Message broker](../src/rust/bindings/src/messaging.rs) 维护 owner-local port endpoint、Worker 配对、消息队列和 transfer 状态。DedicatedWorker 使用独立 owner / Isolate；V8 层只对数据包执行 structured clone、在接收 Realm 建立 wrapper 并运行 Rust 提交的事件任务。不存在跨 owner 的活 V8、Python 或 DOM 对象传递。
+
+消息队列在目标 owner 的 EventTarget 上派发可信事件，MessagePort 支持 start、close、transfer、顺序投递与迟到结果释放。Worker→Window 的 `MessageEvent.source` 为 null。当前不支持 module Worker、SharedWorker、ServiceWorker、importScripts、Worker 内 fetch 或跨 owner 的 WindowProxy 消息 source。
 
 ## 页面网络与取消
 

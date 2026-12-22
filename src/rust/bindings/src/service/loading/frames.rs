@@ -32,7 +32,7 @@ impl Loading {
             _ => realm,
         }
     }
-    fn same_origin(&self, a: Realm, b: Realm) -> bool {
+    pub(crate) fn same_origin(&self, a: Realm, b: Realm) -> bool {
         self.documents
             .get(&a)
             .zip(self.documents.get(&b))

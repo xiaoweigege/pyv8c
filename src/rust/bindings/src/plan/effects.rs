@@ -82,6 +82,23 @@ impl Builder<'_> {
             ("ProgressEvent", "lengthComputable" | "loaded" | "total" | "isTrusted", Get) => {
                 (Empty, 0)
             }
+            (
+                "Worker"
+                | "MessagePort"
+                | "DedicatedWorkerGlobalScope"
+                | "WorkerGlobalScope"
+                | "Window",
+                "onmessage" | "onmessageerror",
+                Get | Set,
+            )
+            | ("Worker" | "WorkerGlobalScope", "onerror", Get | Set) => {
+                (if action == Set { Handler } else { Empty }, 0)
+            }
+            (
+                "MessageEvent",
+                "data" | "ports" | "source" | "origin" | "lastEventId" | "isTrusted",
+                Get,
+            ) => (Empty, 0),
             ("EventTarget", "constructor", Construct) => (Empty, 0),
             ("EventTarget", "addEventListener", Method) => {
                 fields = self.fields(
@@ -147,9 +164,11 @@ impl Builder<'_> {
                 )?;
                 (NodeOptions, 1)
             }
-            ("Window", "setTimeout" | "setInterval", Method) => (Timer, 1),
-            ("Window", "clearTimeout" | "clearInterval", Method) => (TimerId, 0),
-            ("Window", "queueMicrotask", Method) => (Function, 1),
+            ("Window" | "WorkerGlobalScope", "setTimeout" | "setInterval", Method) => (Timer, 1),
+            ("Window" | "WorkerGlobalScope", "clearTimeout" | "clearInterval", Method) => {
+                (TimerId, 0)
+            }
+            ("Window" | "WorkerGlobalScope", "queueMicrotask", Method) => (Function, 1),
             _ => return Ok(false),
         };
         slot.input = input;

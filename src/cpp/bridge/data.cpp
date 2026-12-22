@@ -1,6 +1,5 @@
 #include "bridge/data.h"
 #include "bridge/effects.h"
-#include "bridge/clone.h"
 #include "bridge/collections.h"
 #include <cstring>
 #include <stdexcept>
@@ -64,10 +63,7 @@ static void InvokeData(State& state, Id index, const Info& info) {
     return;
   }
   DataResult out;
-  LocalVector<Value> transfer(vm);
-  if (!ReadData(state, index, info, out, transfer)) return;
-  if (slot.count && state.view.parameters[slot.first].kind == Parameter::Serialize)
-    return StructuredClone(state, info, transfer);
+  if (!ReadData(state, index, info, out)) return;
   auto result = info.GetReturnValue();
   switch (out.kind) {
     case DataReply::Undefined: return;

@@ -189,7 +189,8 @@ fn operate(
                 .timelines
                 .get(&realm)?
                 .window
-                .and_then(|(_, doc)| s.services.base_uri(doc));
+                .and_then(|(_, doc)| s.services.base_uri(doc))
+                .or_else(|| s.messages.worker().map(|w| w.url.clone()));
             let Ok(mut url) = resolve(&String::from_utf16_lossy(url), base.as_deref()) else {
                 return Some(Return::Exception("SyntaxError", "Invalid URL"));
             };

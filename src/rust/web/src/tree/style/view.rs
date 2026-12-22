@@ -429,6 +429,10 @@ impl View {
                     V::Undefined
                 }
                 "disabled" => V::Bool(s.disabled()),
+                "cssRules" | "rules" if !s.origin_clean() => V::Throw(DomException::new(
+                    "Cannot access rules of a cross-origin style sheet.".into(),
+                    "SecurityError".into(),
+                )),
                 "cssRules" | "rules" => return Some(Reply::View(Self::Rules(*n, s.clone()))),
                 "insertRule" | "deleteRule" => {
                     let result = s.edit(index(args.last()?)?, text(0));

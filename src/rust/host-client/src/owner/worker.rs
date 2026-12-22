@@ -1,0 +1,177 @@
+//! Dedicated owners share the initiating Profile's HTTP session and immutable
+//! IDL. No page object, JS handle or Python callback crosses the thread boundary.
+use super::{
+    Session, Settings, Shared, State, WorkerOwner, next_job,
+    resources::{Delivery, Ticket},
+    run_task,
+};
+use pyv8c_core::{Cancel, FetchOptions, Request, Response};
+use std::{ffi::CString, sync::Arc, thread, time::Instant};
+
+pub(super) const ERROR: &[u8] = br#"{"error":true}"#;
+
+pub(super) struct Entry {
+    pub id: u64,
+    pub url: String,
+    pub referrer: String,
+    pub source: Option<Vec<u8>>,
+    pub credentials: String,
+}
+
+impl Entry {
+    pub(super) fn submit(
+        self,
+        parent: &Shared,
+        settings: &Settings,
+        ticket: u64,
+        generation: u64,
+        deadline: Instant,
+        cancel: Cancel,
+    ) -> bool {
+        let Self {
+            id,
+            url,
+            referrer,
+            source,
+            credentials,
+        } = self;
+        let weak = Arc::downgrade(parent);
+        let profile = settings.clone();
+        let loaded = move |script: Option<(String, Vec<u8>)>| {
+            let Some(parent) = weak.upgrade() else { return };
+            let mut state = parent.lock().unwrap();
+            if state.generation != generation
+                || !matches!(state.resources.get(&ticket), Some(Ticket::Loading(_)))
+            {
+                return;
+            }
+            let Some(sender) = &state.pending else { return };
+            if state.workers.contains_key(&id) {
+                let _ = sender.send(Delivery::worker(ticket, generation, id, false));
+                return;
+            }
+            let notify = Arc::downgrade(sender);
+            if let Some((url, source)) = script
+                && Instant::now() < deadline
+                && let Ok(url_c) = CString::new(url.as_bytes())
+            {
+                // Publication is atomic with cancellation. The child never
+                // locks its parent, not even while reporting termination.
+                let (child, receive, wake) = State::channel();
+                let owner = child.clone();
+                let thread = thread::Builder::new()
+                    .name("pyv8c-worker".into())
+                    .spawn(move || {
+                        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _children = Children(&owner);
+                            if owner.lock().unwrap().pending.is_none() {
+                                return false;
+                            }
+                            let Ok(session) = Session::open(
+                                &profile.idl,
+                                profile.environment.as_deref(),
+                                Vec::new(),
+                                Some((id, &url_c)),
+                                wake,
+                            ) else {
+                                return false;
+                            };
+                            let started =
+                                run_task(&session, &owner, &profile.clock, Some((&source, &url)));
+                            drop(source);
+                            started
+                                && next_job(&receive, &session, &owner, &profile).is_none()
+                                && owner.lock().unwrap().pending.is_some()
+                        }))
+                        .unwrap_or(false);
+                        if let Some(parent) = notify.upgrade() {
+                            let _ = parent.send(Delivery::worker(ticket, generation, id, ok));
+                        }
+                    });
+                if let Ok(thread) = thread {
+                    state
+                        .resources
+                        .insert(ticket, Ticket::Worker(child.clone()));
+                    state.workers.insert(
+                        id,
+                        WorkerOwner {
+                            owner: child,
+                            thread,
+                        },
+                    );
+                    return;
+                }
+            }
+            let _ = sender.send(Delivery::worker(ticket, generation, id, false));
+        };
+        if let Some(source) = source {
+            loaded(Some((url, source)));
+            return true;
+        }
+        let Ok(policy) = FetchOptions::new(&referrer, "same-origin", &credentials, "follow") else {
+            return false;
+        };
+        let request = Request {
+            url,
+            method: "GET".into(),
+            headers: vec![("sec-fetch-dest".into(), "worker".into())],
+            ..Request::default()
+        };
+        settings.network.as_ref().is_some_and(|network| {
+            network
+                .submit_fetch(request, policy, deadline, cancel, move |result| {
+                    loaded(result.ok().and_then(|fetch| script(fetch.response)));
+                })
+                .is_ok()
+        })
+    }
+}
+
+fn script(response: Response) -> Option<(String, Vec<u8>)> {
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    if let Some((_, mime)) = response
+        .headers
+        .iter()
+        .find(|(key, _)| key == "content-type")
+    {
+        let essence = mime.split(|&b| b == b';').next()?.trim_ascii();
+        if !matches!(
+            essence.to_ascii_lowercase().as_slice(),
+            b"application/javascript"
+                | b"text/javascript"
+                | b"text/ecmascript"
+                | b"application/ecmascript"
+                | b"application/x-javascript"
+                | b"application/x-ecmascript"
+                | b"text/x-javascript"
+                | b"text/x-ecmascript"
+                | b"text/jscript"
+                | b"text/livescript"
+                | b"text/javascript1.0"
+                | b"text/javascript1.1"
+                | b"text/javascript1.2"
+                | b"text/javascript1.3"
+                | b"text/javascript1.4"
+                | b"text/javascript1.5"
+        ) {
+            return None;
+        }
+    }
+    Some((response.url, response.body))
+}
+
+// Never block navigate/terminate on another owner. Only the shutdown path
+// joins remaining threads, after revoking every active entry and interrupt.
+pub(super) struct Children<'a>(pub &'a Shared);
+impl Drop for Children<'_> {
+    fn drop(&mut self) {
+        State::stop(self.0);
+        let workers = std::mem::take(&mut self.0.lock().unwrap().workers);
+        for worker in workers.into_values() {
+            State::stop(&worker.owner);
+            let _ = worker.thread.join();
+        }
+    }
+}

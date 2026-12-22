@@ -160,7 +160,20 @@ impl Builder<'_> {
                     "performance" => 3,
                     _ => 0,
                 };
+            } else if owner.name == "WorkerGlobalScope" {
+                slot.cache = match self.plan.name(slot.member) {
+                    "location" => 1,
+                    "navigator" => 2,
+                    "performance" => 3,
+                    _ => 0,
+                };
             }
+            return Ok(());
+        }
+        // A generated stringifier is installed as an ordinary method but has
+        // no named IDL declaration. Its adapter signature is trusted and empty.
+        if action == Action::Method && member.is_none() && params.is_empty() {
+            slot.required = 0;
             return Ok(());
         }
         let overloads = if action == Action::Construct {

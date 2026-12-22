@@ -83,6 +83,8 @@ impl LiveNode {
 #[derive(Default)]
 pub(super) struct Document {
     pub style: super::style::State,
+    pub base_uri: std::cell::RefCell<Option<(u64, String)>>,
+    pub base_version: u64,
     pub current_script: Option<NodeId>,
     pub fallback_base: Option<String>,
     pub ready: usize,
@@ -253,6 +255,13 @@ impl Tree {
         previous: Option<NodeId>,
         next: Option<NodeId>,
     ) {
+        let base_changed = removed.iter().chain(added).any(|&root| {
+            self.subtree(root)
+                .any(|id| self[id].name == "base" && self[id].namespace == HTML)
+        });
+        if base_changed {
+            self.invalidate_base_uri(self[parent].document);
+        }
         self.structure = self.structure.wrapping_add(1);
         self.invalidate_sheet(parent);
         self.detach_sheets(parent, removed);

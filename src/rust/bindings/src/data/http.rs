@@ -38,7 +38,8 @@ pub(super) fn signature(owner: &str, key: &str, action: Action) -> Option<Inputs
         ("Headers", "delete" | "get" | "has", Method) => &[ByteString],
         ("Headers", "getSetCookie" | "keys" | "values" | "entries", Method) => &[],
         ("Headers", "forEach", Method) => &[Callable],
-        ("Request", "constructor", Construct) | ("Window", "fetch", Method) => request::INPUTS,
+        ("Request", "constructor", Construct)
+        | ("Window" | "WorkerGlobalScope", "fetch", Method) => request::INPUTS,
         (
             "Request",
             "method"
@@ -84,10 +85,16 @@ fn string(arg: &Arg<'_>) -> Result<String, Return> {
 }
 fn document(session: &Session, realm: u32) -> Option<String> {
     session
-        .timelines
-        .get(&realm)?
-        .window
-        .and_then(|(_, id)| session.services.base_uri(id))
+        .messages
+        .worker()
+        .map(|w| w.url.clone())
+        .or_else(|| {
+            session
+                .timelines
+                .get(&realm)?
+                .window
+                .and_then(|(_, id)| session.services.base_uri(id))
+        })
 }
 
 pub(super) fn body(session: &mut Session, arg: &Arg<'_>) -> Result<Option<Blob>, Return> {
@@ -309,7 +316,9 @@ pub(super) fn execute(
         return consume(session, key, receiver);
     }
     match owner {
-        "Window" | "Request" => request::execute(session, key, receiver, realm, args),
+        "Window" | "WorkerGlobalScope" | "Request" => {
+            request::execute(session, key, receiver, realm, args)
+        }
         "Response" => response::execute(session, key, action, receiver, realm, args),
         _ => None,
     }

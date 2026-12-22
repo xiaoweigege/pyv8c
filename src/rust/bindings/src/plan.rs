@@ -42,16 +42,32 @@ pub(super) fn route(slot: &Slot, interface: &str, key: &str) -> Result<&'static 
     })
 }
 
-pub(super) fn link(package: &IdlPackage) -> Result<Plan> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Realm {
+    Window,
+    DedicatedWorker,
+}
+
+impl Realm {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Window => "Window",
+            Self::DedicatedWorker => "DedicatedWorker",
+        }
+    }
+}
+
+pub(super) fn link(package: &IdlPackage, target: Realm) -> Result<Plan> {
     let definitions = package.definitions()?;
     let exposure = package.exposure()?;
     let realm = exposure
         .realms(package)?
         .iter()
-        .find(|r| r.name == "Window")
-        .context("missing Window")?;
-    let window = realm.interfaces["Window"].link(&definitions, "Window", "Window")?;
-    let globals: HashMap<_, _> = window.sites[Site::Instance as usize]
+        .find(|r| r.name == target.name())
+        .with_context(|| format!("missing {} exposure", target.name()))?;
+    let root = realm.root()?;
+    let global = realm.interfaces[root].link(&definitions, root, root)?;
+    let globals: HashMap<_, _> = global.sites[Site::Instance as usize]
         .iter()
         .map(|row| (row.key, row.desc))
         .collect();
@@ -102,23 +118,33 @@ pub(super) fn link(package: &IdlPackage) -> Result<Plan> {
                 .as_deref()
                 .map_or(ABSENT, |base| ids[base]);
             let local;
-            let linked = if owner == "Window" {
-                &window
+            let linked = if owner == root {
+                &global
             } else {
-                local = surface.link(&definitions, owner, "Window")?;
+                local = surface.link(&definitions, owner, root)?;
                 &local
             };
             ensure!(
-                surface.prototype_only == (definition.object.shape == "prototype_only"),
-                "inconsistent prototype-only flag for {owner}"
+                !surface.prototype_only
+                    || matches!(
+                        definition.object.shape.as_str(),
+                        "constructor" | "prototype_only"
+                    ),
+                "invalid prototype-only surface for {owner}"
             );
             builder
-                .interface(definition, linked, parent, globals.get(owner).copied())
+                .interface(
+                    definition,
+                    linked,
+                    parent,
+                    globals.get(owner).copied(),
+                    surface.prototype_only,
+                )
                 .with_context(|| format!("{}: link {owner}", package.chromium_version()))?;
         }
     }
-    builder.plan.window = ids["Window"];
-    // Capture mutable JS intrinsics at bootstrap. Native producers and Window
+    builder.plan.global = ids[root];
+    // Capture mutable JS intrinsics at bootstrap. Native producers and the global
     // must also remain usable independently of global property access.
     let plan = &mut builder.plan;
     for row in &mut plan.interfaces {
@@ -220,6 +246,7 @@ impl Builder<'_> {
         linked: &LinkedSurface<'_>,
         parent: u32,
         global: Option<Descriptor<'_>>,
+        prototype_only: bool,
     ) -> Result<()> {
         let mut item = Interface {
             name: self.offset(&definition.name)?,
@@ -228,6 +255,24 @@ impl Builder<'_> {
             slot: ABSENT,
             ..Default::default()
         };
+        // V8 templates inherit prototype properties, but not legacy own
+        // accessors installed on a base InstanceTemplate. Copy those rows
+        // into each derived instance plan so wrapped subclasses expose the
+        // same base instance surface as native browser objects.
+        if parent != ABSENT {
+            let base = &self.plan.interfaces[parent as usize];
+            let (first, count) = (base.first as usize, base.count as usize);
+            let inherited = self.plan.members[first..first + count]
+                .iter()
+                .filter(|member| member.site == Site::Instance as u32)
+                .copied()
+                .collect::<Vec<_>>();
+            let start = self.plan.members.len();
+            self.plan.members.extend(inherited);
+            self.plan
+                .inherited_instance_members
+                .extend(start..self.plan.members.len());
+        }
         item.error_prototype = match definition.object.intrinsic_parent.as_deref() {
             None => 0,
             Some("Error") if parent == ABSENT && definition.name == "DOMException" => 1,
@@ -274,12 +319,16 @@ impl Builder<'_> {
                     PropertyPolicy::collection(true, self.plan.dom_rules.hidden_collection_names);
             }
         }
-        item.shape = match definition.object.shape.as_str() {
-            "constructor" => 0,
-            "no_prototype" => 1,
-            "namespace" => 2,
-            "prototype_only" => 3,
-            _ => bail!("invalid exposed interface shape"),
+        item.shape = if prototype_only {
+            3
+        } else {
+            match definition.object.shape.as_str() {
+                "constructor" => 0,
+                "no_prototype" => 1,
+                "namespace" => 2,
+                "prototype_only" => 3,
+                _ => bail!("invalid exposed interface shape"),
+            }
         };
         if item.shape != 3 {
             let desc = global.context("missing global")?;
@@ -353,13 +402,10 @@ impl Builder<'_> {
                     row.desc.shape == Shape::Accessor(true, p.setter == Some(true)),
                     "invalid accessor"
                 );
-                let target = if owner.name == "Window"
-                    && p.site == Site::Instance
-                    && matches!(row.key, "window" | "frames" | "self" | "top" | "parent")
-                {
-                    GLOBAL_THIS
-                } else {
-                    PLACEHOLDER
+                let target = match (owner.name.as_str(), p.site, row.key) {
+                    ("Window", Site::Instance, "window" | "frames" | "self" | "top" | "parent")
+                    | ("WorkerGlobalScope", Site::Prototype, "self") => GLOBAL_THIS,
+                    _ => PLACEHOLDER,
                 };
                 member.slot = self.slot(owner, declaration, row.key, Action::Get, target)?;
                 if p.setter == Some(true) {
@@ -642,13 +688,77 @@ mod tests {
     use std::{ffi::CStr, path::Path};
 
     #[test]
-    fn window_plan_links_native_slots_without_owning_the_archive() -> Result<()> {
-        for (version, count) in [("145.0.7632.162", 896), ("154.0.8030.0", 917)] {
+    fn realm_plans_link_native_slots_without_owning_the_archive() -> Result<()> {
+        for (version, count, workers) in [("145.0.7632.162", 896, 256), ("154.0.8030.0", 917, 271)]
+        {
             let archive =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../idls/{version}.zip"));
             let package = IdlPackage::load(archive)?;
             parameters::check_dom_signatures(&package)?;
-            let plan = link(&package)?;
+            // The Window coverage audit also verifies that inherited instance
+            // rows reuse ancestor-owned slots without duplicating actions.
+            let coverage = coverage::coverage(&package)?;
+            assert_eq!(
+                coverage["actions"].as_object().unwrap().len(),
+                coverage["counts"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .map(|count| count.as_u64().unwrap() as usize)
+                    .sum::<usize>()
+            );
+            let worker = link(&package, Realm::DedicatedWorker)?;
+            assert_eq!(worker.interfaces.len(), workers);
+            assert!(worker.inherits(worker.global, worker.classes["WorkerGlobalScope"]));
+            assert!(!worker.classes.contains_key("Window"));
+            assert!(!worker.classes.contains_key("Document"));
+            let worker_name = |offset: u32| {
+                CStr::from_bytes_until_nul(&worker.strings[offset as usize..])
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            };
+            let worker_member = |owner: &str, key: &str| {
+                let id = worker.classes[owner];
+                let item = &worker.interfaces[id as usize];
+                worker.members[item.first as usize..(item.first + item.count) as usize]
+                    .iter()
+                    .find(|m| worker_name(m.name) == key)
+                    .unwrap()
+            };
+            assert_eq!(
+                worker.slots[worker_member("WorkerGlobalScope", "self").slot as usize].kind,
+                GLOBAL_THIS
+            );
+            assert_eq!(
+                worker.slots[worker_member("WorkerGlobalScope", "fetch").slot as usize].kind,
+                DATA
+            );
+            assert_eq!(
+                worker.slots[worker_member("WorkerGlobalScope", "atob").slot as usize].kind,
+                DATA
+            );
+            assert_eq!(
+                worker.slots[worker_member("WorkerGlobalScope", "location").slot as usize].kind,
+                SERVICE
+            );
+            assert_eq!(
+                worker.slots[worker_member("DedicatedWorkerGlobalScope", "name").slot as usize]
+                    .kind,
+                SERVICE
+            );
+            let plan = link(&package, Realm::Window)?;
+            let channel = plan.classes["MessageChannel"];
+            let interface = &plan.interfaces[channel as usize];
+            assert_eq!(plan.slots[interface.slot as usize].kind, DATA);
+            let channel_members = &plan.members
+                [interface.first as usize..(interface.first + interface.count) as usize];
+            for member in channel_members
+                .iter()
+                .filter(|member| ["port1", "port2"].contains(&plan.name(member.name)))
+            {
+                assert_eq!(plan.slots[member.slot as usize].kind, DATA);
+            }
             assert_eq!(plan.interfaces.len(), count);
             assert_eq!(plan.slots.len(), plan.functions.len());
             assert_eq!(

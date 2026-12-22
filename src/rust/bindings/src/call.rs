@@ -5,7 +5,7 @@ use pyv8c_web::{Action, Object, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    ffi::CStr,
+    ffi::{CStr, c_char, c_void},
     ptr,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -14,7 +14,7 @@ use std::{
 struct View {
     version: u32,
     size: u32,
-    window: u32,
+    global: u32,
     count: u32,
     interfaces: *const Interface,
     members: *const Member,
@@ -51,34 +51,30 @@ const _: () = assert!(
 );
 
 pub(super) fn load(bytes: &[u8]) -> Result<Arc<Plan>> {
-    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<Plan>>>> = OnceLock::new();
+    load_realm(bytes, plan::Realm::Window)
+}
+
+fn load_realm(bytes: &[u8], target: plan::Realm) -> Result<Arc<Plan>> {
+    type Cache = HashMap<([u8; 32], plan::Realm), Arc<Plan>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     ensure!(bytes.len() <= 64 * 1024 * 1024, "oversize IDL archive");
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let key = (Sha256::digest(bytes).into(), target);
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(plan) = CACHE
-        .get()
-        .and_then(|cache| cache.lock().ok()?.get(&digest).cloned())
-    {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(plan) = lock().get(&key).cloned() {
         return Ok(plan);
     }
     let pkg = pyv8c_idl::IdlPackage::from_bytes(bytes)?;
-    let built = Arc::new(plan::link(&pkg)?);
-    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(plan) = cache.get(&digest) {
+    let built = Arc::new(plan::link(&pkg, target)?);
+    let mut cache = lock();
+    if let Some(plan) = cache.get(&key) {
         return Ok(plan.clone());
     }
     // Keep a small bounded set so independently-created hosts share their
     // checked plan without retaining arbitrary user archives forever.
-    if cache.len() >= 16 {
-        return Ok(built);
+    if cache.len() < 16 {
+        cache.insert(key, built.clone());
     }
-    drop(cache);
-    CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(digest)
-        .or_insert_with(|| built.clone());
     Ok(built)
 }
 
@@ -87,6 +83,7 @@ pub(crate) struct Session {
     pub(crate) objects: HashMap<u64, Object>,
     pub(crate) timelines: HashMap<u32, crate::timing::Timeline>,
     pub(crate) effects: crate::events::Effects,
+    pub(crate) messages: crate::messaging::State,
     pub(crate) services: crate::service::Services,
     pub(crate) trace: crate::trace::State,
     fields: Vec<Field>,
@@ -193,6 +190,10 @@ impl Session {
 unsafe extern "C" fn bindings_open(
     archive: *const u8,
     size: usize,
+    worker_id: u64,
+    worker_url: *const c_char,
+    wake: Option<unsafe extern "C" fn(*mut c_void)>,
+    wake_data: *mut c_void,
     out: *mut View,
     error: *mut u8,
     len: usize,
@@ -202,12 +203,24 @@ unsafe extern "C" fn bindings_open(
             !archive.is_null() && size <= 64 * 1024 * 1024 && !out.is_null(),
             "invalid plan input"
         );
-        let p = load(unsafe { std::slice::from_raw_parts(archive, size) })
-            .context("Window binding plan")?;
+        let target = if worker_id == 0 {
+            plan::Realm::Window
+        } else {
+            plan::Realm::DedicatedWorker
+        };
+        let url = if worker_url.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(worker_url) }.to_str()?)
+        };
+        let p = load_realm(unsafe { std::slice::from_raw_parts(archive, size) }, target)
+            .with_context(|| format!("{} binding plan", target.name()))?;
+        let messages = crate::messaging::State::new(worker_id, url, wake, wake_data)
+            .context("invalid execution endpoint")?;
         let view = View {
-            version: 12,
+            version: 13,
             size: size_of::<View>() as u32,
-            window: p.window,
+            global: p.global,
             count: p.interfaces.len().try_into()?,
             interfaces: p.interfaces.as_ptr(),
             members: p.members.as_ptr(),
@@ -222,6 +235,7 @@ unsafe extern "C" fn bindings_open(
             plan: p,
             objects: HashMap::new(),
             effects: Default::default(),
+            messages,
             timelines: Default::default(),
             trace: Default::default(),
             fields: Vec::new(),
@@ -254,8 +268,8 @@ pub(crate) extern "C" fn bindings_receiver(
     let Some(row) = s.plan.slots.get(slot as usize) else {
         return false;
     };
-    if row.owner == s.plan.window {
-        return global;
+    if global && s.plan.inherits(s.plan.global, row.owner) {
+        return true;
     }
     if s.plan.static_slots.contains(&slot) {
         return true;
@@ -369,6 +383,7 @@ unsafe extern "C" fn bindings_release(s: *mut Session, id: u64) {
         let removed = s.objects.remove(&id);
         s.services.release(id);
         s.effects.release(id);
+        s.messages.release(id);
         if let Some(obj) = removed
             && obj.interface() == "XMLHttpRequest"
         {

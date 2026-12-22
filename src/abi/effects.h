@@ -67,7 +67,7 @@ struct DataReply;
 struct Task {
   Id timer, realm;
   std::uint64_t resolver;
-  bool load;
+  bool load, delivery;
 };
 static_assert(sizeof(Task) == 24 && offsetof(Task, resolver) == 8);
 extern "C" {
@@ -78,8 +78,9 @@ bool bindings_cancel_load(Session*, Id root, Id realm) noexcept;
 bool bindings_begin_task(Session*, Id realm, DataReply*, Task*) noexcept;
 void bindings_discard_timer(Session*, Id realm, Id timer) noexcept;
 bool bindings_finish_timer(Session*, Id realm, bool completed) noexcept;
-std::uint64_t bindings_global(Session*) noexcept;
+std::uint64_t bindings_global(Session*, Id realm) noexcept;
 bool bindings_lifecycle(Session*, std::uint64_t, const char*, bool, Effect*) noexcept;
+bool bindings_begin_external_event(Session*, std::uint64_t target, std::uint64_t event, Effect*) noexcept;
 bool bindings_effect(Session*, Id slot, const EffectArgs*, Effect*) noexcept;
 bool bindings_observer_batch(Session*, Id realm, Effect*) noexcept;
 bool bindings_observer_deliver(Session*, std::uint64_t observer, Effect*) noexcept;

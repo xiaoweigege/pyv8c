@@ -11,7 +11,8 @@
 namespace pyv8c::bridge {
 using Info = v8::FunctionCallbackInfo<v8::Value>;
 struct State {
-  explicit State(v8::Isolate*, std::span<const std::uint8_t>);
+  explicit State(v8::Isolate*, std::span<const std::uint8_t>, std::uint64_t worker_id,
+                 const char* worker_url, Bindings::Wake, void* wake_data);
   ~State();
   v8::Isolate* const vm;
   View view{};

@@ -135,6 +135,7 @@ fn create(session: &mut Session, realm: u32, args: &[Arg<'_>]) -> Result<Request
                 .services
                 .loading
                 .origin(realm)
+                .or_else(|| session.messages.worker().map(|w| w.origin.as_str()))
                 .and_then(|s| http::resolve(s, None).ok())
                 .is_some_and(|doc| doc.origin() == url.origin())
             {

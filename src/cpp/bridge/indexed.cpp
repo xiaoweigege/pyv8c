@@ -126,7 +126,7 @@ struct Handlers {
                      ServiceReply* reply) {
     if (!flags) return false;
     if constexpr (!named) {
-      if (brand == state.view.window) {
+      if (brand == state.view.global && std::string_view(state.view.strings + state.view.interfaces[brand].name) == "Window") {
         Id target = bindings_child(state.session, state.RealmId(ctx), key);
         if (!target) return false;
         if (reply) {
@@ -244,7 +244,8 @@ struct Handlers {
     auto* state = Owner(info.Holder(), ctx);
     if (!state) return;
     ServiceReply reply{};
-    if (!named && info.Data().template As<Uint32>()->Value() == state->view.window) {
+    if (!named && info.Data().template As<Uint32>()->Value() == state->view.global &&
+        std::string_view(state->view.strings + state->view.interfaces[state->view.global].name) == "Window") {
       reply.kind = ServiceReply::Number;
       reply.number = bindings_child(state->session, state->RealmId(ctx), absent);
     } else {

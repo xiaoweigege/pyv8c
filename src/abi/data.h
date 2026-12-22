@@ -45,13 +45,32 @@ struct EngineAction {
 };
 static_assert(sizeof(EngineAction) == 32);
 enum class CloneStage : Id { Prepare, Serialized, Shared, Wasm, Failed };
-enum TransferFact : Id { Duplicate = 1, Other = 2, Detached = 4, NotDetachable = 8 };
+enum TransferFact : Id { Duplicate = 1, Other = 2, Detached = 4, NotDetachable = 8, CrossOwner = 16 };
+// All spans are borrowed only during submission. Rust owns the resulting
+// contiguous bytes, native snapshots and transfer decisions.
+struct ClonePacket {
+  std::uint64_t receiver;
+  Id slot, realm, caller;
+  const DataArg* args;
+  std::size_t arg_count;
+  const std::uint64_t* ports;
+  std::size_t port_count;
+  const DataObject* objects;
+  std::size_t object_count;
+  const std::uint8_t* bytes;
+  std::size_t byte_count;
+};
+static_assert(sizeof(ClonePacket) == 88 && offsetof(ClonePacket, args) == 24);
 extern "C" {
 bool bindings_data(Session*, Id slot, Id realm, std::uint64_t receiver, const DataArg*, std::size_t, DataReply*) noexcept;
 bool bindings_next_action(Session*, Id realm, std::uint64_t sequence, EngineAction*) noexcept;
 void bindings_cancel_deliveries(Session*, Id realm) noexcept;
 void bindings_data_drop(void*) noexcept;
 bool bindings_clone_object(Session*, std::uint64_t, DataObject*) noexcept;
+bool bindings_transferable(const Session*, std::uint64_t) noexcept;
+bool bindings_reserve_transfer(Session*, Id realm, DataObject*) noexcept;
+bool bindings_commit_transfer(Session*, Id realm, const std::uint64_t*, const DataObject*, std::size_t, DataReply*) noexcept;
+bool bindings_publish_graph(Session*, const ClonePacket*, DataReply*) noexcept;
 bool bindings_clone_step(Session*, CloneStage, Id facts, const char* reason, std::size_t length, DataReply*) noexcept;
 bool bindings_next(Session*, std::uint64_t source, std::uint64_t cursor, Iteration*) noexcept;
 void bindings_discard_delivery(Session*, Id realm, std::uint64_t ticket) noexcept;
