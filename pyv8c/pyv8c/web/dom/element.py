@@ -419,14 +419,18 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
             stack.extend(getattr(node, '_children', ()) or ())
         return right, bottom
     def get_clientWidth(self):
-        from .layout import document_has_layout, layout
+        from .layout import document_has_layout, layout_snapshot
+        from .scrollbars import vertical_scrollbar
         document = self.ownerDocument
         if not document_has_layout(document):
             return 0
         if (self.localName == 'html' and self.isConnected and document is not None
                 and document.get_documentElement() is self):
             return document.get_defaultView().get_innerWidth()
-        box = layout(self)
+        boxes, styles = layout_snapshot(document)
+        box = boxes.get(self)
+        if box is None:
+            return 0
         if self._is_table_box():
             return self._pixel_round(box.width)
         width = box.padding_box_width
@@ -436,19 +440,25 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
                 getattr(self, 'get_type', lambda: '')() in
                 ('text', 'search', 'password', 'tel', 'url', 'email', 'number')):
             width = max(0.0, width - box.padding.get('left', 0.0) - box.padding.get('right', 0.0))
+        width -= vertical_scrollbar(styles.get(self) or {}, box)
         return self._pixel_round(width)
     def get_clientHeight(self):
-        from .layout import document_has_layout, layout
+        from .layout import document_has_layout, layout_snapshot
+        from .scrollbars import horizontal_scrollbar
         document = self.ownerDocument
         if not document_has_layout(document):
             return 0
         if (self.localName == 'html' and self.isConnected and document is not None
                 and document.get_documentElement() is self):
             return document.get_defaultView().get_innerHeight()
-        box = layout(self)
+        boxes, styles = layout_snapshot(document)
+        box = boxes.get(self)
+        if box is None:
+            return 0
         if self._is_table_box():
             return self._pixel_round(box.height)
-        return self._pixel_round(box.padding_box_height)
+        height = box.padding_box_height - horizontal_scrollbar(styles.get(self) or {}, box)
+        return self._pixel_round(height)
     def get_scrollWidth(self):
         """Everything inside the box, overflow included, never less than the client box."""
         from .layout import layout

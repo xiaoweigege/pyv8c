@@ -548,6 +548,54 @@ class Document(_ParentNodeMixin, Node):
             from .selection import Selection
             selection = self._selection = Selection(document=self)
         return selection
+    def fn_caretPositionFromPoint(self, x=MISSING, y=MISSING, *_extra):
+        if x is MISSING:
+            raise missing_error('Document', 'caretPositionFromPoint', 2, 0, constructor=False)
+        if y is MISSING:
+            raise missing_error('Document', 'caretPositionFromPoint', 2, 1, constructor=False)
+        from .caret import position_from_point
+        position = position_from_point(self, number(x), number(y))
+        return pyv8.Null if position is None else position
+    def fn_caretRangeFromPoint(self, x=MISSING, y=MISSING, *_extra):
+        if x is MISSING:
+            raise missing_error('Document', 'caretRangeFromPoint', 2, 0, constructor=False)
+        if y is MISSING:
+            raise missing_error('Document', 'caretRangeFromPoint', 2, 1, constructor=False)
+        from .caret import range_from_point
+        found = range_from_point(self, number(x), number(y))
+        return pyv8.Null if found is None else found
+    def fn_queryCommandState(self, command=MISSING, *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'queryCommandState', 1, 0, constructor=False)
+        from .editing import query_command_state
+        return query_command_state(self, dom_string(command))
+    def fn_queryCommandSupported(self, command=MISSING, *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'queryCommandSupported', 1, 0, constructor=False)
+        from .editing import query_command_state
+        return str(dom_string(command)).strip().lower() in ('delete', 'forwarddelete', 'inserttext', 'selectall', 'bold', 'italic', 'underline', 'strikethrough')
+    def fn_queryCommandEnabled(self, command=MISSING, *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'queryCommandEnabled', 1, 0, constructor=False)
+        from .editing import is_editable
+        selection = self.fn_getSelection()
+        if selection.get_rangeCount() == 0:
+            return False
+        return is_editable(selection.fn_getRangeAt(0).get_startContainer())
+    def fn_queryCommandIndeterm(self, command=MISSING, *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'queryCommandIndeterm', 1, 0, constructor=False)
+        return False
+    def fn_queryCommandValue(self, command=MISSING, *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'queryCommandValue', 1, 0, constructor=False)
+        return ''
+    def fn_execCommand(self, command=MISSING, showUI=False, value="", *_extra):
+        if command is MISSING:
+            raise missing_error('Document', 'execCommand', 3, 0, constructor=False)
+        from .editing import exec_command
+        return exec_command(self, dom_string(command), bool(showUI),
+                            "" if value is None else dom_string(value))
     def fn_createRange(self, *_extra):
         from .range import Range
         return Range(document=self)

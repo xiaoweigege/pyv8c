@@ -176,8 +176,29 @@ def bitmap_source_image(source):
     for name in ("_bytes", "_body", "_buffer", "_image_bytes"):
         data = getattr(source, name, None)
         if isinstance(data, (bytes, bytearray)) and data:
-            return RasterImage.decode(bytes(data))
+            decoded = RasterImage.decode(bytes(data))
+            if decoded is not None:
+                return decoded
+            if _looks_like_svg(source, data):
+                from .svg_image import svg_image
+                return svg_image(bytes(data), dark=_prefers_dark(source))
     return None
+
+
+def _looks_like_svg(source, data):
+    kind = str(getattr(source, '_image_type', '') or '').split(';')[0].strip().lower()
+    if kind == 'image/svg+xml':
+        return True
+    head = bytes(data[:512]).lstrip()
+    return head[:5] == b'<?xml' or head[:5] == b'<svg ' or head[:4] == b'<svg'
+
+
+def _prefers_dark(source):
+    document = getattr(source, 'ownerDocument', None)
+    services = getattr(document, '_services', None)
+    from ....foundation.environment import environment_of
+    environment = environment_of(services)
+    return bool(getattr(getattr(environment, 'media', None), 'prefers_dark', False))
 
 
 def _resize_size(options, size):

@@ -97,6 +97,9 @@ class NavigationController:
             lifecycle.dispatch_page_hide(False)
             lifecycle.dispatch_visibility_hidden()
             lifecycle.dispatch_unload()
+        # Child browsing contexts belong to the document being replaced: stop their
+        # timers, requests and tasks now, as removing their frame would.
+        self.page._discard_child_frames()
         # A later document replaces the realm; the first one is the page's own.
         previous_origin = self.page.origin
         self.page._update_origin(url)
@@ -243,7 +246,8 @@ class NavigationController:
         return self._load(url, timeout=timeout, wait_until=wait_until, browser_initiated=True)
 
     def _load(self, url, *, timeout, wait_until, browser_initiated,
-              method="GET", body=None, content_type=None, user_activated=False):
+              method="GET", body=None, content_type=None, user_activated=False,
+              reload=False):
         """Load *url*, carrying whatever the request that asked for it must send.
 
         Only a browser-initiated navigation sends no ``Referer``; a user gesture
@@ -274,6 +278,9 @@ class NavigationController:
             request["body"] = body
         if content_type:
             request["content_type"] = content_type
+        if reload:
+            #: A reload revalidates the document, as Chrome's ``Cache-Control: max-age=0``.
+            request["cache"] = "no-cache"
         self.cancel()
         operation = NavigationOperation(Future())
         operation.future.navigation_operation = operation
@@ -353,7 +360,7 @@ class NavigationController:
         self.page.lifecycle.cancel_state_waiters()
 
     def request_navigation(self, url, *, method="GET", body=None,
-                           content_type=None, user_activated=False):
+                           content_type=None, user_activated=False, reload=False):
         """Queue a navigation a script, a link or a form submission asked for."""
         if self.page.closed or self.page.profile.closed:
             raise HostStateError("Page is closed")
@@ -366,7 +373,7 @@ class NavigationController:
                 self._load(target, timeout=30, wait_until="load",
                            browser_initiated=False, method=method, body=body,
                            content_type=content_type,
-                           user_activated=user_activated)
+                           user_activated=user_activated, reload=reload)
 
         self.page.tasks.post(navigate, TaskSource.NAVIGATION)
         return target

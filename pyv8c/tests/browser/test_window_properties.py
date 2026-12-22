@@ -125,3 +125,17 @@ async def test_named_property_visibility_respects_real_properties(page):
     })()''') == [True, True, True]
 
 
+
+async def test_cross_origin_frames_reach_children_by_name(page):
+    child = next(iter(page._owned.frames))
+    assert child.evaluate("""(() => {
+        const self = parent['namedFrame'];
+        return [self === window, parent.frames['namedFrame'] === window,
+                self.length === window.length];
+    })()""") == [True, True, True]
+    assert child.evaluate("""(() => {
+        try { return parent['missing']; } catch (e) { return [e.name, e.code]; }
+    })()""") == ['SecurityError', 18]
+    assert child.evaluate("""(() => {
+        try { return 'namedFrame' in parent; } catch (e) { return [e.name, e.code]; }
+    })()""") == ['SecurityError', 18]

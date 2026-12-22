@@ -44,3 +44,16 @@ async def test_closed_pages_release_retained_singleton_wrappers():
         assert not any(reference() is not None for reference in refs)
     finally:
         (await browser.close())
+
+async def test_document_expando_survives_gc_without_a_js_reference():
+    browser = (await Browser(stub_logging='off').__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        (await page.set_content('<!doctype html><body></body>', url='https://document.test/', wait_until="commit"))
+        page.evaluate("document.probe = () => 42; document.querySelector = () => 'wrapped'; true")
+        page.realm.executor.call(page.realm.v8_context.gc)
+        assert page.evaluate('document.probe()') == 42
+        assert page.evaluate("document.querySelector('body')") == 'wrapped'
+        assert page.evaluate('Object.prototype.hasOwnProperty.call(document, "querySelector")') is True
+    finally:
+        (await browser.close())

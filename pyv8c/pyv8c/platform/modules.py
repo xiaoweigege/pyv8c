@@ -31,7 +31,9 @@ class ModuleLoader:
         self.evaluations = {}
 
     def compile(self, source, url):
-        record, requests = self.context.compile_module(source, url)
+        from .scripting import script_is_opaque
+        opaque = script_is_opaque(self.page, url)
+        record, requests = self.context.compile_module(source, url, opaque)
         return record, {specifier: self.resolve(url, specifier) for specifier in requests}
 
     @staticmethod

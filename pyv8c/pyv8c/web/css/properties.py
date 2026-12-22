@@ -176,6 +176,7 @@ INHERITED_PROPERTIES = frozenset((
     "word-break", "overflow-wrap", "text-align",
     "border-collapse", "border-spacing", "text-transform", "cursor",
     "text-shadow", "list-style-type", "vertical-align", "-webkit-font-smoothing",
+    "color-scheme",
 ))
 
 

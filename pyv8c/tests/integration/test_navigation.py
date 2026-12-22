@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 
@@ -205,3 +206,32 @@ async def test_a_resource_that_fails_puts_its_reason_in_the_log():
     assert "http://example.test/app.js" in failed[0]
     assert "no such file" in failed[0]
 
+async def test_top_level_navigation_discards_previous_child_frames():
+    def document(body, url):
+        return Response(
+            f"<!doctype html><html><body>{body}</body></html>",
+            {"url": url, "headers": {"content-type": "text/html; charset=utf-8"}},
+        )
+
+    def loader(url, request):
+        if url.endswith("/child"):
+            return document("<script>window.__ticks = 0; setInterval(() => { window.__ticks++ }, 20)</script>", url)
+        if url.endswith("/start.html"):
+            return document("<iframe src='/child'></iframe>", url)
+        return document("next", url)
+
+    browser = (await Browser(resource_loader=loader).__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        await page.goto("http://example.test/start.html")
+        await asyncio.sleep(0.05)
+        child, = page._child_pages
+        await page.goto("http://example.test/next.html")
+
+        assert list(page._child_pages) == []
+        assert child._discarded is True
+        ticks = child.evaluate("window.__ticks")
+        await asyncio.sleep(0.1)
+        assert child.evaluate("window.__ticks") == ticks
+    finally:
+        await browser.close()

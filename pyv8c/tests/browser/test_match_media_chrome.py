@@ -134,3 +134,41 @@ async def test_resolution_rounds_fractional_device_scale_factor_to_binary32():
         ]""") == [True, True, True, True, False, False, True]
     finally:
         (await browser.close())
+
+
+async def test_capability_features_are_cumulative_and_profile_driven():
+    browser = await Browser(real_network=False, stub_logging="off", environment={
+        "screen.color_depth": 30, "media.prefers_color_scheme": "dark",
+    }).__aenter__()
+    try:
+        page = browser.new_profile().new_page()
+        await page.set_content("<body></body>", url="https://example.test/", wait_until="commit")
+        assert page.evaluate("""(() => {
+            const queries = [
+                '(color-gamut: srgb)', '(color-gamut: p3)', '(color-gamut: rec2020)',
+                '(dynamic-range: standard)', '(dynamic-range: high)',
+                '(prefers-color-scheme: dark)', '(prefers-color-scheme: light)',
+            ];
+            return queries.map(query => matchMedia(query).matches);
+        })()""") == [True, True, False, True, True, True, False]
+    finally:
+        await browser.close()
+
+
+async def test_capability_features_require_high_color_depth_by_default():
+    browser = await Browser(real_network=False, stub_logging="off", environment={
+        "screen.color_depth": 24, "media.prefers_color_scheme": "light",
+    }).__aenter__()
+    try:
+        page = browser.new_profile().new_page()
+        await page.set_content("<body></body>", url="https://example.test/", wait_until="commit")
+        assert page.evaluate("""(() => {
+            const queries = [
+                '(color-gamut: srgb)', '(color-gamut: p3)',
+                '(dynamic-range: standard)', '(dynamic-range: high)',
+                '(prefers-color-scheme: light)',
+            ];
+            return queries.map(query => matchMedia(query).matches);
+        })()""") == [True, False, True, False, True]
+    finally:
+        await browser.close()

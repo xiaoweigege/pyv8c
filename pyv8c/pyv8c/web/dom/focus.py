@@ -128,6 +128,14 @@ def focus_on_mousedown(node):
         if focusable(candidate):
             return _move_focus(document, candidate)
         candidate = getattr(candidate, "parentElement", None)
-    return _move_focus(document, None)
+    moved = _move_focus(document, None)
+    # A press inside a frame with no focusable target leaves the frame itself
+    # focused in its parent document, which is what makes document.hasFocus()
+    # true inside the frame.
+    window = getattr(getattr(document, "_services", None), "window", None)
+    frame = getattr(window, "_frame_element", None)
+    if frame is not None and getattr(frame, "isConnected", False):
+        _move_focus(frame.ownerDocument, frame)
+    return moved
 
 __all__ = ["active_element", "blur", "focus", "focus_on_mousedown", "focusable"]

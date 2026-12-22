@@ -7,6 +7,7 @@ from pyv8c import pyv8
 
 from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string, missing_error
+from ..page_errors import dom_exception
 from .utils import promise_receiver_error, settled
 
 __all__ = ["Keyboard", "KeyboardLayoutMap"]
@@ -45,6 +46,13 @@ class Keyboard:
         invalid = promise_receiver_error(self, Keyboard, 'getLayoutMap')
         if invalid is not None:
             return invalid
+        realm = getattr(self._services, 'realm_services', None)
+        allowed = getattr(realm, 'permission_allowed', None)
+        if allowed is not None and not allowed('keyboard-map'):
+            return settled(self._services, error=dom_exception(
+                'SecurityError',
+                'getLayoutMap() must be called from a top-level browsing context '
+                'or allowed by the permission policy.'))
         entries = None
         view = getattr(self._environment, "keyboard", None)
         if view is not None:

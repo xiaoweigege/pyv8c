@@ -44,6 +44,13 @@ _TEXT_PROPERTIES = frozenset((
     'font-size', 'font-family', 'font-style', 'font-weight', 'line-height', 'letter-spacing',
     'word-spacing', 'white-space', 'word-break', 'overflow-wrap', 'text-align', 'direction',
 ))
+#: Host-backed controls whose record reads state that setters may change without
+#: bumping the document's layout version.
+_HOST_BACKED_TAGS = frozenset(('input', 'textarea', 'select', 'canvas'))
+
+
+def _host_signature(node, tag):
+    return (node.get_width(), node.get_height()) if tag == 'canvas' else node.get_value()
 
 
 def _style_of(element, rules, cache):
@@ -217,6 +224,7 @@ class DocumentLayout:
         self.root = None
         self.journal_end = None
         self.full = True
+        self.host_values = {}
         self.dirty = set()
         self.capturing = False
         self._layout_cells = {}
@@ -242,8 +250,13 @@ class DocumentLayout:
         stamp.publish(geometry, used_css_abi, client_rect_abi)
         from pyv8c import pyv8
         cells = self._layout_cells
+        from .scrollbars import horizontal_scrollbar, vertical_scrollbar
         attach = getattr(stamp, "attach", None)
         for node, key in snapshot.boxes.keys_by_node.items():
+            style = snapshot.styles.get(node) or {}
+            box = snapshot.boxes.get(node)
+            if vertical_scrollbar(style, box) or horizontal_scrollbar(style, box):
+                continue
             cell = cells.get(key)
             if cell is None:
                 try:
@@ -421,9 +434,18 @@ class DocumentLayout:
             self.capturing = False
 
     def _capture(self, document, root, version, rules, animated, *, publish):
-        full = (self.full or animated or self.stamp is None or self.stamp == version
+        same_version = (not self.full and not animated and self.stamp == version
+                        and self.journal_end == version[0])
+        full = (self.full or animated or self.stamp is None
                 or self.stamp[1] != version[1] or self.journal_end != version[0])
         affected = set() if full else self._affected()
+        if same_version:
+            # An event boundary clears the published snapshot without touching any
+            # layout input; only host-backed controls whose state changed under one
+            # version need a fresh record.
+            affected.update(node for node, row in self.records.items()
+                            if row[3] in _HOST_BACKED_TAGS
+                            and _host_signature(node, row[3]) != self.host_values.get(node))
         styles = {}
         if not full:
             styles.update(self.styles)
@@ -490,6 +512,9 @@ class DocumentLayout:
         self.styles = styles
         self.dirty.clear()
         self.full = False
+        self.host_values = {node: _host_signature(node, row[3])
+                            for node, row in self.records.items()
+                            if row[3] in _HOST_BACKED_TAGS}
         if publish and not animated:
             document._layout_snapshot = _LayoutSnapshot(version, result, styles)
             if partial is not None and document._computed_style_snapshot is partial:

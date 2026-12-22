@@ -8,6 +8,7 @@ from pyv8c import pyv8
 
 from ..foundation.host_errors import HostStateError
 from ..foundation.tasks import TaskSource
+from ..foundation.urls import origin_tuple
 from ..foundation.error_policy import control_exceptions
 from .modules import ModuleFetchError, ModuleLoader
 
@@ -38,6 +39,16 @@ def _remember_program(key, data):
             _PROGRAM_CACHE_BYTES -= len(oldest)
 
 
+def script_is_opaque(page, filename):
+    """Whether a script's origin differs from its document, hiding its hash like Blink."""
+    page_origin = getattr(page, 'origin', None)
+    if not page_origin:
+        return False
+    if page_origin[0] == 'opaque':
+        return True
+    return origin_tuple(str(filename or page.url), inherited=page_origin) != page_origin
+
+
 class ScriptController:
     """Own script-queue state and execution; runs on the owning Page thread."""
 
@@ -48,7 +59,7 @@ class ScriptController:
         self.page = page
         self.queue = deque()
         self.defer = deque()
-        # (source, filename) -> pyv8.Script, most recently used last.
+        # (source, filename, opaque) -> pyv8.Script, most recently used last.
         self._compiled = {}
         # The realm this controller settles promises in; pinned so that a call in flight
         # keeps belonging to the document that made it, and dropped with that document.
@@ -97,11 +108,11 @@ class ScriptController:
         """Queue *callback* as a microtask, in FIFO with promise reactions."""
         return self._realm.enqueue_microtask(callback)
 
-    def evaluate(self, script, filename=None):
-        return self.run(self._evaluate_script, script, filename)
+    def evaluate(self, script, filename=None, *, opaque=False):
+        return self.run(self._evaluate_script, script, filename, opaque)
 
-    def _evaluate_script(self, script, filename):
-        return self.page.v8_context.exec_js(self._compiled_script(script, filename))
+    def _evaluate_script(self, script, filename, opaque=False):
+        return self.page.v8_context.exec_js(self._compiled_script(script, filename, opaque))
 
     def run(self, operation, *args):
         try:
@@ -118,16 +129,17 @@ class ScriptController:
         finally:
             self.page.executor.after_callback()
 
-    def _compiled_script(self, script, filename):
-        key = (str(script), filename)
+    def _compiled_script(self, script, filename, opaque=False):
+        key = (str(script), filename, opaque)
         compiled = self._compiled.get(key)
         if compiled is not None:
             self._compiled[key] = compiled
             return compiled
         # The source alone keys the shared cache. V8 checks the source against it.
-        shared_key = str(script)
+        shared_key = (str(script), opaque)
         cached = _cached_program(shared_key) if _PROGRAM_CACHE_ENABLED else None
-        compiled = pyv8.Script(self.page.v8_context, str(script), filename, compile_cache=cached)
+        compiled = pyv8.Script(self.page.v8_context, str(script), filename,
+                               compile_cache=cached, opaque=opaque)
         if cached is None and _PROGRAM_CACHE_ENABLED:
             _remember_program(shared_key, compiled.compile_cache)
         self._compiled[key] = compiled
@@ -156,7 +168,8 @@ class ScriptController:
         previous = document.current_script
         document.current_script = node
         try:
-            self.evaluate(source, filename=filename or self.page.url)
+            opaque = script_is_opaque(self.page, filename or self.page.url)
+            self.evaluate(source, filename=filename or self.page.url, opaque=opaque)
             return True
         except control_exceptions():
             raise

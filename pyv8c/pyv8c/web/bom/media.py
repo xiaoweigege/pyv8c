@@ -46,6 +46,14 @@ _FEATURE_VALUES = {
     'device-posture': ('continuous', 'folded'),
 }
 
+#: Capability features are cumulative: a display that reaches a level also matches
+#: every level below it.  ``screen.color_depth`` 30 (10-bit) is what a P3/HDR display
+#: reports; a lower depth stays at the lowest level.
+_FEATURE_LEVELS = {
+    'color-gamut': ('srgb', 'p3', 'rec2020'),
+    'dynamic-range': ('standard', 'high'),
+}
+
 
 def _pixels(text):
     """A media-query length in pixels, or None when it is not a length."""
@@ -87,7 +95,8 @@ def _compare(name, actual, wanted):
 
 
 def _matches_feature(name, value, width, height, screen_width, screen_height,
-                     dpr, color_depth):
+                     dpr, color_depth, prefers_color_scheme='light',
+                     color_gamut=None, dynamic_range=None):
     name, value = name.lower(), value.strip().lower()
     base = name.removeprefix("min-").removeprefix("max-")
     dimensions = {"width": width, "height": height,
@@ -122,8 +131,20 @@ def _matches_feature(name, value, width, height, screen_width, screen_height,
     if name == "orientation":
         return (value == ("landscape" if width > height else "portrait")
                 if value in ('landscape', 'portrait') else None)
+    levels = _FEATURE_LEVELS.get(name)
+    if levels is not None:
+        if value not in levels:
+            return None
+        actual = color_gamut if name == 'color-gamut' else dynamic_range
+        if actual is None:
+            actual = levels[1] if color_depth >= 30 else levels[0]
+        return levels.index(value) <= levels.index(actual)
     accepted = _FEATURE_VALUES.get(name, ())
-    return accepted[0] == value if value in accepted else None
+    if value not in accepted:
+        return None
+    if name == 'prefers-color-scheme':
+        return value == prefers_color_scheme
+    return accepted[0] == value
 
 
 def _split_query(text, separator, *, recover=False):
@@ -193,7 +214,8 @@ def _condition(text, features, depth=0):
 
 
 def evaluate(query, width, height, *, screen_width=None, screen_height=None,
-             dpr=1.0, color_depth=24):
+             dpr=1.0, color_depth=24, prefers_color_scheme='light',
+             color_gamut=None, dynamic_range=None):
     """Whether *query* holds for a viewport of this size; an unknown feature
     answers false, as a browser answers an unsupported feature.
     """
@@ -205,7 +227,8 @@ def evaluate(query, width, height, *, screen_width=None, screen_height=None,
     alternatives = _split_query(text, ',', recover=True)
     if alternatives is None:
         return False
-    features = (width, height, screen_width, screen_height, dpr, color_depth)
+    features = (width, height, screen_width, screen_height, dpr, color_depth,
+                prefers_color_scheme, color_gamut, dynamic_range)
     for alternative in alternatives:
         if alternative.startswith(('(', 'not (')):
             matches = _condition(alternative, features)
@@ -229,12 +252,16 @@ class MediaQueryList(EventTarget):
     """``matchMedia``'s answer: the query and whether it holds right now."""
 
     def __init__(self, query="", width=0, height=0, *, screen_width=None,
-                 screen_height=None, dpr=1.0, color_depth=24, **_):
+                 screen_height=None, dpr=1.0, color_depth=24,
+                 prefers_color_scheme='light', color_gamut=None, dynamic_range=None,
+                 **_):
         super().__init__()
         self._query = str(query)
         self._matches = evaluate(self._query, width, height,
                                  screen_width=screen_width, screen_height=screen_height,
-                                 dpr=dpr, color_depth=color_depth)
+                                 dpr=dpr, color_depth=color_depth,
+                                 prefers_color_scheme=prefers_color_scheme,
+                                 color_gamut=color_gamut, dynamic_range=dynamic_range)
 
     def get_media(self): return self._query
     def get_matches(self): return bool(self._matches)

@@ -63,6 +63,7 @@ CORE_CLASSES = (
     ('NodeRange', 'pyv8c.web.dom.range', 'NodeRange', None),
     ('Range', 'pyv8c.web.dom.range', 'Range', None),
     ('Selection', 'pyv8c.web.dom.selection', 'Selection', None),
+    ('CaretPosition', 'pyv8c.web.dom.caret', 'CaretPosition', None),
     ('DeviceMotionEvent', 'pyv8c.web.bom.motion', 'DeviceMotionEvent', None),
     ('DeviceMotionEventAcceleration', 'pyv8c.web.bom.motion', 'DeviceMotionEventAcceleration', None),
     ('DeviceMotionEventRotationRate', 'pyv8c.web.bom.motion', 'DeviceMotionEventRotationRate', None),

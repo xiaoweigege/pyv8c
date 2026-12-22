@@ -84,15 +84,23 @@ class WindowProperties(EventTarget):
                 if node.attributes.get("id") == name or (
                     node.localName in self._NAMED_TAGS and node.attributes.get("name") == name)]
 
+    def _named_frame_window(self, name):
+        """The child browsing context whose target name is *name*, if any."""
+        document = self._services.document_services.document
+        for frame in document.fn_querySelectorAll("iframe"):
+            if frame.attributes.get("name") == name and frame._child_services is not None:
+                return Window._accessor_window(self)._view(frame._child_services.window)
+        return None
+
     def __v8_property_name_get__(self, name):
         if not isinstance(name, str) or not name:
             return None
         self._require_same_origin()
         document = self._services.document_services.document
         # Child browsing-context names take precedence over matching elements.
-        for frame in document.fn_querySelectorAll("iframe"):
-            if frame.attributes.get("name") == name and frame._child_services is not None:
-                return Window._accessor_window(self)._view(frame._child_services.window)
+        frame_window = self._named_frame_window(name)
+        if frame_window is not None:
+            return frame_window
         matches = self._named_elements(name)
         if not matches:
             return None
@@ -417,7 +425,9 @@ class Window(_SchedulingMixin, WindowProperties):
         if name in _CROSS_ORIGIN_METHOD_LENGTHS:
             return getattr(self, "fn_" + name)
         if name == "then": return pyv8.Undefined
-        return None
+        # Chrome lets a cross-origin frame reach child browsing contexts by name
+        # (``parent['frameName']``), while ``in`` and id-only lookups still throw.
+        return self._named_frame_window(name)
 
     def __v8_cross_origin_denied__(self, accessor):
         """V8 refused an access before any handler saw it: raise what a browser reports."""
@@ -693,7 +703,7 @@ class Window(_SchedulingMixin, WindowProperties):
 
     # Same-realm [SameObject] reads are answered from the value the first call kept.
     # Another realm still runs these getters, including the same-origin check.
-    get_performance.__v8_native__ = get_crypto.__v8_native__ = "same_object"
+    get_performance.__v8_native__ = get_crypto.__v8_native__ = get_document.__v8_native__ = "same_object"
 
     def get_customElements(self):
         self._require_same_origin()
@@ -768,9 +778,13 @@ class Window(_SchedulingMixin, WindowProperties):
             raise missing_error('Window', 'matchMedia', 1, 0, constructor=False)
         self._require_same_origin()
         screen = self._environment.screen
+        display = self._environment.display
         return MediaQueryList(dom_string(query), self.innerWidth, self.innerHeight,
                               screen_width=screen.width, screen_height=screen.height,
-                              dpr=self.devicePixelRatio, color_depth=screen.color_depth)
+                              dpr=self.devicePixelRatio, color_depth=screen.color_depth,
+                              prefers_color_scheme=display.prefers_color_scheme,
+                              color_gamut=display.color_gamut,
+                              dynamic_range=display.dynamic_range)
     def fn_createImageBitmap(self, image=MISSING, *arguments):
         from ..graphics.canvas.bitmap import create_image_bitmap
         return create_image_bitmap('Window', image, arguments, getattr(self, '_services', None))

@@ -598,6 +598,14 @@ class CSSStyleDeclaration:
         if used is None or used(element, 'width') is None:
             self._computed_size_cell = None
             return None
+        from ..dom.scrollbars import horizontal_scrollbar, vertical_scrollbar
+        from .cascade import _document_style
+        style = getattr(getattr(document, '_layout_snapshot', None), 'styles', {}).get(element) \
+            or _document_style(element, document)
+        box = boxes.get(element)
+        if vertical_scrollbar(style, box) or horizontal_scrollbar(style, box):
+            self._computed_size_cell = None
+            return None
         key = boxes.keys_by_node.get(element)
         stamp = getattr(getattr(document, '_native_layout_document', None), 'geometry_stamp', None)
         if key is None or stamp is None:

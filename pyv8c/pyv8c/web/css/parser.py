@@ -486,11 +486,15 @@ def _top_level_important(value):
     return False
 
 
+#: Blink accepts its focus-ring color keyword anywhere a color is taken.
+FOCUS_RING_COLOR = '-webkit-focus-ring-color'
+
 def valid_color(value):
     """Recognize color keywords, hexadecimal colors and CSS color functions."""
     value = str(value).strip().lower()
     if value in NAMED_COLORS or value in SYSTEM_COLORS or value in (
-            'currentcolor', 'inherit', 'initial', 'unset', 'revert', 'revert-layer'):
+            FOCUS_RING_COLOR, 'currentcolor', 'inherit', 'initial', 'unset',
+            'revert', 'revert-layer'):
         return True
     if re.fullmatch(r'#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})', value):
         return True
@@ -498,13 +502,40 @@ def valid_color(value):
                              r'color-mix|light-dark|device-cmyk|var)\(.+\)', value, re.S))
 
 
+#: Longhands that take a single color, so a value outside that grammar is dropped.
+_SINGLE_COLOR_PROPERTIES = frozenset((
+    'color', 'background-color', 'outline-color', 'caret-color', 'accent-color',
+    'column-rule-color', 'text-decoration-color', 'text-emphasis-color',
+    'flood-color', 'lighting-color', 'stop-color', '-webkit-text-fill-color',
+    '-webkit-text-stroke-color', '-webkit-tap-highlight-color',
+))
+
+#: Values each color property accepts besides a color.
+_COLOR_EXTRA_KEYWORDS = {
+    'outline-color': frozenset(('auto',)),
+    'caret-color': frozenset(('auto',)),
+    'accent-color': frozenset(('auto',)),
+    'column-rule-color': frozenset(('currentcolor',)),
+}
+
 def _color_declaration(name, value):
-    if name != 'color' or not value:
+    """Validate a color-property value and lowercase the keywords Chrome serializes."""
+    if not value:
         return value
-    if not valid_color(value):
+    if not (name in _SINGLE_COLOR_PROPERTIES
+            or (name.startswith('border-') and name.endswith('-color'))):
+        return value
+    stripped = str(value).strip()
+    lowered = stripped.lower()
+    if lowered in ('currentcolor', 'inherit', 'initial', 'unset', 'revert', 'revert-layer'):
+        return lowered
+    if lowered in _COLOR_EXTRA_KEYWORDS.get(name, ()):
+        return lowered
+    if not valid_color(stripped):
         return None
-    lowered = value.lower()
-    return lowered if lowered in NAMED_COLORS or lowered in SYSTEM_COLORS else value
+    if lowered in NAMED_COLORS or lowered in SYSTEM_COLORS or lowered == FOCUS_RING_COLOR:
+        return lowered
+    return value
 
 
 def parse_declarations(raw):

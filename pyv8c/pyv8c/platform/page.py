@@ -1034,6 +1034,13 @@ class Page:
         attempt(self.services.websocket_services.retire)
         self._cancel_pending_work(attempt)
 
+    def _discard_child_frames(self):
+        """Stop every child browsing context of the document this page is leaving."""
+        for child in tuple(self._child_pages):
+            self._child_pages.discard(child)
+            child._discard_child_frames()
+            child._discard_frame()
+
     def _close_owner(self):
         if self.closed:
             return

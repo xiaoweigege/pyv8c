@@ -62,7 +62,8 @@ MaybeLocal<Module> resolve_module(Local<Context> context, Local<String> specifie
 PyObject* context_compile_module(context_c* self, PyObject* args)
 {
     PyObject *source, *filename;
-    if (!PyArg_ParseTuple(args, "UU", &source, &filename)) return nullptr;
+    int opaque = 0;
+    if (!PyArg_ParseTuple(args, "UU|p", &source, &filename, &opaque)) return nullptr;
     ExecutionScope execution(self);
     if (!execution) return nullptr;
     auto* isolate = execution.isolate();
@@ -71,7 +72,7 @@ PyObject* context_compile_module(context_c* self, PyObject* args)
     Local<Value> text = js_from_py(source, context);
     Local<Value> name = js_from_py(filename, context);
     if (text.IsEmpty() || name.IsEmpty()) return nullptr;
-    ScriptOrigin origin(name, 0, 0, false, -1, {}, false, false, true);
+    ScriptOrigin origin(name, 0, 0, false, -1, {}, opaque != 0, false, true);
     ScriptCompiler::Source input(text.As<String>(), origin);
     Local<Module> module;
     bool compiled = without_gil([&] {

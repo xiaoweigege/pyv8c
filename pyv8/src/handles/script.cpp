@@ -102,11 +102,12 @@ script_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
     if (!runtime_manager.ensure_initialized())
         return NULL;
     context_c *py_ctx;
-    static const char *keywords[] = {"context", "source", "filename", "compile_cache", NULL};
+    static const char *keywords[] = {"context", "source", "filename", "compile_cache", "opaque", NULL};
     PyObject *source;
     PyObject *filename = Py_None;
     PyObject *compile_cache = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|OO", (char **) keywords, &py_ctx, &source, &filename, &compile_cache)) {
+    int opaque = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|OOp", (char **) keywords, &py_ctx, &source, &filename, &compile_cache, &opaque)) {
         return NULL;
     }
     if (compile_cache != Py_None && !PyBytes_Check(compile_cache)) {
@@ -117,13 +118,13 @@ script_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
         PyErr_SetString(PyExc_TypeError, "context must be an active Context instance");
         return NULL;
     }
-    return script_from_source(type, py_ctx, source, filename, nullptr, compile_cache);
+    return script_from_source(type, py_ctx, source, filename, nullptr, compile_cache, opaque != 0);
 }
 
 PyObject*
 script_from_source(PyTypeObject* type, context_c* py_ctx, PyObject* source,
                    PyObject* filename, DeadlineScope* inherited_budget,
-                   PyObject* compile_cache)
+                   PyObject* compile_cache, bool opaque)
 {
     ExecutionScope execution(py_ctx);
     if (!execution) return nullptr;
@@ -147,7 +148,7 @@ script_from_source(PyTypeObject* type, context_c* py_ctx, PyObject* source,
     const bool supplied = compile_cache != nullptr && compile_cache != Py_None
                           && PyBytes_Size(compile_cache) > 0;
     bool cache_used = false;
-    MaybeLocal<UnboundScript> maybe_script = script_compile(context, source, filename, compile_cache, &cache_used);
+    MaybeLocal<UnboundScript> maybe_script = script_compile(context, source, filename, compile_cache, &cache_used, opaque);
     timeout_guard.stop();
     PY_PROPAGATE_JS;
     if (timeout_guard.terminated()) {
@@ -201,7 +202,7 @@ script_from_source(PyTypeObject* type, context_c* py_ctx, PyObject* source,
 
 MaybeLocal<UnboundScript> 
 script_compile(Local<Context> context, PyObject *source, PyObject *filename,
-               PyObject* compile_cache, bool* cache_used)
+               PyObject* compile_cache, bool* cache_used, bool opaque)
 {
     Isolate* isolate = v8_compat::context_isolate(context);
     EscapableHandleScope hs(isolate);
@@ -218,12 +219,13 @@ script_compile(Local<Context> context, PyObject *source, PyObject *filename,
     const auto options = cached == nullptr ? ScriptCompiler::kNoCompileOptions
                                            : ScriptCompiler::kConsumeCodeCache;
     if (filename != Py_None) {
-        ScriptOrigin origin(js_from_py(filename, context));
+        ScriptOrigin origin(js_from_py(filename, context), 0, 0, false, -1, {}, opaque, false, false);
         ScriptCompiler::Source js_source(js_from_py(source, context).As<String>(), origin, cached);
         maybe_script = without_gil([&] { return ScriptCompiler::CompileUnboundScript(isolate, &js_source, options); });
         if (cache_used != nullptr && supplied) *cache_used = !js_source.GetCachedData()->rejected;
     } else {
-        ScriptCompiler::Source js_source(js_from_py(source, context).As<String>(), ScriptOrigin(Local<Value>()), cached);
+        ScriptOrigin unnamed(Local<Value>(), 0, 0, false, -1, {}, opaque, false, false);
+        ScriptCompiler::Source js_source(js_from_py(source, context).As<String>(), unnamed, cached);
         maybe_script = without_gil([&] { return ScriptCompiler::CompileUnboundScript(isolate, &js_source, options); });
         if (cache_used != nullptr && supplied) *cache_used = !js_source.GetCachedData()->rejected;
     }

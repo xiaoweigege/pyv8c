@@ -18,7 +18,8 @@ from .properties import INHERITED_PROPERTIES, TAG_INHERITED_DEFAULTS, initial_va
 from .colors import SYSTEM_COLORS
 from .parser import (_box_values, _space_parts, parse_border_radius_shorthand,
                      parse_declarations, parse_outline_shorthand, valid_color,
-                     OUTLINE_LONGHAND_NAMES, _BORDER_RADIUS_CORNERS)
+                     OUTLINE_LONGHAND_NAMES, _BORDER_RADIUS_CORNERS, FOCUS_RING_COLOR)
+from ..dom.scrollbars import horizontal_scrollbar, vertical_scrollbar
 from .stylesheet import stylesheet_source
 from .colors import NAMED_COLORS
 from .selectors import parse as parse_selector, matches_group
@@ -92,7 +93,15 @@ def _parsed_inline(raw):
     return tuple(parse_declarations(raw))
 
 
+#: System font keywords; Chrome resolves them to the platform UI font at 16px.
+_SYSTEM_FONT_KEYWORDS = frozenset((
+    'caption', 'icon', 'menu', 'message-box', 'small-caption', 'status-bar'))
+
 def _font_longhands(value):
+    if str(value).strip().lower() in _SYSTEM_FONT_KEYWORDS:
+        return {'font-size': '16px', 'line-height': 'normal', 'font-family': 'Arial',
+                'font-style': 'normal', 'font-weight': '400', 'font-variant': 'normal',
+                'font-stretch': '100%'}
     match = re.search(r'(?<![\w.-])((?:\d+(?:\.\d*)?|\.\d+)(?:px|pt|pc|em|rem|%|in|cm|mm)|'
                       r'xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)'
                       r'(?:\s*/\s*([^\s]+))?\s+(.+)$', str(value), re.I)
@@ -284,7 +293,8 @@ def _cascade(element, rules, cache=None):
         elif input_type in ('button', 'submit', 'reset', 'color', 'checkbox', 'radio', 'range', 'file',
                           'text', 'search', 'password', 'tel', 'email', 'url', 'time'):
             values.update({'font-family': 'Arial', 'font-size': '13.3333px',
-                           'box-sizing': 'border-box'})
+                           'box-sizing': 'border-box',
+                           'color': 'rgb(16, 16, 16)' if input_type == 'range' else 'rgb(0, 0, 0)'})
             if input_type in ('button', 'submit', 'reset'):
                 values.update({'padding': '1px 6px', 'border-width': '2px', 'text-align': 'center'})
             elif input_type == 'color':
@@ -298,7 +308,11 @@ def _cascade(element, rules, cache=None):
                 values.update({'padding': '0px', 'border-width': '0px'})
     if tag_name in ('select', 'option', 'button'):
         # Chrome's form controls use the platform small control font (Arial on macOS).
-        values.update({'font-family': 'Arial', 'font-size': '13.3333px'})
+        values.update({'font-family': 'Arial', 'font-size': '13.3333px',
+                       'color': 'rgb(0, 0, 0)'})
+    elif tag_name == 'textarea':
+        values.update({'font-family': 'monospace', 'font-size': '13.3333px',
+                       'color': 'rgb(0, 0, 0)'})
     if tag_name == 'progress':
         size = _px(values.get('font-size', '16px'), 16) or 16
         values.update({
@@ -466,13 +480,19 @@ def _cascade(element, rules, cache=None):
     # declarations applied here need conversion, with the full map as var input.
     if matched:
         values = resolve_computed_values(values)
+    def system_color(name, fallback):
+        """Resolve a system color keyword against this element's used color scheme."""
+        if name == FOCUS_RING_COLOR:
+            scheme = str(values.get('color-scheme', 'normal')).lower().split()
+            return 'rgb(153, 200, 255)' if ('dark' in scheme and 'light' not in scheme) else 'rgb(0, 95, 204)'
+        return SYSTEM_COLORS.get(name, fallback)
     color = values.get("color", "rgb(0, 0, 0)")
     if isinstance(color, str):
         lowered = color.strip().lower()
         if lowered == "currentcolor":
             color = inherited.get("color", "rgb(0, 0, 0)") if parent is not None else "rgb(0, 0, 0)"
-        elif lowered in SYSTEM_COLORS:
-            color = SYSTEM_COLORS[lowered]
+        elif lowered in SYSTEM_COLORS or lowered == FOCUS_RING_COLOR:
+            color = system_color(lowered, color)
         elif lowered in NAMED_COLORS:
             color = _named_color_rgb(lowered)
         values["color"] = color
@@ -487,8 +507,8 @@ def _cascade(element, rules, cache=None):
         lowered = value.strip().lower()
         if lowered == 'currentcolor':
             values[name] = color
-        elif lowered in SYSTEM_COLORS:
-            values[name] = SYSTEM_COLORS[lowered]
+        elif lowered in SYSTEM_COLORS or lowered == FOCUS_RING_COLOR:
+            values[name] = system_color(lowered, value)
         elif lowered in NAMED_COLORS:
             values[name] = _named_color_rgb(lowered)
     declared_size = values.get("font-size", "16px")
@@ -759,6 +779,33 @@ _USED_SIZE_NAMES = frozenset({'width', 'height', 'inline-size', 'block-size'})
 _UNRENDERED_VALUES = dict.fromkeys(COMPUTED_NAMES, '')
 
 
+def _scrollbar_size_text(name, text, values, box):
+    """Subtract reserved scrollbar thickness from a native used size string."""
+    if not isinstance(text, str) or not text.endswith('px'):
+        return text
+    vertical_mode = str(values.get('writing-mode', 'horizontal-tb')).strip().lower() in _VERTICAL_WRITING_MODES
+    inline_axis = ('height' if vertical_mode else 'width')
+    if name in ('width', 'height'):
+        axis = name
+    elif name in ('inline-size', 'inlineSize'):
+        axis = 'inline'
+    elif name in ('block-size', 'blockSize'):
+        axis = 'block'
+    else:
+        return text
+    if axis == 'inline':
+        axis = inline_axis
+    elif axis == 'block':
+        axis = 'height' if vertical_mode else 'width'
+    thickness = vertical_scrollbar(values, box) if axis == 'width' else horizontal_scrollbar(values, box)
+    if not thickness:
+        return text
+    try:
+        pixels = float(text[:-2])
+    except ValueError:
+        return text
+    return f'{max(0.0, pixels - thickness):.12g}px'
+
 def computed_style_object(element, *, layout_snapshot):
     """Return a live declaration. Only resolved sizes and full serialization need boxes."""
     def read(name):
@@ -774,7 +821,9 @@ def computed_style_object(element, *, layout_snapshot):
             if used is not None:
                 value = used(element, name)
                 if value is not None:
-                    return {name: value}
+                    style = styles.get(element) or _document_style(element, document)
+                    box = boxes.get(element)
+                    return {name: _scrollbar_size_text(name, value, style, box)}
             return _resolved_view(element, styles.get(element) or _document_style(element, document),
                                   boxes.get(element), name)
         if name is None:
@@ -823,6 +872,10 @@ def _resolved_view(element, computed, box, property_name):
             if values.get('box-sizing', 'content-box') != 'border-box':
                 extent -= sum(box.padding.get(side, 0) + box.border.get(side, 0)
                               for side in sides)
+            if name == 'width':
+                extent -= vertical_scrollbar(values, box)
+            else:
+                extent -= horizontal_scrollbar(values, box)
             values[name] = f'{max(0.0, extent):.12g}px'
     # Blink's resolved margins and paddings are used values: percentages and
     # viewport units become pixels and auto margins take what layout gave them.

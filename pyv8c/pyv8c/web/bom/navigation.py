@@ -5,6 +5,7 @@ assigns an entry's URL into ``location``.  A same-document (fragment) change is
 committed without rebuilding the document, firing ``hashchange`` and no load events.
 """
 
+import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from pyv8c import pyv8
@@ -18,6 +19,11 @@ from ..dom.events import EventTarget, HashChangeEvent, PopStateEvent, _install_h
 from .utils import document_key
 
 __all__ = ["Location", "History", "Navigation", "NavigationHistoryEntry"]
+
+
+def _has_sticky_activation(window):
+    """Whether a trusted user gesture has activated *window* (sticky activation)."""
+    return time.monotonic() >= getattr(window, "_last_activation_time", float("inf"))
 
 
 #: Location components backed by a real setter; protocol/host/hostname/port keep
@@ -74,7 +80,8 @@ class Location:
             return
         if self._load_frame_target(target):
             return
-        self._services.document_services.request_navigation(target)
+        self._services.document_services.request_navigation(
+            target, user_activated=_has_sticky_activation(self._services.document_services.window))
     def _load_frame_target(self, target):
         """A frame navigates by loading that frame again; a top window has no frame."""
         frame = getattr(self._window, "_frame_element", None)
@@ -139,14 +146,18 @@ class Location:
             return
         if self._load_frame_target(target):
             return
-        self._services.document_services.request_navigation(target)
+        self._services.document_services.request_navigation(
+            target, user_activated=_has_sticky_activation(self._services.document_services.window))
     def fn_reload(self, *_extra):
         #: Cross-origin like ``assign``: a page may not reload a window it cannot read.
         self._require_access()
         if self._load_frame_target(self.href):
             return
         if self._services is not None:
-            self._services.document_services.request_navigation(self.href)
+            #: A reload carries ``Cache-Control: max-age=0`` and, once the page has
+            #: been activated, ``Sec-Fetch-User: ?1``, as Chrome's reload does.
+            self._services.document_services.request_navigation(
+                self.href, user_activated=_has_sticky_activation(self._services.document_services.window), reload=True)
     def get_origin(self):
         p = self._parts(); return f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else "null"
     def get_protocol(self): return self._parts().scheme + ":"

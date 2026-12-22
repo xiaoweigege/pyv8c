@@ -51,11 +51,14 @@ PLAY_CONTAINERS = {
     "audio/x-wav": ("maybe", ("1",)),
     "audio/x-m4a": ("maybe", ("mp4a",)),
     "audio/x-mpegurl": ("maybe", ("mp4a", "mp3")),
+    "audio/mpegurl": ("maybe", ("mp4a", "mp3")),
     "audio/webm": ("maybe", ("vorbis", "opus")),
     "video/mp4": ("maybe", ("avc1", "avc3", "hvc1", "hev1", "vp09", "av01", "mp4a", "opus",
                             "flac", "mp3")),
     "video/webm": ("maybe", ("vp8", "vp9", "vp09", "av01", "opus", "vorbis")),
     "video/ogg": ("maybe", ("opus", "vorbis", "vp8", "flac")),
+    "video/3gpp": ("maybe", ("avc1", "avc3", "mp4a")),
+    "video/x-matroska": ("maybe", ("vp8", "avc1", "avc3", "mp4a")),
     "application/ogg": ("maybe", ("vorbis", "opus", "flac", "vp8")),
 }
 

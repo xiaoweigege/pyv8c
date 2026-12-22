@@ -334,7 +334,37 @@ class Range(NodeRange):
         finish = min(count, finish)
         return tuple(children[index] for index in range(begin, finish))
 
+    def fn_selectNodeContents(self, node=MISSING, *_extra):
+        if node is MISSING:
+            raise missing_error("Range", "selectNodeContents", 1, 0, constructor=False)
+        node = interface_value(node, "Node", "Range", "selectNodeContents", 1)
+        if getattr(node, "nodeType", None) == Node.DOCUMENT_TYPE_NODE:
+            raise dom_exception(
+                "InvalidNodeTypeError",
+                "Failed to execute 'selectNodeContents' on 'Range': the given Node is a DocumentType Node.")
+        if getattr(node, "nodeType", None) in (Node.TEXT_NODE, Node.COMMENT_NODE,
+                                                Node.PROCESSING_INSTRUCTION_NODE,
+                                                Node.CDATA_SECTION_NODE):
+            self._place(node, 0, node, len(node.nodeValue or ""))
+        else:
+            self._place(node, 0, node, len(getattr(node, "_children", ()) or ()))
+
+    def _text_rects(self):
+        start, end = self._node("start"), self._node("end")
+        if start is None or end is None:
+            return ()
+        if getattr(start, "nodeType", None) not in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE,
+                                                     Node.COMMENT_NODE) and \
+                getattr(end, "nodeType", None) not in (Node.TEXT_NODE, Node.CDATA_SECTION_NODE,
+                                                       Node.COMMENT_NODE):
+            return ()
+        from .text_boxes import text_range_rects
+        return text_range_rects(start, self._offset("start"), end, self._offset("end"))
+
     def fn_getClientRects(self, *_extra):
+        text_rects = self._text_rects()
+        if text_rects:
+            return DOMRectList(values=tuple(DOMRect(*rect) for rect in text_rects))
         rects = []
         for node in self._selected_children():
             if not is_element(node):

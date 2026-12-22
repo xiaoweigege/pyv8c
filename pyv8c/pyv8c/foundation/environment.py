@@ -249,6 +249,15 @@ def _enum(*allowed):
     return validate
 
 
+def _optional_enum(*allowed):
+    """An enum that is absent unless the profile sets it; ``None`` means derive it."""
+    validate = _enum(*allowed)
+
+    def optional(value):
+        return None if value is None else validate(value)
+    return optional
+
+
 def _brands(value):
     brands = tuple(_brand(entry) for entry in value)
     return brands
@@ -467,6 +476,11 @@ FIELDS: tuple[Field, ...] = (
     Field("media.devices", _tokens, True),
     #: ``getSupportedConstraints()``: which constraint names this build answers for.
     Field("media.constraints", _tokens, True),
+    #: ``matchMedia`` preferences: color scheme is the profile's; the two display
+    #: capabilities default to ``None``, meaning derive them from ``screen.color_depth``.
+    Field("media.prefers_color_scheme", _enum("light", "dark"), default="light"),
+    Field("media.color_gamut", _optional_enum("srgb", "p3", "rec2020"), default=None),
+    Field("media.dynamic_range", _optional_enum("standard", "high"), default=None),
     #: The voices ``speechSynthesis.getVoices()`` lists: installed on the machine, not built in.
     Field("speech.voices", _voices, True),
     Field("permissions.names", _tokens, True),
@@ -639,6 +653,15 @@ class MediaView:
 
 
 @dataclass(frozen=True)
+class DisplayView:
+    """What ``matchMedia`` answers about display preferences and capabilities."""
+
+    prefers_color_scheme: str
+    color_gamut: str | None
+    dynamic_range: str | None
+
+
+@dataclass(frozen=True)
 class SpeechView:
     """The synthesiser's voices: installed on the machine, so a profile is the only source."""
 
@@ -766,7 +789,7 @@ class BrowserEnvironment:
         "_explicit", "_resolved",
         "viewport", "screen", "geolocation", "connection", "battery", "storage",
         "bluetooth", "client_hints", "plugins", "webgl", "keyboard", "media",
-        "speech", "permissions", "gpu", "fonts",
+        "display", "speech", "permissions", "gpu", "fonts",
     )
 
     def __init__(self, data=None, *, base=None):
@@ -841,6 +864,10 @@ class BrowserEnvironment:
             tuple(values["media.hardware_encode"] or ()),
             tuple(values["media.devices"] or ()),
             tuple(values["media.constraints"] or ()),
+        ))
+        object.__setattr__(self, "display", DisplayView(
+            values["media.prefers_color_scheme"], values["media.color_gamut"],
+            values["media.dynamic_range"],
         ))
         object.__setattr__(self, "speech", SpeechView(
             tuple(values["speech.voices"] or ())))

@@ -372,12 +372,1093 @@
     "width",
     "zoom"
   ],
+  "media.prefers_color_scheme": "light",
   "speech.voices": [
+    {
+      "name": "婷婷",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": true
+    },
+    {
+      "name": "Albert",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Alice",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Alva",
+      "lang": "sv-SE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Amélie",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Amira",
+      "lang": "ms-MY",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Anna",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Bad News",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Bahh",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Bells",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Boing",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Bubbles",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Carmit",
+      "lang": "he-IL",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Cellos",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Damayanti",
+      "lang": "id-ID",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Daniel",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Daria",
+      "lang": "bg-BG",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Eddy (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Ellen",
+      "lang": "nl-BE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Flo (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Fred",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Geeta",
+      "lang": "te-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Good News",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandma (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Grandpa (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Ioana",
+      "lang": "ro-RO",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Jacques",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Jester",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Joana",
+      "lang": "pt-PT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Junior",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Kanya",
+      "lang": "th-TH",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Karen",
+      "lang": "en-AU",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Kathy",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Kyoko",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Lana",
+      "lang": "hr-HR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Laura",
+      "lang": "sk-SK",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Lekha",
+      "lang": "hi-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Lesya",
+      "lang": "uk-UA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Linh",
+      "lang": "vi-VN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Luciana",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Majed",
+      "lang": "ar-001",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Melina",
+      "lang": "el-GR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Milena",
+      "lang": "ru-RU",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Moira",
+      "lang": "en-IE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Montse",
+      "lang": "ca-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Mónica",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Nora",
+      "lang": "nb-NO",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Organ",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Paulina",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Piya",
+      "lang": "bn-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Ralph",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Reed (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rishi",
+      "lang": "en-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Rocko (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Samantha",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sandy (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Sara",
+      "lang": "da-DK",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Satu",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (中文（中国大陆）)",
+      "lang": "zh-CN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (中文（台湾）)",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (德语（德国）)",
+      "lang": "de-DE",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (英语（英国）)",
+      "lang": "en-GB",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (英语（美国）)",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (西班牙语（西班牙）)",
+      "lang": "es-ES",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (西班牙语（墨西哥）)",
+      "lang": "es-MX",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (芬兰语（芬兰）)",
+      "lang": "fi-FI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (法语（加拿大）)",
+      "lang": "fr-CA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (法语（法国）)",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (意大利语（意大利）)",
+      "lang": "it-IT",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (日语（日本）)",
+      "lang": "ja-JP",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (韩语（韩国）)",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Shelley (葡萄牙语（巴西）)",
+      "lang": "pt-BR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Soumya",
+      "lang": "kn-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Superstar",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Tessa",
+      "lang": "en-ZA",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Thomas",
+      "lang": "fr-FR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Tina",
+      "lang": "sl-SI",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Trinoids",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Tünde",
+      "lang": "hu-HU",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Vani",
+      "lang": "ta-IN",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Whisper",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Wobble",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Xander",
+      "lang": "nl-NL",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Yelda",
+      "lang": "tr-TR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Yuna",
+      "lang": "ko-KR",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Zarvox",
+      "lang": "en-US",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Zosia",
+      "lang": "pl-PL",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "Zuzana",
+      "lang": "cs-CZ",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "善怡",
+      "lang": "yue-HK",
+      "local_service": true,
+      "default": false
+    },
+    {
+      "name": "美嘉",
+      "lang": "zh-TW",
+      "local_service": true,
+      "default": false
+    },
     {
       "name": "Google Deutsch",
       "lang": "de-DE",
       "local_service": false,
-      "default": true
+      "default": false
     },
     {
       "name": "Google US English",

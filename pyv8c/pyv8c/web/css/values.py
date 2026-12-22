@@ -199,6 +199,24 @@ def _arithmetic(text):
                 return _blink_trig(node.func.id, arguments[0])
             if node.func.id == 'sqrt' and len(arguments) == 1:
                 return math.sqrt(arguments[0])
+            if node.func.id == 'log' and len(arguments) == 1:
+                return math.log(arguments[0])
+            if node.func.id == 'pow' and len(arguments) == 2:
+                return math.pow(arguments[0], arguments[1])
+            if node.func.id == 'exp' and len(arguments) == 1:
+                return math.exp(arguments[0])
+            if node.func.id == 'abs' and len(arguments) == 1:
+                return abs(arguments[0])
+            if node.func.id == 'sign' and len(arguments) == 1:
+                return math.copysign(1.0, arguments[0]) if arguments[0] else 0.0
+            if node.func.id == 'hypot' and arguments:
+                return math.hypot(*arguments)
+            if node.func.id == 'mod' and len(arguments) == 2:
+                return arguments[0] - arguments[1] * math.floor(arguments[0] / arguments[1])
+            if node.func.id == 'rem' and len(arguments) == 2:
+                return math.fmod(arguments[0], arguments[1])
+            if node.func.id == 'round' and len(arguments) in (1, 2):
+                return round(arguments[0], None) if len(arguments) == 1 else round(arguments[0] / arguments[1]) * arguments[1]
         raise ValueError('not a numeric expression')
     result = value(tree)
     if not math.isfinite(result):
@@ -432,6 +450,8 @@ def resolve(values, properties=None):
             continue
         if 'calc(' in value.lower():
             value = numeric_calcs(value)
+        if name in ('z-index', 'order') and re.fullmatch(r'[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?', value, re.I):
+            value = format(round(float(value)), 'd')
         if name == 'color' or name.endswith('-color'):
             value = numeric_color(value)
         elif name == 'font-weight':
