@@ -1,7 +1,7 @@
 use super::{HTML, LiveNode, NodeId, Tree, arena::Document};
 use crate::{exception::DomException, service::Argument};
 
-const SVG: &str = "http://www.w3.org/2000/svg";
+pub(super) const SVG: &str = "http://www.w3.org/2000/svg";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
 fn valid_name(name: &str) -> bool {

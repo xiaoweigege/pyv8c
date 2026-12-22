@@ -1,6 +1,8 @@
 add_library(pyv8c_engine SHARED cpp/runtime/host.cpp)
 target_include_directories(pyv8c_engine PRIVATE abi)
 target_link_libraries(pyv8c_engine PRIVATE pyv8c_bindings)
+# The opaque profile lease is implemented directly by Rust, with no V8 entry.
+target_link_options(pyv8c_engine PRIVATE /EXPORT:nr_engine_profile_create /EXPORT:nr_engine_profile_destroy)
 if(PYV8C_NAVIGATION)
   target_compile_definitions(pyv8c_engine PRIVATE PYV8C_NAVIGATION)
 endif()

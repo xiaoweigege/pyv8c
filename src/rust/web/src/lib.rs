@@ -12,6 +12,7 @@ pub mod observers;
 mod point;
 mod rect;
 pub mod service;
+pub mod storage;
 #[cfg(test)]
 mod tests;
 pub mod timers;

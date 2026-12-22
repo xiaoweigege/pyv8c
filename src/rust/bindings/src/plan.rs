@@ -196,6 +196,29 @@ impl PropertyPolicy {
         Self([visible, visible, visible, accept, accept, accept])
     }
 
+    // A writable property bag accepts new keys as well as existing names.
+    // Keys on the prototype remain hidden on reads and ordinary writes.
+    fn storage(named: bool, hidden_names: bool) -> Self {
+        const ALL_KEYS: u8 = 32;
+        let visible = Self::CHECK_OWN | if named { Self::CHECK_PROTOTYPE } else { 0 };
+        let supported = if hidden_names {
+            Self::CHECK_OWN
+        } else {
+            visible
+        };
+        let mutate = ALL_KEYS | Self::SILENT_SUCCESS;
+        Self([
+            // V8 queries every enumerated key, including prototype collisions.
+            // For direct own checks, modern engines first apply NonMasking.
+            Self::CHECK_OWN,
+            visible,
+            visible,
+            visible | mutate,
+            supported | mutate,
+            supported | mutate,
+        ])
+    }
+
     fn collection(named: bool, hidden_names: bool) -> Self {
         const READ_ONLY: u8 = 1;
         const DONT_ENUM: u8 = 2;
@@ -278,6 +301,22 @@ impl Builder<'_> {
             Some("Error") if parent == ABSENT && definition.name == "DOMException" => 1,
             _ => bail!("unsupported intrinsic parent"),
         };
+        if definition.name == "Storage" {
+            for kind in ["indexed", "named"] {
+                ensure!(
+                    definition.handlers.iter().any(|h| h.kind == kind
+                        && h.site == Site::Instance
+                        && ["getter", "setter", "deleter"]
+                            .iter()
+                            .all(|op| h.operations.iter().any(|item| item == op))
+                        && (kind != "named" || h.flags.iter().any(|flag| flag == "NonMasking"))),
+                    "missing mutable property handler"
+                );
+            }
+            item.named_non_masking = u32::from(!self.plan.dom_rules.hidden_collection_names);
+            item.named = PropertyPolicy::storage(true, self.plan.dom_rules.hidden_collection_names);
+            item.indexed = PropertyPolicy::storage(false, false);
+        }
         if definition.name == "Window" {
             item.indexed = PropertyPolicy::collection(false, false);
         }

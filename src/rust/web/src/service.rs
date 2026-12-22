@@ -33,6 +33,7 @@ pub enum Param {
     Index,
     NullToEmpty,
     CreationOptions,
+    CanvasOptions,
     ImportOptions,
     OptionalBool,
     OptionalIndex,

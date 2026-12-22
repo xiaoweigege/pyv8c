@@ -1,6 +1,7 @@
 #include "bridge/data.h"
 #include "bridge/clone.h"
 #include <bit>
+#include <cmath>
 #include <limits>
 
 namespace pyv8c::bridge {
@@ -213,6 +214,9 @@ bool Arguments::Convert(const P& p, Local<Value> value) {
       if (p.kind != P::Number) return Text(value, p.kind == P::ByteString);
       double n;
       if (!value->NumberValue(ctx_).To(&n)) return false;
+      if (p.flags & P::FiniteFloat) n = static_cast<float>(n);
+      if ((p.flags & (P::FiniteFloat | P::FiniteDouble)) && !std::isfinite(n))
+        return Invalid(vm_, "Expected a finite number");
       Push(DataArg::Number, std::bit_cast<std::uint64_t>(n));
       return true;
     }
@@ -340,7 +344,7 @@ bool Each(Local<Context> ctx, Local<Value> iterable, const Consume& consume) {
          Iterate(ctx, iterable, method, consume);
 }
 
-bool ReadData(State& state, Id slot, const Info& info, DataResult& out) {
+bool ReadData(State& state, Id slot, Id realm, const Info& info, DataResult& out) {
   Arguments inputs(state, out);
   auto& row = state.view.slots[slot];
   auto params = std::span(state.view.parameters + row.first, row.count);
@@ -349,7 +353,6 @@ bool ReadData(State& state, Id slot, const Info& info, DataResult& out) {
     return false;  // The graph adapter sets the V8 result or exception directly.
   }
   if (!inputs.Read(params, info)) return false;
-  auto realm = state.RealmId(state.vm->GetCurrentContext());
   return bindings_data(state.session, slot, realm, state.Unwrap(info.This()), inputs.args.data(),
                        inputs.args.size(), &out) || Invalid(state.vm, "Invalid data arguments");
 }

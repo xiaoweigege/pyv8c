@@ -32,9 +32,11 @@ pwsh -File ./build.ps1 -Wheel -Python build/visit315/Scripts/python.exe -FreeThr
 
 ## 当前范围
 
-`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。HTML 响应完整缓冲后解析，DOM 按脚本和 iframe 的插入点分段挂载。支持经典脚本阻塞、defer、async、动态插入和 iframe 的初始文档、srcdoc、HTTP(S) 导航及同源访问检查。`goto()` 等到顶层 load 回调结束。尚未实现流式解析、module、document.write、完整 DOM 和 Worker。详见[文档加载与子窗口](docs/ARCHITECTURE.md#文档加载与子窗口)。IDL 中可见的成员可能仍为占位。
+`page.goto()` 支持 `about:blank` 和有限的 HTTP(S) 导航：重定向、Cookie、HTML 解析、内联与外链经典脚本、DOMContentLoaded 和 load。HTML 响应完整缓冲后解析，DOM 按脚本和 iframe 的插入点分段挂载。支持经典脚本阻塞、defer、async、动态插入和 iframe 的初始文档、srcdoc、HTTP(S) 导航及同源访问检查。`goto()` 等到顶层 load 回调结束。支持经典 DedicatedWorker 与 MessageChannel。尚未实现流式解析、module、document.write、完整 DOM 和 SharedWorker。详见[文档加载与子窗口](docs/ARCHITECTURE.md#文档加载与子窗口)。IDL 中可见的成员可能仍为占位。
 
 [样式和布局](docs/ARCHITECTURE.md#样式和布局)支持行内声明、style 元素、同源 HTTP(S) 样式表、常用块布局、Flex、Grid 和二维变换。修改样式、表单状态或树结构后，已有的 getComputedStyle() 对象读取新值；getBoundingClientRect() 返回读取当时的矩形。文本宽度为近似值，尚未实现完整行内排版、字体塑形和绘制。
+
+同一 Profile 下同源页面共享 `localStorage`，`sessionStorage` 随顶层页面隔离，均保存在内存中。支持 Canvas 2D 纯色矩形和 PNG 导出、SVG 点和矩阵运算、基础形状的 `getBBox()`，以及随视口更新的 `matchMedia()` 查询。详见[能力范围与限制](docs/WEB-API-BRIDGE-COVERAGE.md)。
 
 数据对象支持 `URL`、`URLSearchParams`、`Blob`、`File`、文本和 Base64 编解码，以及带 ArrayBuffer 转移的 `structuredClone()`。`Blob.text()`、`arrayBuffer()`、`bytes()` 返回 Promise。同一文档中，Blob URL 支持创建、读取和撤销。
 

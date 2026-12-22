@@ -105,18 +105,6 @@ impl Sheet {
     }
 }
 impl Tree {
-    /// Applying a sheet and blocking parser scripts use the same media subset.
-    pub fn media_matches(&self, node: NodeId) -> bool {
-        self[node].attr("media").is_none_or(|media| {
-            media.split(',').any(|query| {
-                let query = query.trim();
-                query.is_empty()
-                    || query.eq_ignore_ascii_case("all")
-                    || query.eq_ignore_ascii_case("screen")
-            })
-        })
-    }
-
     pub fn install_stylesheet(&mut self, node: NodeId, url: String, source: String) {
         if !self.connected(node) {
             return;

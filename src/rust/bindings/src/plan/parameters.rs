@@ -43,6 +43,7 @@ pub(super) const OPTIONAL: u32 = 1;
 pub(super) const NULLABLE: u32 = 2;
 const VARIADIC: u32 = 4;
 const SKIP_NULL: u32 = 8;
+const PERMISSIVE: u32 = 1024;
 impl Parameter {
     pub fn required_interface(&self) -> Option<u32> {
         (self.reserved_field != super::ABSENT).then_some(self.reserved_field)
@@ -86,6 +87,7 @@ fn matches_type(param: Param, ty: &Type) -> bool {
     match param {
         NullToEmpty | OptionalNullToEmpty => unreachable!(),
         Index | OptionalIndex => named(ty, "unsigned long"),
+        CanvasOptions => named(ty, "CanvasContextCreationAttributesModule"),
         CreationOptions => union(ty, &["DOMString", "ElementCreationOptions"]),
         ImportOptions => named(ty, "boolean") || union(ty, &["boolean", "ImportNodeOptions"]),
         String | OptionalString(_) | OptionalText => named(ty, "DOMString"),
@@ -122,6 +124,7 @@ fn compatible(signature: &Signature, params: &[Param]) -> bool {
         && signature.arguments.iter().zip(params).all(|(arg, &param)| {
             let optionality = match param {
                 Param::OptionalBool
+                | Param::CanvasOptions
                 | Param::OptionalIndex
                 | Param::OptionalNullableString
                 | Param::OptionalNullToEmpty
@@ -237,7 +240,7 @@ impl Builder<'_> {
                 Param::OptionalIndex => default == Some("0"),
                 Param::OptionalNullToEmpty => default == Some("\"\""),
                 Param::OptionalNullableString => matches!(default, None | Some("null")),
-                Param::BoolOptions { .. } => default == Some("{}"),
+                Param::BoolOptions { .. } | Param::CanvasOptions => default == Some("{}"),
                 Param::OptionalString(value) => {
                     default
                         .and_then(|s| serde_json::from_str::<String>(s).ok())
@@ -286,6 +289,18 @@ impl Builder<'_> {
             }
             Param::NullableNode => (Node, NULLABLE),
             Param::NodesOrStrings => (NodeOrText, VARIADIC),
+            Param::CanvasOptions => {
+                use crate::data::Input;
+                let mut fields = self.dictionary_fields(
+                    "CanvasContextCreationAttributesModule",
+                    &[("alpha", Input::Optional(&Input::Boolean, Some("true")))],
+                    true,
+                )?;
+                fields[0].flags |= super::data::MISSING;
+                let mut options = self.composite(Dictionary, fields)?;
+                options.flags |= OPTIONAL | PERMISSIVE;
+                return Ok(options);
+            }
             Param::CreationOptions => {
                 return self.options("ElementCreationOptions", "is", Some(Text));
             }

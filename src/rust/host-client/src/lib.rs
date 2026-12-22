@@ -1,6 +1,7 @@
 //! Host-side Rust client for the native engine. The final executable or
 //! extension links the matching SDK; this crate does not import Python.
 mod engine;
+pub use engine::ProfileState;
 mod idl;
 pub use idl::Idl;
 #[cfg(feature = "navigation")]

@@ -137,7 +137,7 @@ impl Session {
             };
             let viewport = if matches!(
                 key,
-                "style" | "sheet" | "styleSheets" | "disabled" | "getComputedStyle"
+                "style" | "sheet" | "styleSheets" | "disabled" | "getComputedStyle" | "matchMedia"
             ) {
                 None
             } else {

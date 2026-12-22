@@ -60,8 +60,9 @@ struct State {
   int LoadKey() const { return RealmKey() + 5; }
   int ObserverKey() const { return RealmKey() + 3; }
   bool EnsureBrand(v8::Local<v8::Context>, Id);
+  bool GlobalReceiver(const Slot&, v8::Local<v8::Object>, v8::Local<v8::Context>&) const;
   void Service(Id, const Info&);
-  void ReturnService(Id, const Info&, const ServiceReply&);
+  void ReturnService(Id, const Info&, const ServiceReply&, v8::Local<v8::Context>);
   struct Override {
     std::string fixed;
     Bindings::Fn callback;

@@ -53,8 +53,8 @@ static void InvokeData(State& state, Id index, const Info& info) {
   auto* vm = state.vm;
   auto ctx = vm->GetCurrentContext();
   const auto& slot = state.view.slots[index];
-  if (!info.IsConstructCall() && !bindings_receiver(state.session, index, state.Unwrap(info.This()),
-                                                   info.This() == ctx->Global())) {
+  const bool global = state.GlobalReceiver(slot, info.This(), ctx);
+  if (!info.IsConstructCall() && !bindings_receiver(state.session, index, state.Unwrap(info.This()), global)) {
     vm->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(vm, "Illegal invocation")));
     return;
   }
@@ -63,7 +63,7 @@ static void InvokeData(State& state, Id index, const Info& info) {
     return;
   }
   DataResult out;
-  if (!ReadData(state, index, info, out)) return;
+  if (!ReadData(state, index, state.RealmId(ctx), info, out)) return;
   auto result = info.GetReturnValue();
   switch (out.kind) {
     case DataReply::Undefined: return;

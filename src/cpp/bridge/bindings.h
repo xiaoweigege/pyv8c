@@ -31,7 +31,7 @@ class Bindings final {
   using Fn = int (*)(void*, const char*, std::size_t, void (*)(void*, const char*, std::size_t), void*);
   void Override(const char* interface_name, const char* key, const char* kind, const char* fixed_json,
                 Fn callback, void* data);
-  void Environment(std::string_view json);
+  void Environment(std::string_view json, const void* profile = nullptr);
   void Mount(v8::Local<v8::Context> context, std::string_view snapshot);
 
  private:

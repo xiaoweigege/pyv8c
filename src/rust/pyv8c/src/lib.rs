@@ -219,18 +219,21 @@ impl NativePage {
         #[cfg(feature = "navigation")]
         let network = network
             .ok_or_else(|| NativeError::new_err("Profile network is required"))?
-            .extract::<PyRef<'_, navigation::Network>>()?
-            .session();
+            .extract::<PyRef<'_, navigation::Network>>()?;
         #[cfg(feature = "navigation")]
-        let network = Some(network);
+        let (network, profile_state) = (Some(network.session()), Some(network.profile.clone()));
+        #[cfg(not(feature = "navigation"))]
+        let profile_state = None;
         #[cfg(not(feature = "navigation"))]
         let network = match network {
             None => None,
             Some(_) => return Err(NativeError::new_err("Network support was not built")),
         };
-        py.detach(move || Owner::start(bytes, environment, overrides, trace, network))
-            .map(|owner| Self(Some(owner)))
-            .map_err(NativeError::new_err)
+        py.detach(move || {
+            Owner::start(bytes, environment, overrides, trace, network, profile_state)
+        })
+        .map(|owner| Self(Some(owner)))
+        .map_err(NativeError::new_err)
     }
     #[pyo3(signature=(source, timeout=Some(30.0), filename=None))]
     fn evaluate(

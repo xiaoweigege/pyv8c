@@ -343,7 +343,7 @@ pub(super) fn compute(
 ) -> HashMap<NodeId, Properties> {
     let rules: Vec<_> = tree
         .style_nodes(document)
-        .filter(|&id| tree.media_matches(id))
+        .filter(|&id| tree.media_matches(id, viewport))
         .flat_map(|id| tree.style_rules(id))
         .collect();
     let rules: Vec<_> = rules.iter().map(|r| r.read()).collect();

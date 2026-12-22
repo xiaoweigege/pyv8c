@@ -42,7 +42,8 @@ struct Reply {
 const _: () = assert!(
     size_of::<View>() == 64
         && std::mem::offset_of!(View, parameters) == 48
-        && size_of::<Interface>() == 56
+        && size_of::<Interface>() == 60
+        && std::mem::offset_of!(Interface, named) == 54
         && size_of::<Member>() == 36
         && size_of::<Slot>() == 32
         && std::mem::offset_of!(Slot, input) == 30
@@ -83,6 +84,7 @@ pub(crate) struct Session {
     pub(crate) objects: HashMap<u64, Object>,
     pub(crate) timelines: HashMap<u32, crate::timing::Timeline>,
     pub(crate) effects: crate::events::Effects,
+    pub(crate) storage: crate::storage::State,
     pub(crate) messages: crate::messaging::State,
     pub(crate) services: crate::service::Services,
     pub(crate) trace: crate::trace::State,
@@ -218,7 +220,7 @@ unsafe extern "C" fn bindings_open(
         let messages = crate::messaging::State::new(worker_id, url, wake, wake_data)
             .context("invalid execution endpoint")?;
         let view = View {
-            version: 13,
+            version: 14,
             size: size_of::<View>() as u32,
             global: p.global,
             count: p.interfaces.len().try_into()?,
@@ -235,6 +237,7 @@ unsafe extern "C" fn bindings_open(
             plan: p,
             objects: HashMap::new(),
             effects: Default::default(),
+            storage: Default::default(),
             messages,
             timelines: Default::default(),
             trace: Default::default(),

@@ -238,6 +238,7 @@ impl Tree {
         while let Some(id) = pending.pop() {
             pending.append(&mut self[id].children);
             self.documents.remove(&id);
+            self.canvases.remove(&id);
             self.arena.free(id);
         }
     }

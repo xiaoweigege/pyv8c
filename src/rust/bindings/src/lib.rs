@@ -8,6 +8,7 @@ mod messaging;
 mod overrides;
 mod plan;
 mod service;
+mod storage;
 mod timing;
 mod trace;
 
@@ -25,6 +26,7 @@ struct Interface {
     shape: u32,
     deferred: u32,
     error_prototype: u32,
+    named_non_masking: u32,
     indexed: plan::PropertyPolicy,
     named: plan::PropertyPolicy,
 }

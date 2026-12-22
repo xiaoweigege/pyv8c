@@ -468,6 +468,7 @@ impl Owner {
         overrides: Vec<Override>,
         trace: Option<String>,
         network: Option<Network>,
+        profile_state: Option<Arc<crate::ProfileState>>,
     ) -> Result<Self, String> {
         if in_callback() {
             return Err("Cannot start a page from an owner callback".into());
@@ -498,6 +499,7 @@ impl Owner {
                     overrides,
                     None,
                     wake,
+                    profile_state.as_deref(),
                 ) {
                     Ok(session) => session,
                     Err(error) => {

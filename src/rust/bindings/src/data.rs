@@ -1,10 +1,12 @@
 //! Conversion is fixed by the linked signature. Each call receives a borrowed
 //! snapshot only after all JS getters have finished. No JS or V8 handles here.
 mod binary;
+mod canvas;
 mod encoding;
 mod http;
 pub(crate) mod network;
 pub(crate) mod result;
+mod svg;
 mod transfer;
 mod url;
 pub(crate) mod xhr;
@@ -25,6 +27,8 @@ pub(crate) enum Input {
     ByteRecord,
     Short,
     Double,
+    Float,
+    UnrestrictedDouble,
     Unsigned,
     Json,
     Nullable(&'static Input),
@@ -57,6 +61,9 @@ pub(crate) type Inputs = &'static [Input];
 // can expose operations on the same global (e.g. Base64 and page requests).
 #[derive(Copy, Clone)]
 pub(crate) enum Domain {
+    Canvas,
+    Svg,
+    Storage,
     Url,
     Binary,
     Clone,
@@ -126,6 +133,9 @@ pub(crate) fn link(owner: &str, key: &str, action: Action) -> Option<(Domain, In
     }
     url::signature(owner, key, action)
         .map(|p| (Domain::Url, p))
+        .or_else(|| canvas::signature(owner, key, action).map(|p| (Domain::Canvas, p)))
+        .or_else(|| svg::signature(owner, key, action).map(|p| (Domain::Svg, p)))
+        .or_else(|| crate::storage::signature(owner, key, action).map(|p| (Domain::Storage, p)))
         .or_else(|| binary::signature(owner, key, action).map(|p| (Domain::Binary, p)))
         .or_else(|| http::signature(owner, key, action).map(|p| (Domain::Http, p)))
         .or_else(|| encoding::signature(owner, key, action).map(|p| (Domain::Encoding, p)))
@@ -228,6 +238,9 @@ unsafe extern "C" fn bindings_data(
         };
         let result = match domain {
             Domain::Clone | Domain::Publish => return None, // handled by the graph adapter
+            Domain::Canvas => canvas::execute(session, key, action, receiver, &args),
+            Domain::Svg => svg::execute(session, owner, key, action, receiver, &args),
+            Domain::Storage => crate::storage::execute(session, owner, key, realm, receiver, &args),
             Domain::Worker => crate::messaging::create(session, realm, &args),
             Domain::Messaging => {
                 crate::messaging::operation(session, owner, key, action, receiver, realm)

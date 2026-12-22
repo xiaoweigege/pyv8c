@@ -78,16 +78,24 @@ Local<Object> Descriptor(Isolate* vm, Local<Value> value, Id flags) {
   return Object::New(vm, Null(vm), names, values, std::size(names));
 }
 
+bool Thrown(State& state, Local<Context> ctx, const ServiceReply& reply) {
+  if (reply.kind != ServiceReply::Throw) return false;
+  auto error = state.Wrap(ctx, reply.brand, reply.handle);
+  if (!error.IsEmpty()) state.vm->ThrowException(error);
+  return true;
+}
+
 bool WriteNamed(State& state, Local<Context> ctx, Local<Object> holder, Local<Name> key,
                 Local<Value> value) {
   // The supported-name probe has returned. Conversion can now reenter the
   // engine without keeping a Rust borrow, a borrowed result or a graph edge.
   auto* vm = state.vm;
-  const bool null = value->IsNull();
+  const bool remove = value.IsEmpty();
+  const bool null = !remove && value->IsNull();
   Local<String> text = String::Empty(vm);
-  if (!null && !value->ToString(vm->GetCurrentContext()).ToLocal(&text)) return false;
+  if (!remove && !null && !value->ToString(vm->GetCurrentContext()).ToLocal(&text)) return false;
   String::Value name(vm, key), converted(vm, text);
-  ServiceInput input{null ? ServiceInput::Null : ServiceInput::Text,
+  ServiceInput input{remove ? ServiceInput::Missing : null ? ServiceInput::Null : ServiceInput::Text,
                      static_cast<Id>(converted.length()), 0, *converted};
   ServiceReply reply{};
   if (!*name || (!*converted && text->Length()) ||
@@ -96,13 +104,7 @@ bool WriteNamed(State& state, Local<Context> ctx, Local<Object> holder, Local<Na
       vm->ThrowException(Exception::Error(String::NewFromUtf8Literal(vm, "Native property write failed")));
     return false;
   }
-  if (!state.LinkObjects(ctx, holder, reply)) return false;
-  if (reply.kind == ServiceReply::Throw) {
-    auto error = state.Wrap(ctx, reply.brand, reply.handle);
-    if (!error.IsEmpty()) vm->ThrowException(error);
-    return false;
-  }
-  return true;
+  return !Thrown(state, ctx, reply) && state.LinkObjects(ctx, holder, reply);
 }
 
 // V8 only accepts one handler per key type. Resolve the virtual property once,
@@ -123,15 +125,15 @@ struct Handlers {
   }
 
   static bool Lookup(State& state, Local<Context> ctx, Local<Object> holder, Id brand, Id flags, Key key,
-                     ServiceReply* reply) {
+                     bool read, ServiceReply& reply) {
     if (!flags) return false;
     if constexpr (!named) {
       if (brand == state.view.global && std::string_view(state.view.strings + state.view.interfaces[brand].name) == "Window") {
         Id target = bindings_child(state.session, state.RealmId(ctx), key);
         if (!target) return false;
-        if (reply) {
-          reply->kind = ServiceReply::Window;
-          reply->handle = target;
+        if (read) {
+          reply.kind = ServiceReply::Window;
+          reply.handle = target;
         }
         return true;
       }
@@ -143,15 +145,17 @@ struct Handlers {
       if ((flags & Policy::CheckPrototype) &&
           holder->GetRealNamedPropertyAttributesInPrototypeChain(ctx, key).IsJust())
         return false;
+      if (flags & Policy::AllKeys) return true;
       String::Value name(state.vm, key);
-      return *name && bindings_named(state.session, id, *name, name.length(), reply);
+      return *name && bindings_named(state.session, id, *name, name.length(), read, &reply);
     } else {
-      return (flags & Policy::AllKeys) || bindings_index(state.session, id, key, reply);
+      return (flags & Policy::AllKeys) || bindings_index(state.session, id, key, read, &reply);
     }
   }
 
   template <Probe::Kind kind, typename T>
-  static Intercepted Dispatch(Key key, const PropertyCallbackInfo<T>& info, Local<Value> preview = {}) try {
+  static Intercepted Dispatch(Key key, const PropertyCallbackInfo<T>& info, Local<Value> preview = {},
+                              bool accessor = false) try {
     auto* vm = info.GetIsolate();
     if (vm->IsExecutionTerminating()) return Intercepted::kNo;
     Local<Context> ctx;
@@ -163,7 +167,8 @@ struct Handlers {
     const Id flags = (named ? row.named : row.indexed).actions[kind];
     constexpr bool read = kind == Probe::Get || kind == Probe::Descriptor;
     ServiceReply reply{};
-    bool handled = Lookup(*state, ctx, holder, brand, flags, key, read ? &reply : nullptr);
+    bool handled = Lookup(*state, ctx, holder, brand, flags, key, read, reply);
+    if (handled && Thrown(*state, ctx, reply)) return Intercepted::kYes;
     if constexpr (read) {
       if (handled) {
         Local<Value> value;
@@ -196,10 +201,24 @@ struct Handlers {
         info.GetReturnValue().Set(flags & (Policy::ReadOnly | Policy::DontEnum | Policy::DontDelete));
         preview = True(vm);
       }
-    } else if constexpr (named && (kind == Probe::Set || kind == Probe::Define)) {
-      if (handled && !(flags & Policy::ReadOnly) && !preview.IsEmpty() &&
-          !WriteNamed(*state, ctx, holder, key, preview))
-        return Intercepted::kYes;
+    } else if constexpr (kind == Probe::Set || kind == Probe::Define || kind == Probe::Delete) {
+      // A mutable property bag can define a new data property. An accessor
+      // descriptor is intercepted without invoking its getter or setter.
+      if constexpr (kind == Probe::Define) {
+        if (handled && (flags & Policy::AllKeys) && !(flags & Policy::ReadOnly)) {
+          if (accessor && info.ShouldThrowOnError()) {
+            vm->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(vm, "Accessor not supported")));
+            return Intercepted::kYes;
+          }
+          if (!accessor && preview.IsEmpty()) preview = Undefined(vm);
+        }
+      }
+      const bool mutate = kind == Probe::Delete ? (flags & Policy::AllKeys) : !preview.IsEmpty();
+      if (handled && mutate && !(flags & Policy::ReadOnly)) {
+        auto name = AsString(ctx, key);
+        if (name.IsEmpty() || !WriteNamed(*state, ctx, holder, name, preview))
+          return Intercepted::kYes;
+      }
     }
     if (state->trace_limit && !state->probing && state->trace_probes &&
         (state->trace_probes[brand] & (1u << kind)))
@@ -236,7 +255,8 @@ struct Handlers {
     return Dispatch<Probe::Delete>(k, info);
   }
   static Intercepted Define(Key k, const PropertyDescriptor& desc, const PropertyCallbackInfo<Boolean>& info) {
-    return Dispatch<Probe::Define>(k, info, desc.has_value() ? desc.value() : Local<Value>{});
+    return Dispatch<Probe::Define>(k, info, desc.has_value() ? desc.value() : Local<Value>{},
+                                   desc.has_get() || desc.has_set());
   }
 
   static void Keys(const PropertyCallbackInfo<Array>& info) {
@@ -250,7 +270,7 @@ struct Handlers {
       reply.number = bindings_child(state->session, state->RealmId(ctx), absent);
     } else {
       const auto id = state->Unwrap(info.Holder());
-      if (!id || !bindings_keys(state->session, id, named, &reply)) return;
+      if (!id || !bindings_keys(state->session, id, named, &reply) || Thrown(*state, ctx, reply)) return;
     }
     if constexpr (named) {
       // OwnKeys includes the raw supported names even when descriptor lookup
@@ -274,6 +294,19 @@ struct Handlers {
 };
 }  // namespace
 
+// Borrowed global accessors and methods use the receiver's Realm. A global
+// proxy must belong to this session and have the caller's Rust-issued token.
+bool State::GlobalReceiver(const Slot& slot, v8::Local<v8::Object> receiver,
+                           v8::Local<v8::Context>& ctx) const {
+  if (receiver == ctx->Global()) return true;
+  if (slot.owner != view.global) return false;
+  v8::Local<v8::Context> target;
+  if (Owner(receiver, target) != this || receiver != target->Global() ||
+      ctx->GetSecurityToken() != target->GetSecurityToken()) return false;
+  ctx = target;
+  return true;
+}
+
 void State::Protect(v8::Local<v8::ObjectTemplate> instance) {
   instance->SetAccessCheckCallbackAndHandler(
       Access, v8::NamedPropertyHandlerConfiguration(Remote), v8::IndexedPropertyHandlerConfiguration(RemoteIndex));
@@ -285,10 +318,14 @@ void State::AttachProperties(v8::Local<v8::ObjectTemplate> instance, Id brand) {
   const auto& row = view.interfaces[brand];
   const bool trace = trace_probes && trace_probes[brand];
   auto data = v8::Integer::NewFromUnsigned(vm, brand);
-  if (row.named || trace)
+  if (row.named || trace) {
+    using Flags = v8::PropertyHandlerFlags;
+    auto flags = static_cast<int>(Flags::kOnlyInterceptStrings);
+    if (row.named_non_masking) flags |= static_cast<int>(Flags::kNonMasking);
     instance->SetHandler(v8::NamedPropertyHandlerConfiguration(
         N::Get, N::Set, N::Has, N::Delete, row.named ? N::Keys : nullptr, N::Define, N::Describe, data,
-        v8::PropertyHandlerFlags::kOnlyInterceptStrings));
+        static_cast<Flags>(flags)));
+  }
   instance->SetHandler(v8::IndexedPropertyHandlerConfiguration(
       I::Get, I::Set, I::Has, I::Delete, row.indexed ? I::Keys : nullptr, I::Define, I::Describe, data));
 }

@@ -1,5 +1,7 @@
 //! One owner-local arena shared by all document mounts. No JS or V8 handles.
+mod affine;
 mod arena;
+pub mod canvas;
 mod collection;
 mod create;
 mod forms;
@@ -9,6 +11,7 @@ mod records;
 mod resources;
 mod selector;
 pub mod style;
+pub mod svg;
 
 use crate::{
     Action,
@@ -28,6 +31,9 @@ pub fn signature(interface: &str, key: &str, action: Action) -> Option<&'static 
     use Action::*;
     use Param::*;
     Some(match (interface, key, action) {
+        ("HTMLCanvasElement", "height" | "width", Get) => &[],
+        ("HTMLCanvasElement", "height" | "width", Set) => &[Index],
+        ("HTMLCanvasElement", "getContext", Method) => &[String, CanvasOptions],
         ("DocumentFragment", "constructor", Construct) => &[],
         ("Text" | "Comment", "constructor", Construct) => &[OptionalString("")],
         ("Document", "title", Set) | ("Element", "id" | "className", Set) => &[String],
@@ -141,6 +147,8 @@ impl DomRules {
 pub struct Tree {
     arena: Arena,
     documents: HashMap<NodeId, Document>,
+    canvases: HashMap<NodeId, canvas::Surface>,
+    media: style::Device,
     pending: Vec<NodeId>,
     moved: Vec<NodeId>,
     collecting: bool,
@@ -212,6 +220,11 @@ impl Tree {
             (None, None) => return,
         }
         self.invalidate_style(id);
+        if matches!(name, "width" | "height")
+            && let Some(surface) = self.canvases.get_mut(&id)
+        {
+            surface.reset();
+        }
         if name == "style" {
             self[id].inline = Default::default();
         } else if name == "type" && self[id].name == "style" {
@@ -279,6 +292,9 @@ impl Tree {
         let elements = || n.children.iter().copied().filter(|&c| self[c].kind == 1);
         let live = |filter| ResultValue::Collection(collection::Collection::new(id, filter));
         Some(match key {
+            "width" | "height" if n.name == "canvas" && n.namespace == HTML => {
+                return self.canvas_dimension(id, key, write, args);
+            }
             "createElement"
             | "createElementNS"
             | "createTextNode"

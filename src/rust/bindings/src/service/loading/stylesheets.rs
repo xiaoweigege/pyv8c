@@ -72,11 +72,10 @@ impl Session {
         }
         let id = self.allocate_id();
         let tree = &self.services.tree;
-        let load = &mut self.services.loading;
         if !tree.connected(node) {
             return;
         }
-        let Some(realm) = load.owner(tree.document(node)) else {
+        let Some(realm) = self.services.loading.owner(tree.document(node)) else {
             return;
         };
         let link = &tree[node];
@@ -96,13 +95,19 @@ impl Session {
         {
             return;
         }
-        let blocking = parser && tree.media_matches(node);
+        let url = resolve(href, Some(&tree.base_uri(node)))
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let blocking = parser
+            && (link.attr("media").is_none()
+                || self
+                    .services
+                    .viewport(node)
+                    .is_some_and(|v| self.services.tree.media_matches(node, v)));
+        let load = &mut self.services.loading;
         let doc = load.documents.get_mut(&realm).unwrap();
         doc.stylesheets.pending.insert(node, (id, blocking));
-        let Some(url) = resolve(href, Some(&tree.base_uri(node)))
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-        else {
+        let Some(url) = url else {
             doc.stylesheets.complete(node, None);
             return;
         };

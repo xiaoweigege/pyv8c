@@ -1,6 +1,7 @@
 //! Live DOM views, independent of how each engine keeps its wrappers alive.
 use super::{
     Geometry, NodeId, Tree, Viewport, cssom,
+    media::MediaList,
     sheet::{Rule, Sheet},
 };
 use crate::{
@@ -13,6 +14,8 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
     use Action::*;
     use Param::*;
     Some(match (owner, key, action) {
+        ("Window", "matchMedia", Method) => &[String],
+        ("MediaQueryList", "matches" | "media", Get) => &[],
         ("Window", "getComputedStyle", Method) => &[Element, OptionalNullableString],
         ("HTMLElement" | "SVGElement" | "CSSStyleRule", "style", Get)
         | (
@@ -65,6 +68,7 @@ pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Par
 
 #[derive(Clone)]
 pub enum View {
+    Media(NodeId, std::rc::Rc<MediaList>),
     Inline(NodeId),
     Computed(NodeId, bool),
     Sheets(NodeId),
@@ -132,6 +136,10 @@ impl Tree {
         viewport: Option<Viewport>,
     ) -> Option<Reply> {
         Some(match key {
+            "matchMedia" => Reply::View(View::Media(
+                node,
+                MediaList::parse(args.first()?.text()?).into(),
+            )),
             "getComputedStyle" => Reply::View(View::Computed(
                 node,
                 args.get(1)?.text().is_some_and(|s| !s.is_empty()),
@@ -177,10 +185,14 @@ impl Tree {
 }
 impl View {
     pub fn object(&self) -> Object {
-        Object::new(self.brand(), None, ())
+        match self {
+            Self::Media(..) => crate::events::target_for(self.brand()),
+            _ => Object::new(self.brand(), None, ()),
+        }
     }
     pub fn brand(&self) -> &'static str {
         match self {
+            Self::Media(..) => "MediaQueryList",
             Self::Inline(_) | Self::Computed(..) | Self::Declaration(..) => "CSSStyleDeclaration",
             Self::Sheets(_) => "StyleSheetList",
             Self::Sheet(..) => "CSSStyleSheet",
@@ -192,6 +204,7 @@ impl View {
     pub fn node(&self) -> Option<NodeId> {
         Some(match self {
             Self::Inline(n)
+            | Self::Media(n, _)
             | Self::Computed(n, _)
             | Self::Sheets(n)
             | Self::Sheet(n, _)
@@ -212,7 +225,7 @@ impl View {
         Some((self.node()?, self.brand(), id))
     }
     pub fn needs_viewport(&self) -> bool {
-        matches!(self, Self::Computed(_, false))
+        matches!(self, Self::Computed(_, false) | Self::Media(..))
     }
     fn read_declaration<T>(
         &self,
@@ -367,6 +380,11 @@ impl View {
             );
         }
         let value = match self {
+            Self::Media(_, list) => match key {
+                "media" => V::Text(list.text.clone()),
+                "matches" => V::Bool(viewport.is_some_and(|v| list.matches(v, tree.media))),
+                _ => return None,
+            },
             Self::Inline(_) | Self::Computed(..) | Self::Declaration(..) => match key {
                 "cssText" if set => {
                     if matches!(self, Self::Computed(..)) {

@@ -32,7 +32,7 @@ struct PropertyPolicy {
 struct Interface {
   Id name, parent, first, count, slot, flags, length, prototype_flags;
   Shape shape;
-  Id deferred, error_prototype;
+  Id deferred, error_prototype, named_non_masking;
   PropertyPolicy indexed, named;
 };
 struct Member {
@@ -61,7 +61,8 @@ struct Parameter {
     Number, Sequence, Record, Dictionary, Union, Enumeration, ArrayBuffer, View, Native,
     WriteBack, Callable, Serialize, Object, AnyNull, Json, ByteString
   } kind;
-  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16, Missing = 32, ShortOverload = 64, External = 128 };
+  enum Flag : Id { Optional = 1, Nullable = 2, Variadic = 4, SkipNull = 8, Resizable = 16, Missing = 32, ShortOverload = 64, External = 128,
+                   FiniteFloat = 256, FiniteDouble = 512, Permissive = 1024 };
   Id flags;
   Id name, reserved_field;
 };
@@ -91,7 +92,7 @@ struct Reply {
   const Field* fields;
   std::size_t count;
 };
-static_assert(sizeof(View) == 64 && sizeof(Interface) == 56 && sizeof(Member) == 36 && sizeof(Slot) == 32 && offsetof(Slot, input) == 30);
+static_assert(sizeof(View) == 64 && sizeof(Interface) == 60 && offsetof(Interface, named) == 54 && sizeof(Member) == 36 && sizeof(Slot) == 32 && offsetof(Slot, input) == 30);
 static_assert(sizeof(Parameter) == 16 && offsetof(View, parameters) == 48);
 static_assert(sizeof(Reply) == 40 && sizeof(Arg) == 16 && sizeof(Field) == 24);
 struct ServiceInput {
@@ -146,15 +147,16 @@ Id bindings_origin_token(const Session*, Id realm) noexcept;
 Id bindings_child(const Session*, Id realm, Id index) noexcept;
 Id bindings_retire_child(const Session*, Id root) noexcept;
 bool bindings_remote(Session*, Id target, const std::uint16_t* name, size_t len, ServiceReply*) noexcept;
-bool bindings_index(Session*, std::uint64_t, Id, ServiceReply*) noexcept;
-bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, ServiceReply*) noexcept;
-// Writable virtual names accept one converted text or null value. Probe
-// support before converting, so ordinary expando assignments cannot run JS.
+// Queries (read=false) report exceptions without materializing the value.
+bool bindings_index(Session*, std::uint64_t, Id, bool read, ServiceReply*) noexcept;
+bool bindings_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t, bool read, ServiceReply*) noexcept;
+// Virtual properties take converted text, null, or Missing for deletion.
+// AllKeys permits writes to new names after the shadowing checks.
 bool bindings_set_named(Session*, std::uint64_t, const std::uint16_t*, std::size_t,
                         const ServiceInput*, ServiceReply*) noexcept;
 bool bindings_keys(Session*, std::uint64_t, bool, ServiceReply*) noexcept;
 bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_t, ServiceReply*) noexcept;
-bool bindings_environment(Session*, const char*, size_t) noexcept;
+bool bindings_environment(Session*, const char*, size_t, const void*) noexcept;
 bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;
 using Wake = void (*)(void*);
 Session* bindings_open(const std::uint8_t*, std::size_t, std::uint64_t, const char*, Wake, void*, View*, char*, std::size_t) noexcept;

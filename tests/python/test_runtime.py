@@ -21,6 +21,50 @@ test_messaging = wheel.check_messaging
 test_stylesheets = wheel.check_stylesheets
 
 
+def test_storage_lifetimes_and_atomic_writes():
+    def loader(_request):
+        return Response(200, b"<!doctype html><body>")
+
+    origin = "https://fixture.invalid/"
+    with Browser() as browser:
+        profile = browser.new_profile(loader=loader)
+        a, b = profile.new_page(), profile.new_page()
+        other = browser.new_profile(loader=loader).new_page()
+        for page in [a, b, other]:
+            page.goto(origin)
+        result = a.evaluate(r"""
+            const s = localStorage, key = '\ud800\n"';
+            s[key] = '\udfff'; s.k = 1; sessionStorage.k = 2;
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const child = frame.contentWindow.localStorage;
+            let quota, retired;
+            try { s.k = 'x'.repeat(5 * 1024 * 1024) } catch (e) { quota = e.name }
+            try { child.k = { toString() { frame.remove(); return 'late' } } }
+            catch (e) { retired = e.name }
+            JSON.stringify([quota, retired, s.k, s.getItem(key).charCodeAt(0),
+                            Object.keys(s).includes(key), s.length])
+        """)
+        assert json.loads(result) == ["QuotaExceededError", "SecurityError", "1", 0xDFFF, True, 2]
+        read = "JSON.stringify([localStorage.k, sessionStorage.k])"
+        assert json.loads(b.evaluate(read)) == ["1", None]
+        assert json.loads(other.evaluate(read)) == [None, None]
+        with ThreadPoolExecutor(2) as pool:
+            writes = [
+                pool.submit(p.evaluate, f"localStorage['p{i}'] = {i}") for i, p in enumerate((a, b))
+            ]
+            assert [r.result(timeout=5) for r in writes] == ["0", "1"]
+        a.goto("https://other.invalid/")
+        assert json.loads(a.evaluate(read)) == [None, None]
+        a.goto(origin + "again")
+        assert json.loads(a.evaluate(read)) == ["1", "2"]
+        assert a.evaluate("localStorage.p0 + localStorage.p1") == "01"
+        a.close()
+        b.close()
+        reopened = profile.new_page()
+        reopened.goto(origin)
+        assert json.loads(reopened.evaluate(read)) == ["1", None]
+
+
 def test_style_lifetime_after_adoption():
     with Browser() as browser:
         page = browser.new_page()

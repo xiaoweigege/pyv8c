@@ -30,6 +30,7 @@ struct Profile {
     closed: bool,
     environment: Environment,
     network: Network,
+    state: Arc<host::ProfileState>,
     pages: BTreeMap<Id, Arc<Owner>>,
 }
 pub(super) struct Page {
@@ -153,6 +154,7 @@ unsafe extern "C" fn nr_profile_create(
             Profile {
                 closed: false,
                 network,
+                state: host::ProfileState::new().map_err(|_| INVALID)?,
                 environment: env,
                 pages: BTreeMap::new(),
             },
@@ -246,6 +248,7 @@ unsafe extern "C" fn nr_page_create(
                 overrides,
                 None,
                 Some(target.network.clone()),
+                Some(target.state.clone()),
             )
             .map_err(|_| INVALID)?,
         );

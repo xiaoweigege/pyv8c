@@ -11,19 +11,26 @@ fn number(v: f32) -> f32 {
 }
 
 pub(super) fn color(input: &str) -> Option<String> {
+    rgba(input).map(serialize_color)
+}
+
+pub(in crate::tree) fn rgba(input: &str) -> Option<[u8; 4]> {
     if input.eq_ignore_ascii_case("currentcolor") || input.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let [r, g, b, a] = csscolorparser::parse(input).ok()?.to_rgba8();
+    Some(csscolorparser::parse(input).ok()?.to_rgba8())
+}
+
+pub(in crate::tree) fn serialize_color([r, g, b, a]: [u8; 4]) -> String {
     if a == 255 {
-        return Some(format!("rgb({r}, {g}, {b})"));
+        return format!("rgb({r}, {g}, {b})");
     }
     let mut alpha = (f32::from(a) / 255.0 * 1000.0).round() / 1000.0;
     let percent = (alpha * 100.0).round() / 100.0;
     if (percent * 255.0).round() as u8 == a {
         alpha = percent;
     }
-    Some(format!("rgba({r}, {g}, {b}, {alpha})"))
+    format!("rgba({r}, {g}, {b}, {alpha})")
 }
 
 pub(super) struct Units {
@@ -36,9 +43,9 @@ pub(super) struct Units {
 // sorts percentages before dimensions, then dimensions by ASCII unit name.
 const NAMES: [&str; 8] = ["%", "em", "px", "rem", "vh", "vmax", "vmin", "vw"];
 #[derive(Clone, Copy, Default)]
-struct Length([f32; NAMES.len()]);
+pub(super) struct Length([f32; NAMES.len()]);
 impl Length {
-    fn new(unit: &str, value: f32) -> Option<Self> {
+    pub(super) fn new(unit: &str, value: f32) -> Option<Self> {
         let (unit, factor) = match unit {
             "in" => ("px", 96.0),
             "pt" => ("px", 96.0 / 72.0),
@@ -64,7 +71,7 @@ impl Length {
             _ => None,
         }
     }
-    fn evaluate(self, units: &Units) -> (f32, f32) {
+    pub(super) fn evaluate(self, units: &Units) -> (f32, f32) {
         let [percent, em, px, rem, vh, vmax, vmin, vw] = self.0;
         let Viewport { width, height } = units.viewport;
         let relative =

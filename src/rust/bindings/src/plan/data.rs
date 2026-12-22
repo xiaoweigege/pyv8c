@@ -10,9 +10,11 @@ use anyhow::{Context, Result, bail, ensure};
 use pyv8c_idl::signature::Auxiliary;
 
 const RESIZABLE: u32 = 16;
-const MISSING: u32 = 32;
+pub(super) const MISSING: u32 = 32;
 const SHORT_OVERLOAD: u32 = 64;
 const EXTERNAL: u32 = 128;
+const FINITE_FLOAT: u32 = 256;
+const FINITE_DOUBLE: u32 = 512;
 fn optional_named(ty: &Type, name: &str) -> bool {
     ty.kind == "named"
         && ty.annotations.is_empty()
@@ -52,6 +54,8 @@ impl Input {
             Optional(p, _) | Overload(p) => p.matches(ty),
             ByteString => named(ty, "ByteString"),
             Double => named(ty, "double"),
+            Float => named(ty, "float"),
+            UnrestrictedDouble => named(ty, "unrestricted double"),
             Short => named(ty, "unsigned short"),
             Unsigned => named(ty, "unsigned long"),
             AsAny(_) | Json => named(ty, "any"),
@@ -265,7 +269,7 @@ impl Builder<'_> {
         self.dictionary_fields(dict, expected, false)
     }
 
-    fn dictionary_fields(
+    pub(super) fn dictionary_fields(
         &mut self,
         dict: &str,
         expected: &[(&str, Input)],
@@ -351,7 +355,8 @@ impl Builder<'_> {
                 node.flags |= NULLABLE;
                 node
             }
-            Text | ByteString | Short | Double | Unsigned | Integer | ClampedInteger => {
+            Text | ByteString | Short | Double | Float | UnrestrictedDouble | Unsigned
+            | Integer | ClampedInteger => {
                 let mut p = leaf(if matches!(input, ByteString) {
                     C::ByteString
                 } else if matches!(input, Text) {
@@ -359,6 +364,11 @@ impl Builder<'_> {
                 } else {
                     C::Number
                 });
+                p.flags |= match input {
+                    Float => FINITE_FLOAT,
+                    Double => FINITE_DOUBLE,
+                    _ => 0,
+                };
                 if let Some(default) = default {
                     p.reserved_field = if matches!(input, Text | ByteString) {
                         self.offset(&serde_json::from_str::<String>(default)?)?

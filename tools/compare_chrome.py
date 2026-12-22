@@ -581,6 +581,99 @@ input:checked + .box {color: blue}
 <div id="row" style="display:flex;width:320px;gap:20px;height:40px"><div style="flex:1"></div><div style="flex:2"></div></div>
 <iframe style="width:220px;height:70px" srcdoc="<!doctype html><body style='margin:0'><div style='width:50%'></div>"></iframe>"""
 
+PROBE_CAPABILITIES = r"""(() => {
+  const attempt = fn => {try {return fn()} catch (e) {return e.name}};
+  const create = tag => document.createElement(tag), output = {};
+  const f = create('iframe'); f.style.width = '200px'; f.style.height = '100px';
+  document.body.appendChild(f);
+  const win = f.contentWindow, child = win.localStorage, s = localStorage;
+  const getter = Object.getOwnPropertyDescriptor(window, 'localStorage').get;
+  s.clear(); sessionStorage.clear();
+  s[4] = 44; s.empty = null; s.a = 3; s.setItem('getItem', 'hi');
+  win.sessionStorage.a = 'child';
+  const keys = Array.from({length:s.length}, (_, i) => s.key(i));
+  output.storage = [s === localStorage, s !== child, child instanceof win.Storage,
+    attempt(() => getter.call(win) === child), attempt(() => getter.call({})),
+    s.length, keys.sort(), Object.keys(s).sort(), Reflect.ownKeys(s).sort(),
+    Object.getOwnPropertyDescriptor(s, 'a'), Object.getOwnPropertyDescriptor(s, 'getItem'),
+    child[4], child.empty, typeof s.getItem, '4' in child, sessionStorage.a,
+    delete s.a, delete s[4], delete s.getItem, s.getItem('getItem'),
+    Reflect.defineProperty(s, 'data', {}), s.getItem('data'),
+    attempt(() => Object.defineProperty(s, 'acc', {get() { return 1 }}) === s),
+    attempt(() => s.setItem('empty', {toString() { throw new RangeError() }})), s.empty];
+  const mq = win.matchMedia('screen and (min-width:250px)');
+  output.media = [mq instanceof win.MediaQueryList, mq.media, mq.matches,
+    matchMedia.call(win, '(width: 200px)').matches, matchMedia('print').matches,
+    matchMedia('screen and (min-width:1em), print').matches,
+    matchMedia('(orientation: landscape)').matches, matchMedia('(min-resolution: 96dpi)').matches];
+  f.style.width = '320px'; output.media.push(mq.matches);
+  f.remove();
+  output.retired = [attempt(() => win.localStorage === null), attempt(() => child.length),
+    attempt(() => child.empty), attempt(() => child.getItem('empty')), attempt(() => child.x = 1),
+    attempt(() => Object.keys(child)), attempt(() => 'empty' in child),
+    attempt(() => delete child.empty), s.empty, s.x];
+  s.clear(); sessionStorage.clear();
+
+  const canvas = create('canvas'), dims = [canvas.width, canvas.height];
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'red'; ctx.save(); ctx.globalAlpha = 0.5;
+  ctx.fillStyle = 'blue'; ctx.restore(); ctx.fillRect(0, 0, 1, 1);
+  output.pixels = [canvas.toDataURL()];
+  ctx.clearRect(0, 0, 1, 1); output.pixels.push(canvas.toDataURL());
+  output.canvas = [dims, ctx === canvas.getContext('2d'), ctx.canvas === canvas,
+    canvas.getContext('unknown'), ctx.fillStyle, ctx.globalAlpha,
+    attempt(() => ctx.fillRect(1, 2)), attempt(() => ctx.fillRect(Infinity, 0, 1, 1))];
+  canvas.width = 1; output.canvas.push(ctx.fillStyle, ctx === canvas.getContext('2d'));
+  canvas.height = 0; output.canvas.push(canvas.toDataURL());
+
+  const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+  const root = document.body.appendChild(svg('svg')), g = root.appendChild(svg('g'));
+  const rect = g.appendChild(svg('rect')), p = root.createSVGPoint(), m = root.createSVGMatrix();
+  rect.setAttribute('width', '9'); rect.setAttribute('height', '4');
+  rect.setAttribute('transform', 'translate(3 5) scale(2)');
+  const box = r => [r.x, r.y, r.width, r.height];
+  const b = rect.getBBox(), group = g.getBBox(); rect.setAttribute('width', '10');
+  p.x = 2; p.y = -4;
+  const t = m.translate(3, 5).scaleNonUniform(2, 4), q = p.matrixTransform(t);
+  const r = q.matrixTransform(t.inverse()), log = [];
+  output.svg = [p instanceof SVGPoint, t instanceof SVGMatrix, b instanceof SVGRect,
+    box(b), box(group), box(rect.getBBox()), q.x, q.y, r.x, r.y, m.a, m.e,
+    attempt(() => m.scale(0).inverse()), attempt(() => m.rotateFromVector(0, 1)),
+    attempt(() => m.translate(NaN, {valueOf(){log.push('y'); return 0}})), log];
+  root.remove();
+  return JSON.stringify(output);
+})()"""
+
+
+def probe_capabilities(page):
+    values = json.loads(page.evaluate(PROBE_CAPABILITIES))
+    # Compare decoded RGBA values. PNG compression and metadata vary by encoder.
+    values["pixels"] = [png_pixel(url) for url in values["pixels"]]
+    return values
+
+
+def png_pixel(url):
+    import base64
+    import zlib
+
+    prefix = "data:image/png;base64,"
+    assert url.startswith(prefix)
+    png = base64.b64decode(url[len(prefix) :], validate=True)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[16:26] == b"\0\0\0\1\0\0\0\1\x08\x06"
+    compressed = bytearray()
+    offset = 8
+    while offset < len(png):
+        size = int.from_bytes(png[offset : offset + 4], "big")
+        if png[offset + 4 : offset + 8] == b"IDAT":
+            compressed.extend(png[offset + 8 : offset + 8 + size])
+        offset += size + 12
+    # The first pixel of the first row has no neighbours for any PNG filter.
+    row = zlib.decompress(compressed)
+    assert len(row) == 5 and row[0] <= 4
+    return list(row[1:])
+
+
 PROBE_STYLES = """(() => {
   const q = s => document.querySelector(s), wrap = q('#wrap'), el = q('.box');
   const style = el.style, c = getComputedStyle(el), result = {};
@@ -930,6 +1023,7 @@ def probe(page, url, reflection, deep_fixture=False):
         "interfaces": json.loads(page.evaluate(reflection)),
         "loading": probe_loading(page, url),
         "styles": probe_styles(page, url),
+        "capabilities": probe_capabilities(page),
     }
 
 
@@ -1062,7 +1156,8 @@ def main():
         raise SystemExit(f"{version}: {len(diffs)} differing interfaces: {diffs[:20]}")
     print(
         f"{version}: {len(names)} interfaces, navigation, DOM, geometry, events, timers, "
-        "mutations, data objects, networking, scripts, frames, styles and layout matched"
+        "mutations, data objects, networking, scripts, frames, styles, layout, storage, "
+        "canvas, SVG and media queries matched"
     )
     if args.deep_fixture:
         print("Window installation, prototypes and dynamic properties matched")

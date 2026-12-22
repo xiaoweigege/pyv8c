@@ -3,9 +3,11 @@
 mod cascade;
 mod cssom;
 mod layout;
+mod media;
 mod sheet;
-mod values;
+pub(super) mod values;
 mod view;
+pub(super) use media::Device;
 use sheet::Sheet;
 pub use view::{Reply, View, signature};
 

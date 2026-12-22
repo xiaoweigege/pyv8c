@@ -46,6 +46,7 @@ fn hook(callback: Py<PyAny>) -> PyResult<Hook> {
 #[pyclass(frozen)]
 pub struct Network {
     transport: Session,
+    pub profile: Arc<crate::host::ProfileState>,
 }
 #[pymethods]
 impl Network {
@@ -63,7 +64,8 @@ impl Network {
         let transport = py
             .detach(move || Session::with_hooks(env, interceptor, loader))
             .map_err(|e| NativeError::new_err(e.to_string()))?;
-        Ok(Self { transport })
+        let profile = crate::host::ProfileState::new().map_err(NativeError::new_err)?;
+        Ok(Self { transport, profile })
     }
     fn close(&self, py: Python<'_>) {
         py.detach(|| self.transport.close());

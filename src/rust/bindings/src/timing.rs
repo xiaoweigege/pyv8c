@@ -51,6 +51,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
     session.messages.retire(realm);
+    session.storage.retire(realm, &mut session.objects);
     crate::events::retire(session, realm);
     let load = &mut session.services.loading;
     if let Some(mut t) = session.timelines.remove(&realm)

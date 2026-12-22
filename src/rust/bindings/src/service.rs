@@ -1,4 +1,5 @@
 //! Environment snapshots and mounted trees belong to the session, never the plan.
+mod canvas;
 mod graph;
 mod indexed;
 pub(crate) mod loading;
@@ -60,6 +61,7 @@ pub(crate) struct Services {
     env: Environment,
     tree: Tree,
     styles: style::Views,
+    canvases: canvas::Contexts,
     pub(crate) loading: loading::Loading,
     graph: Graph,
     mutations: observer::State,
@@ -67,11 +69,18 @@ pub(crate) struct Services {
     output: Vec<u16>,
 }
 impl Services {
+    pub(crate) fn svg_bbox(&mut self, handle: u64) -> Option<pyv8c_web::tree::svg::Rect> {
+        let node = *self.graph.nodes.get(&handle)?;
+        let viewport = self.viewport(node);
+        Some(self.tree.svg_bbox(node, viewport))
+    }
     pub fn new(rules: tree::DomRules) -> Self {
-        Self {
+        let mut services = Self {
             tree: Tree::new(rules),
             ..Self::default()
-        }
+        };
+        services.tree.set_media_environment(&services.env);
+        services
     }
     pub(crate) fn base_uri(&self, handle: u64) -> Option<String> {
         Some(self.tree.base_uri(*self.graph.nodes.get(&handle)?))
@@ -79,6 +88,7 @@ impl Services {
     pub fn release(&mut self, handle: u64) {
         self.clocks.remove(&handle);
         self.styles.release(handle);
+        self.canvases.release(handle);
         self.mutations.records.remove(&handle);
         self.mutations.observers.release(handle);
         if let Some(&node) = self.graph.nodes.get(&handle) {
@@ -406,6 +416,9 @@ impl Session {
         } else if !worker_global && !super::call::bindings_receiver(self, slot, receiver, false) {
             return None;
         }
+        if interface == "HTMLCanvasElement" && key == "getContext" {
+            return self.canvas_context(receiver, &args);
+        }
         if interface == "WorkerLocation" {
             let info = self.messages.worker()?;
             if key == "origin" {
@@ -423,7 +436,12 @@ impl Session {
             return self.frame_property(receiver, key);
         }
         if matches!(self.plan.domains[slot as usize], Some(crate::Domain::Style)) {
-            return self.serve_style(receiver, row.member, action, &args);
+            let target = if window != 0 {
+                self.timelines.get(&window)?.window?.1
+            } else {
+                receiver
+            };
+            return self.serve_style(target, row.member, action, &args);
         }
         if interface == "MutationRecord" {
             return self.record_property(receiver, row.member);
@@ -506,10 +524,19 @@ unsafe extern "C" fn bindings_mount(
     })
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn bindings_environment(s: &mut Session, bytes: *const u8, len: usize) -> bool {
+unsafe extern "C" fn bindings_environment(
+    s: &mut Session,
+    bytes: *const u8,
+    len: usize,
+    profile: Option<&crate::storage::Profile>,
+) -> bool {
     guarded(|| {
         s.services.env =
             serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        s.services.tree.set_media_environment(&s.services.env);
+        if let Some(profile) = profile {
+            s.storage.profile = profile.clone();
+        }
         Some(())
     })
 }

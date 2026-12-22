@@ -1231,10 +1231,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "crc32fast",
  "csscolorparser",
  "cssparser 0.38.0",
  "encoding_rs",
+ "flate2",
  "form_urlencoded",
+ "indexmap",
  "precomputed-hash",
  "pyv8c-web-macros",
  "selectors",

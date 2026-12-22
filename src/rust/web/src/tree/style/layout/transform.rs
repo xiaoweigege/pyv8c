@@ -2,29 +2,11 @@
 //! transform-origin and ancestor transforms; the viewport rectangle includes both.
 use super::super::values::Units;
 use super::{Geometry, Properties, Viewport, prop, px, resolve_length};
+pub(super) use crate::tree::affine::Matrix;
 use cssparser::{ParseError, Parser};
 use taffy::Size;
 
-#[derive(Clone, Copy)]
-pub(super) struct Matrix([f32; 6]);
-impl Default for Matrix {
-    fn default() -> Self {
-        Self([1., 0., 0., 1., 0., 0.])
-    }
-}
 impl Matrix {
-    pub(super) fn concat(self, rhs: Self) -> Self {
-        let Self([a, b, c, d, e, f]) = self;
-        let Self([s, t, u, v, x, y]) = rhs;
-        Self([
-            a * s + c * t,
-            b * s + d * t,
-            a * u + c * v,
-            b * u + d * v,
-            a * x + c * y + e,
-            b * x + d * y + f,
-        ])
-    }
     pub(super) fn translate(self, x: f32, y: f32) -> Self {
         self.concat(Self([1., 0., 0., 1., x, y]))
     }

@@ -17,7 +17,7 @@
 | W7 | 文档加载和 iframe。统一解析与动态脚本、阻塞和 defer 顺序、父子导航、同源限制、文档替换 | 已完成（经典脚本与常用 iframe） |
 | W8 | 样式和布局。声明解析、规则匹配、级联、计算值、失效、几何及布局共用一份树和样式状态 | 已完成（常用 CSSOM 与布局） |
 | W9 | Worker 和跨 Realm 通信。独立 owner、MessageChannel、MessagePort、克隆传输与终止 | 已完成（DedicatedWorker 常用范围） |
-| W10 | 其他浏览器能力。按页面缺口拆分 Storage、Canvas、SVG、媒体等，逐项定义范围和对照样例 | 待实施 |
+| W10 | Web Storage、Canvas 2D、SVG 几何和媒体查询。验证跨页隔离、像素、矩阵和视口变化 | 已完成（常用范围） |
 
 W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于选择器推进，W4 依赖树和调度。W6 复用 W3、W5，W7 再接动态资源。W8 复用 W2 的匹配器，W9 复用 W3、W5、W6。每批可根据 Trace 反映的实际阻塞调整优先级。
 
@@ -251,6 +251,24 @@ W1 先打通建树到读回，W2 在同一状态上查询。W3 可以独立于�
 - W9 相对 W8 在 145 / 154 Window 计划中各有 27 个动作转入 Rust 路由（17 个 `rust_effect`、10 个 `rust_data`）。两版 `tools.idl.audit` 均通过；审计保留实例模板中的继承副本，同时按声明接口统计动作，不重复计数祖先 slot。
 - 增量 C++ / Rust 构建及原生 CTest 3/3 通过；bindings 定向计划测试通过，`pyv8c-web` 10/10 通过。新 wheel 的完整 Python 测试在 3.15 和 3.15t 均通过，Chrome 145 / 154 × 3.15 / 3.15t 四组完整对照均通过。
 - W8 审查确认分离节点 `getComputedStyle()` 在 Chrome 145 / 154 与当前实现均返回空字符串，原先报告的“缺计算样式”不构成缺陷。Release 盒树 96 层上限仍可能截断更深后代几何；本轮没有提高递归上限。W8 样式和布局热点需用独立 CSS 基准测量，导航基准不读取几何，不能作为布局性能结论。基址 URL 增加文档级版本缓存，仅在 `<base href>` 或包含 base 的结构变更时失效，避免资源解析对静态 DOM 重复扫描。
+
+## W10 已完成 · 常用存储、Canvas、SVG 与媒体查询
+
+本批将媒体范围定为查询环境和视口条件。音视频播放、设备采集、完整绘图及全部 SVG 几何不在本批范围内。分项限制见[覆盖清单](../docs/WEB-API-BRIDGE-COVERAGE.md#w10-存储canvassvg-与媒体查询)。
+
+| 能力 | 状态归属与行为 | 验收重点 |
+| --- | --- | --- |
+| [Web Storage](../src/rust/web/src/storage.rs) | Rust 按来源管理内存存储区。Profile 共享 localStorage，顶层页面共享 sessionStorage，包装器归各自 Realm | 多页并发、跨 Profile 与来源隔离、导航返回、配额失败、转换重入、移除 iframe 后旧对象失效 |
+| [Canvas 2D](../src/rust/web/src/tree/canvas.rs) | 位图随节点释放，宽高写入重置绘图状态，复用 2D 上下文和 CSS 颜色解析 | 纯色矩形、裁剪、透明度、清除、重置、零尺寸、PNG 解码像素 |
+| [SVG](../src/rust/web/src/tree/svg.rs) | 几何对象由 Rust 持有，矩阵乘法与 CSS 共享，getBBox 返回独立快照 | 点和矩阵变换、求逆、异常顺序、基础图形与分组、修改属性后重读 |
+| [媒体查询](../src/rust/web/src/tree/style/media.rs) | matchMedia、样式表 media 和解析期阻塞共用条件判断。设备值来自 Profile，视口来自文档 | 尺寸、方向、分辨率、组合条件、iframe 宽度变化后读取已有列表 |
+
+### W10 架构与验收
+
+- 普通调用走 Rust 的 Service 和 Data 计划。V8 通用适配器按计划处理数值、字典和动态属性，跨窗口借用时核验全局对象和来源令牌。Engine 内部版本为 `0x4e52000b`，绑定计划 14，公开 Host SDK 保持 16。Profile 句柄由引擎 DLL 内部的 Rust 创建和释放。
+- 修复 SDK 配置加载时继承属性重复登记的问题。实例模板继续安装继承成员，覆盖目录按声明接口输出。两套 IDL 审计各新增 67 个原生动作，其中 59 个 Data 和 8 个 Service。普通占位分别剩 7772 和 8102 个。
+- 使用 `build/runtime-ninja` 增量构建。Rust 22 项、Realm 和绑定 3 组、SDK 2 组通过。3.15 与 3.15t 在独立环境各通过 23 项 Python 测试。PyO3 审计确认同一 wheel、同一扩展、对应的引擎与资源，GIL 模式保持不变。Clippy、格式及布局检查通过。
+- [串行本机对照](../tools/compare_chrome.py)覆盖 Chrome 145.0.7632.162 和 154.0.8030.0，分别比对 896 和 917 个接口及页面行为。每版分别对照 3.15 和 3.15t 的关闭 Trace、bindings、deep 模式，共 12 组通过。存储键按集合比较，保留了两版对原型同名键的不同删除结果。PNG 比较解码像素，编码字节可能不同。
 
 ## 各阶段通用：未实现成员的默认行为（已完成）
 

@@ -102,7 +102,7 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - **桥接。** [Rust 绑定](../src/rust/bindings/src/service/style.rs)决定视图身份和引用边。V8 用堆内边保活同一元素的行内声明、可达的节点和矩形列表成员。弱回调回收句柄。可写动态名称复用[通用属性协议](ABI.md#内存和线程)，C++ 只做 V8 拦截、转换和包装，不识别 CSS 名称。默认路径不经过 Python。
 - **外链。** [样式表请求](../src/rust/bindings/src/service/loading/stylesheets.rs)复用文档资源票据和 Profile 的逐跳请求策略，接收同源及跨源 HTTP(S) UTF-8 文本。跨源样式可应用，CSSOM 对未授权的 `cssRules` / `rules` 读取抛 `SecurityError`；目前还不能用 ACAO 将跨源表标记为可读。匹配的解析器样式表阻塞后续普通和 defer 脚本；异步脚本独立。移除、替换链接或文档退役会取消旧请求，迟到结果不能安装样式。
 
-当前覆盖常用属性与简写、基础选择器、var/calc、相对单位和常用布局。动态属性枚举仅包含已支持的名称。媒体条件限空值、all 和 screen；未实现通用 at-rule、伪元素、构造样式表、跨源 CSSOM 的授权读取、完整字体与行内排版或绘制。Grid 只处理有界显式轨道，release 构建的布局盒深度上限为 96，超过限制的子树不生成盒，DOM 本身不截断。
+当前覆盖常用属性与简写、基础选择器、var/calc、相对单位和常用布局。动态属性枚举仅包含已支持的名称。`matchMedia()`、样式表 `media` 属性和解析期阻塞判断共用 [Rust 媒体条件](../src/rust/web/src/tree/style/media.rs)，支持常用尺寸、方向、宽高比、分辨率和颜色位数。未实现通用 at-rule、伪元素、构造样式表、跨源 CSSOM 的授权读取、完整字体与行内排版或绘制。Grid 只处理有界显式轨道，release 构建的布局盒深度上限为 96，超过限制的子树不生成盒，DOM 本身不截断。
 
 ## 文档加载与子窗口
 
@@ -128,6 +128,12 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - **传输。** 建页时绑定 Profile 网络会话。发件箱非空时，[owner](../src/rust/host-client/src/owner/resources.rs)先复制借用的元数据和字节，再交给[共享请求循环](../src/rust/core/src/network.rs)。[脚本请求策略](../src/rust/core/src/fetch.rs)逐跳检查来源、模式、凭据、重定向、CORS 预检及响应头暴露。只有显式配置的 interceptor 或 loader 进入 Python。脚本策略不改变宿主 `page.request()` 的语义。
 - **交付。** I/O 完成唤醒现有 owner 通道，校验关闭状态、文档代次和票据。接收阶段只登记结果，执行阶段才从 Rust 时间线取一个任务。C++ 按通用指令兑现或拒绝 Promise，或执行受信事件派发。[XHR](../src/rust/bindings/src/data/xhr.rs)每次执行监听器后重验代次，重入 `open()`、`abort()` 时停止旧事件序列。异步 XHR 在收到完整响应后分阶段派发，不提供逐块下载进度。
 - **取消。** [AbortSignal](../src/rust/bindings/src/events/signals.rs)在 Rust 中维护派生关系、订阅和超时。取消时先更新相关信号，再解绑监听器、取消请求并执行通知。JS 取消原因由 V8 包装器保留，拒绝 Promise 和 `throwIfAborted()` 保留对象身份。文档提交和关闭撤销旧票据；已经执行的宿主回调可能继续结束，迟到结果不能触发旧 JS。
+
+## 存储、绘图与媒体查询
+
+- 存储按来源隔离。Profile 持有本地存储，顶层页面持有会话存储，两个同源框架可以共享数据，各自有独立的 JS 对象。引擎 DLL 内的 Rust 创建和释放不透明 Profile 句柄，宿主在建页时借出，Rust 会话持有独立引用。关闭 Profile 及最后一个会话后释放。不传递活的 JS 句柄。文档退役时撤销该文档的存储包装器，保留其他文档持有的数据。
+- 虚拟属性桥支持按名称或数字索引查询、写入、新建和删除。Rust 属性策略标明允许的操作，V8 通用拦截器只转换属性键、值和描述符，Rust 完成读写、配额和异常判断。查询和枚举也能返回 Rust 异常。字典参数补充可选布尔字段缺省与宽松转换，数字的有限性由链接计划指定。同源借用全局方法或访问器时，V8 校验全局对象和 Rust 提供的安全令牌，将接收者的 Realm 交给 Rust。
+- Canvas 位图和上下文状态由 Rust 管理，包装器之间使用原有堆引用边。SVG 几何复用 DOM 和布局，媒体条件从同一份设备配置与视口求值。普通调用不进入 Python。
 
 ## 不能越过的边界
 

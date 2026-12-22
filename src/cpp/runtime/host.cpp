@@ -47,10 +47,10 @@ struct EngineSession {
   EngineSession(std::span<const uint8_t> idl, const char *environment,
                 const OverrideEntry *entries, std::size_t count,
                 std::uint64_t worker_id, const char *worker_url,
-                OwnerWake wake, void *wake_data)
+                OwnerWake wake, void *wake_data, const EngineProfile *profile)
       : bindings(engine, idl, worker_id, worker_url, wake, wake_data) {
     if (environment)
-      bindings.Environment(environment);
+      bindings.Environment(environment, profile);
     for (std::size_t i = 0; i < count; ++i) {
       const auto &e = entries[i];
       bindings.Override(e.interface_name, e.member, e.kind, e.fixed, e.callback,
@@ -96,7 +96,7 @@ std::int32_t nr_engine_catalog_idl(const std::uint8_t *idl, std::size_t size,
   return ReadIdl(bindings_catalog, idl, size, sink, data);
 }
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e52000aU; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e52000bU; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -129,14 +129,14 @@ std::int32_t nr_engine_create(const uint8_t *idl, std::size_t len,
                               EngineSession **out, Sink sink,
                               void *data, std::uint64_t worker_id,
                               const char *worker_url, OwnerWake wake,
-                              void *wake_data) noexcept {
+                              void *wake_data, const EngineProfile *profile) noexcept {
   if (!idl || !len || !out || !sink || (count && !entries) || !wake || !wake_data ||
       (worker_id != 0) != (worker_url != nullptr))
     return 1;
   *out = nullptr;
   return Invoke(sink, data, [&] {
     *out = new EngineSession({idl, len}, environment, entries, count,
-                             worker_id, worker_url, wake, wake_data);
+                             worker_id, worker_url, wake, wake_data, profile);
     return 0;
   });
 }

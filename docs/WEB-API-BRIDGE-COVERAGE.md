@@ -29,8 +29,21 @@ IDL 能安装一个接口的反射表面，不等于它有可用行为。开发�
 
 | IDL | 接口 | `rust_service` | `rust_effect` | `rust_data` | 普通未实现 | Promise 占位 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 145.0.7632.162 | 896 | 299 | 97 | 148 | 7839 | 394 |
-| 154.0.8030.0 | 917 | 299 | 97 | 149 | 8169 | 394 |
+| 145.0.7632.162 | 896 | 307 | 97 | 207 | 7772 | 394 |
+| 154.0.8030.0 | 917 | 307 | 97 | 208 | 8102 | 394 |
+
+### W10 存储、Canvas、SVG 与媒体查询
+
+两版 Window 各有 67 个动作从普通占位转入 Rust，其中 59 个走 `rust_data`，8 个走 `rust_service`。动态属性拦截、CSS 条件求值和同一 getter 的跨窗口调用不另计。
+
+| 范围 | 动作数 | 实际行为 | 限制 |
+| --- | ---: | --- | --- |
+| [Storage](../src/rust/web/src/storage.rs) | 8 | localStorage、sessionStorage、长度、键名查询、读写、删除与清空。支持具名和数字属性、UTF-16 及每来源 10 MiB 配额 | 仅存于内存，未实现跨进程持久化、第三方存储分区与 storage 事件。键序可能与 Chrome 的哈希表顺序不同 |
+| [Canvas 2D](../src/rust/web/src/tree/canvas.rs) | 16 | 宽高反射、2D 上下文、纯色矩形、清除、透明度、绘图状态栈、重置和 PNG 导出 | 仅支持 alpha 选项，单边不超过 32767 像素，面积不超过 4096² 像素。未覆盖文字、图片、渐变、WebGL 和其他编码格式 |
+| [SVG 几何](../src/rust/web/src/tree/svg.rs) | 40 | SVGPoint、SVGRect、SVGMatrix 工厂、可写数值、二维变换和 getBBox 快照 | 包围盒覆盖 rect、circle、line 及常见分组变换。未覆盖 path、文本、百分比和嵌套 viewBox |
+| [媒体查询](../src/rust/web/src/tree/style/media.rs) | 3 | matchMedia、media 和 matches。保留的列表按当前 iframe 视口重新求值，设备尺寸和缩放取自 Profile | 未接入自动 change 通知、旧式监听器、系统偏好及样式表中的 @media 规则 |
+
+[本机对照](../tools/compare_chrome.py)比较同一页面的存储键集合、原型冲突、iframe 退役、解码后的 PNG 像素、SVG 矩阵与错误、视口变化前后的媒体匹配。[生命周期回归](../tests/python/test_runtime.py)覆盖 Profile 隔离、同源并发写入、跨源导航以及配额或转换失败时的原子性。
 
 ### W8 样式和布局
 

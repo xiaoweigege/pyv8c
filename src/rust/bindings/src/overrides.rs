@@ -20,7 +20,11 @@ fn entries(plan: &Plan, owner: u32) -> impl Iterator<Item = (u32, &str, &'static
             };
             [(m.slot, key, action), (m.setter, key, "setter")]
         })
-        .filter(|(id, _, action)| *id != u32::MAX && !action.is_empty())
+        // Instance templates repeat inherited members, but an override applies
+        // to the one slot on its declaring interface, including all subclasses.
+        .filter(move |(id, _, action)| {
+            *id != u32::MAX && !action.is_empty() && plan.slots[*id as usize].owner == owner
+        })
 }
 
 type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);

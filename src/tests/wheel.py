@@ -640,7 +640,11 @@ def check_messaging():
         """)
         assert completed.wait(3), "Worker error did not wake the owner"
         assert json.loads(page.evaluate("JSON.stringify(workerFailure)")) == [
-            "error", True, True, True, False
+            "error",
+            True,
+            True,
+            True,
+            False,
         ]
         worker_requests = [item for item in requests if item[0].endswith("/worker.js")]
         assert len(worker_requests) == 2, worker_requests
@@ -653,10 +657,10 @@ def check_stylesheets():
 
     def load(request):
         requests.append(request.url)
-        if request.url.endswith('/cross.css'):
+        if request.url.endswith("/cross.css"):
             return Response(
                 200,
-                b'#target { color: rgb(12, 34, 56); }',
+                b"#target { color: rgb(12, 34, 56); }",
                 (("content-type", b"text/css"),),
             )
         return Response(
@@ -669,12 +673,14 @@ def check_stylesheets():
     with Browser() as browser:
         page = browser.new_profile(loader=load).new_page()
         page.goto("https://fixture.invalid/page")
-        result = json.loads(page.evaluate("""JSON.stringify((() => {
+        result = json.loads(
+            page.evaluate("""JSON.stringify((() => {
             const link = document.querySelector('link');
             let rules;
             try { rules = link.sheet.cssRules.length; } catch (error) { rules = error.name; }
             return [getComputedStyle(document.getElementById('target')).color, rules];
-        })())"""))
+        })())""")
+        )
         assert result == ["rgb(12, 34, 56)", "SecurityError"], (result, requests)
         assert "https://cdn.fixture.invalid/cross.css" in requests, requests
 
@@ -730,7 +736,7 @@ def check_navigation():
             self.send_response(200)
             self.send_header(
                 "Content-Type",
-                "text/html" if self.path in ("/page", "/fallback") else "text/javascript"
+                "text/html" if self.path in ("/page", "/fallback") else "text/javascript",
             )
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -750,7 +756,8 @@ def check_navigation():
                     return True
 
                 page = profile.new_page()
-                assert json.loads(page.evaluate("""JSON.stringify((() => {
+                assert json.loads(
+                    page.evaluate("""JSON.stringify((() => {
                     const attribute = document.createElement('script');
                     attribute.setAttribute('async', '');
                     attribute.removeAttribute('async');
@@ -759,7 +766,8 @@ def check_navigation():
                     property.setAttribute('async', '');
                     property.removeAttribute('async');
                     return [attribute.async, property.async];
-                })())""")) == [True, False]
+                })())""")
+                ) == [True, False]
                 assert (
                     page.evaluate("""(() => {
                   const node = document.createElement('p'), live = document.body.children;

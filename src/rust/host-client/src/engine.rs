@@ -14,6 +14,8 @@ unsafe extern "C" {
     pub fn nr_engine_catalog_idl(idl: *const u8, len: usize, sink: Sink, data: *mut c_void) -> i32;
     pub fn nr_engine_initialize(directory: *const c_char) -> i32;
     pub fn nr_engine_shutdown() -> i32;
+    fn nr_engine_profile_create() -> *mut c_void;
+    fn nr_engine_profile_destroy(profile: *mut c_void);
     fn nr_engine_create(
         idl: *const u8,
         idl_len: usize,
@@ -27,6 +29,7 @@ unsafe extern "C" {
         worker_url: *const c_char,
         wake: unsafe extern "C" fn(*mut c_void),
         wake_data: *mut c_void,
+        profile: *const c_void,
     ) -> i32;
     fn nr_engine_eval(
         page: *mut c_void,
@@ -105,6 +108,24 @@ pub(crate) enum TaskError {
     Failed(String),
 }
 
+// Only the engine DLL dereferences this opaque lease. Pages can acquire
+// independent references concurrently, even after the last page has closed.
+pub struct ProfileState(NonNull<c_void>);
+unsafe impl Send for ProfileState {}
+unsafe impl Sync for ProfileState {}
+impl ProfileState {
+    pub fn new() -> Result<std::sync::Arc<Self>, String> {
+        NonNull::new(unsafe { nr_engine_profile_create() })
+            .map(|p| std::sync::Arc::new(Self(p)))
+            .ok_or_else(|| "Profile creation failed".into())
+    }
+}
+impl Drop for ProfileState {
+    fn drop(&mut self) {
+        unsafe { nr_engine_profile_destroy(self.0.as_ptr()) }
+    }
+}
+
 pub struct Session {
     ptr: NonNull<c_void>,
     // The DLL unregisters all callbacks during nr_engine_destroy, before
@@ -129,6 +150,7 @@ impl Session {
         overrides: Vec<Override>,
         worker: Option<(u64, &CStr)>,
         wake: Wake,
+        profile: Option<&ProfileState>,
     ) -> Result<Self, String> {
         unsafe extern "C" fn notify(data: *mut c_void) {
             // The registered endpoint holds the DLL-side lock throughout
@@ -154,6 +176,7 @@ impl Session {
                 url,
                 notify,
                 std::ptr::from_ref(wake.as_ref()).cast_mut().cast(),
+                profile.map_or(std::ptr::null(), |p| p.0.as_ptr().cast_const()),
             )
         };
         if status != 0 {

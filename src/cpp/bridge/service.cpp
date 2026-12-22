@@ -66,6 +66,7 @@ bool ServiceInputs::Read(State& state, const Info& info) {
       }
       case Parameter::Dictionary: {
         if (!value->IsObject() && !value->IsNullOrUndefined()) {
+          if (conversion->flags & Parameter::Permissive) break;
           TypeError(vm, "Expected a dictionary");
           return false;
         }
@@ -78,6 +79,7 @@ bool ServiceInputs::Read(State& state, const Info& info) {
             return false;
           if (value->IsNull() && (field.flags & (Parameter::Nullable | Parameter::SkipNull))) continue;
           if (field.kind == Parameter::Boolean) {
+            if (value->IsUndefined() && (field.flags & Parameter::Missing)) continue;
             arg.tag = ServiceInput::BooleanField;
             arg.payload = value->BooleanValue(vm);
           } else if (value->IsUndefined() && (field.flags & Parameter::Optional)) {
@@ -115,10 +117,10 @@ bool ServiceInputs::Read(State& state, const Info& info) {
 }
 
 void State::Service(Id index, const Info& info) {
-  const auto ctx = vm->GetCurrentContext();
+  auto ctx = vm->GetCurrentContext();
   const auto& slot = view.slots[index];
   const auto base = kBrands + view.count;
-  const bool global = info.This() == ctx->Global();
+  const bool global = GlobalReceiver(slot, info.This(), ctx);
   auto id = Unwrap(info.This());
   if (!info.IsConstructCall() && !bindings_receiver(session, index, id, global))
     return TypeError(vm, "Illegal invocation");
@@ -140,15 +142,14 @@ void State::Service(Id index, const Info& info) {
     throw std::runtime_error("Service failed");
   // Consume all borrowed output, including links, before a nested script
   // can mutate the backing storage or detach the current Realm.
-  ReturnService(index, info, out);
+  ReturnService(index, info, out, ctx);
   if (out.pending && !vm->IsExecutionTerminating()) {
     auto result = RunLoad(RealmId(ctx), true);
     if (result.status == Result::Exception) throw std::runtime_error(result.text);
   }
 }
 
-void State::ReturnService(Id index, const Info& info, const ServiceReply& out) {
-  const auto ctx = vm->GetCurrentContext();
+void State::ReturnService(Id index, const Info& info, const ServiceReply& out, v8::Local<v8::Context> ctx) {
   const auto& slot = view.slots[index];
   const auto base = kBrands + view.count;
   if (out.kind == ServiceReply::Bind) Bind(info.This(), out.handle, out.brand);
@@ -223,8 +224,8 @@ void State::ReturnService(Id index, const Info& info, const ServiceReply& out) {
 }  // namespace pyv8c::bridge
 
 namespace pyv8c {
-void Bindings::Environment(std::string_view json) {
-  if (!bridge::bindings_environment(state_->session, json.data(), json.size()))
+void Bindings::Environment(std::string_view json, const void* profile) {
+  if (!bridge::bindings_environment(state_->session, json.data(), json.size(), profile))
     throw std::invalid_argument("Invalid environment");
 }
 void Bindings::Mount(v8::Local<v8::Context> ctx, std::string_view snapshot) {
