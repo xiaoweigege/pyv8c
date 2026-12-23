@@ -5,13 +5,18 @@ use std::io::{self, Write};
 pub(super) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Clock {
+pub(in crate::logging) struct Clock {
     seconds: Option<u64>,
     prefix: String,
 }
 
 impl Clock {
-    pub(super) fn loguru(&mut self, out: &mut Vec<u8>, event: &Event) -> io::Result<()> {
+    pub(in crate::logging) fn loguru(
+        &mut self,
+        out: &mut Vec<u8>,
+        event: &Event,
+        color: bool,
+    ) -> io::Result<()> {
         let seconds = event.ts_us / 1_000_000;
         if self.seconds != Some(seconds) {
             let utc = Utc
@@ -26,19 +31,41 @@ impl Clock {
                 .to_string();
             self.seconds = Some(seconds);
         }
+        let level = if color {
+            out.extend_from_slice(b"\x1b[32m");
+            match event.level.as_str() {
+                "TRACE" => "\x1b[36;1m",
+                "DEBUG" => "\x1b[34;1m",
+                "SUCCESS" => "\x1b[32;1m",
+                "CRITICAL" => "\x1b[41;37;1m",
+                "WARNING" => "\x1b[33;1m",
+                "ERROR" => "\x1b[31;1m",
+                _ => "\x1b[1m",
+            }
+        } else {
+            ""
+        };
         out.extend_from_slice(self.prefix.as_bytes());
-        out.push(b'.');
-        write!(
-            out,
-            "{:03} | {:<8} | ",
-            (event.ts_us % 1_000_000) / 1_000,
-            event.level
-        )?;
+        let millis = (event.ts_us % 1_000_000) / 1_000;
+        if color {
+            write!(
+                out,
+                ".{millis:03}\x1b[0m | {level}{:<8}\x1b[0m | \x1b[36m",
+                event.level
+            )?;
+        } else {
+            write!(out, ".{millis:03} | {:<8} | ", event.level)?;
+        }
         write_module(out, &event.module);
         if event.line == 0 {
-            write!(out, ":{}:- - ", event.function)?;
+            write!(out, ":{}:-", event.function)?;
         } else {
-            write!(out, ":{}:{} - ", event.function, event.line)?;
+            write!(out, ":{}:{}", event.function, event.line)?;
+        }
+        if color {
+            write!(out, "\x1b[0m - {level}")?;
+        } else {
+            out.extend_from_slice(b" - ");
         }
         if event.message.is_empty() {
             out.extend_from_slice(event.name.as_bytes());
@@ -50,6 +77,9 @@ impl Clock {
             out.extend_from_slice(key.as_bytes());
             out.push(b'=');
             serde_json::to_writer(&mut *out, value)?;
+        }
+        if color {
+            out.extend_from_slice(b"\x1b[0m");
         }
         out.push(10);
         Ok(())
@@ -167,7 +197,7 @@ mod tests {
         event.message.clear();
         event.name = "network.response".into();
         let mut text = Vec::new();
-        Clock::default().loguru(&mut text, &event).unwrap();
+        Clock::default().loguru(&mut text, &event, false).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains(
             r##" | INFO     | pyv8c.network:request:86 - network.response count=3 language="zh-CN""##

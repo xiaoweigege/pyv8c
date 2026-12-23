@@ -5,6 +5,7 @@
 - [架构图与组件职责](ARCHITECTURE.md)
 - [开发规范与验收命令](DEVELOPMENT.md)
 - [IDL 打包、加载与链接](IDL.md)
+- [运行日志与控制台输出](LOGGING.md)
 - [Web API 运行跟踪](TRACE.md)
 - [原生 ABI 所有权和修改规则](ABI.md)
 - [Web API 实现状态和覆盖口径](WEB-API-BRIDGE-COVERAGE.md)

@@ -1,5 +1,6 @@
 //! Browser-scoped publication logging. Producers publish complete ordinary-data records to a
 //! bounded shared-memory ring; a separate writer process owns formatting and file I/O.
+mod console;
 mod ipc;
 mod journal;
 mod tracing_layer;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,8 +23,10 @@ pub enum Level {
     Trace,
     Debug,
     Info,
+    Success,
     Warning,
     Error,
+    Critical,
 }
 
 impl Level {
@@ -32,6 +35,8 @@ impl Level {
             Self::Trace => "TRACE",
             Self::Debug => "DEBUG",
             Self::Info => "INFO",
+            Self::Success => "SUCCESS",
+            Self::Critical => "CRITICAL",
             Self::Warning => "WARNING",
             Self::Error => "ERROR",
         }
@@ -41,6 +46,8 @@ impl Level {
             "TRACE" => Some(Self::Trace),
             "DEBUG" => Some(Self::Debug),
             "INFO" => Some(Self::Info),
+            "SUCCESS" => Some(Self::Success),
+            "CRITICAL" => Some(Self::Critical),
             "WARNING" => Some(Self::Warning),
             "ERROR" => Some(Self::Error),
             _ => None,
@@ -116,6 +123,7 @@ pub struct Stats {
     pub backpressure_count: u64,
     pub writer_pid: u32,
     pub last_error: Option<String>,
+    pub console_dropped: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,7 +168,7 @@ enum State {
 pub struct LogContext {
     // This lock only hands out a short-lived IPC reference; never hold it while
     // waiting for space, a writer acknowledgement, or process exit.
-    state: Mutex<State>,
+    state: RwLock<State>,
     close_result: OnceLock<Result<(), Error>>,
     automatic_failure: OnceLock<Error>,
     run: u64,
@@ -174,18 +182,19 @@ impl LogContext {
 
     pub fn start(
         executable: &Path,
-        path: &Path,
+        path: Option<&Path>,
         format: Format,
         minimum_level: Level,
+        console: bool,
     ) -> Result<Arc<Self>, Error> {
-        let writer = ipc::ProcessWriter::start(executable, path, format.as_str())?;
+        let writer = ipc::ProcessWriter::start(executable, path, format.as_str(), console)?;
         let run = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64
             ^ (u64::from(writer.pid()) << 32);
         Ok(Arc::new(Self {
-            state: Mutex::new(State::Active(Arc::new(writer))),
+            state: RwLock::new(State::Active(Arc::new(writer))),
             close_result: OnceLock::new(),
             automatic_failure: OnceLock::new(),
             run,
@@ -198,14 +207,20 @@ impl LogContext {
     }
 
     fn writer(&self, stage: &'static str) -> Result<Arc<ipc::ProcessWriter>, Error> {
-        match &*self.state.lock().unwrap() {
+        match &*self.state.read().unwrap() {
             State::Active(writer) => Ok(writer.clone()),
             State::Finished(_) => Err(Error::new(stage, "log writer is closed")),
         }
     }
 
     /// Explicit application events bypass the automatic level filter.
-    pub fn publish_explicit(&self, mut event: Event, timeout: Duration) -> Result<Receipt, Error> {
+    /// None selects immediate admission. Never wait for a lock, free space,
+    /// or an acknowledgement on the caller's event loop.
+    pub fn publish_explicit(
+        &self,
+        mut event: Event,
+        timeout: Option<Duration>,
+    ) -> Result<Receipt, Error> {
         event.run = self.run;
         event.producer = 1;
         event.ts_us = SystemTime::now()
@@ -213,7 +228,19 @@ impl LogContext {
             .unwrap_or_default()
             .as_micros() as u64;
         let producer = event.producer;
-        let sequence = self.writer("publish")?.publish(event, timeout)?;
+        let writer = if timeout.is_some() {
+            self.writer("publish")?
+        } else {
+            let state = self
+                .state
+                .try_read()
+                .map_err(|_| Error::new("backpressure", "log writer state is busy"))?;
+            match &*state {
+                State::Active(writer) => writer.clone(),
+                State::Finished(_) => return Err(Error::new("publish", "log writer is closed")),
+            }
+        };
+        let sequence = writer.publish(event, timeout)?;
         Ok(Receipt {
             event_id: format!("{}:{producer}:{sequence}", self.run),
             publish_sequence: sequence,
@@ -223,7 +250,7 @@ impl LogContext {
     pub fn publish_auto(&self, event: Event, timeout: Duration) -> Result<Option<Receipt>, Error> {
         let result = match Level::parse(&event.level) {
             Some(level) if !self.enabled(level) => return Ok(None),
-            Some(_) => self.publish_explicit(event, timeout).map(Some),
+            Some(_) => self.publish_explicit(event, Some(timeout)).map(Some),
             None => Err(Error::new("publish", "unsupported log level")),
         };
         if let Err(error) = &result {
@@ -248,7 +275,7 @@ impl LogContext {
     }
 
     pub fn stats(&self) -> Result<Stats, Error> {
-        let mut stats = match &*self.state.lock().unwrap() {
+        let mut stats = match &*self.state.read().unwrap() {
             State::Active(writer) => writer.stats(),
             State::Finished(stats) => stats.clone(),
         };
@@ -274,7 +301,7 @@ impl LogContext {
                         stats.last_error = Some(error.to_string());
                     }
                 }
-                *self.state.lock().unwrap() = State::Finished(stats);
+                *self.state.write().unwrap() = State::Finished(stats);
                 result
             })
             .clone()
@@ -285,11 +312,15 @@ impl LogContext {
 #[doc(hidden)]
 pub fn run_writer_process() -> std::io::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 3 {
+    if args.len() != 4 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "expected <mapping> <path> <format>",
+            "expected <mapping> <path> <format> <console>",
         ));
     }
-    ipc::writer_main(&args[0], Path::new(&args[1]), &args[2])
+    let path = (!args[1].is_empty()).then(|| Path::new(&args[1]));
+    let console = args[3]
+        .parse()
+        .map_err(|_| std::io::Error::other("invalid console flag"))?;
+    ipc::writer_main(&args[0], path, &args[2], console)
 }

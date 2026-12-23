@@ -1,5 +1,5 @@
 //! Single-writer journal for the two public log formats.
-mod format;
+pub(super) mod format;
 mod recovery;
 
 use super::Event;
@@ -94,7 +94,7 @@ impl Journal {
                 .checked_add(start as u64)
                 .ok_or_else(|| corrupt("file offset overflow"))?;
             if self.index.is_some() {
-                self.clock.loguru(&mut self.body_buf, event)?;
+                self.clock.loguru(&mut self.body_buf, event, false)?;
                 format::index_record(
                     &mut self.index_buf,
                     sequence,
@@ -126,7 +126,7 @@ impl Journal {
         Ok(())
     }
 
-    pub fn flush_durable(&mut self) -> io::Result<()> {
+    pub fn flush_durable(&self) -> io::Result<()> {
         sync(&self.body)?;
         if let Some(index) = &self.index {
             sync(index)?;

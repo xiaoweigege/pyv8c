@@ -10,7 +10,7 @@ use crate::{NativeError, guard};
 #[pyclass(frozen)]
 pub(crate) struct NativeLogs {
     context: Arc<LogContext>,
-    output: String,
+    output: Option<String>,
 }
 
 impl NativeLogs {
@@ -22,14 +22,14 @@ impl NativeLogs {
         if error.stage == "validation" {
             return PyValueError::new_err(error.message);
         }
-        failure(py, error, &self.output, self.context.stats().ok())
+        failure(py, error, self.output.as_deref(), self.context.stats().ok())
     }
 }
 
 fn failure(
     py: Python<'_>,
     error: logging::Error,
-    output: &str,
+    output: Option<&str>,
     stats: Option<logging::Stats>,
 ) -> PyErr {
     let exc = NativeError::new_err(error.to_string());
@@ -59,7 +59,17 @@ fn duration(seconds: f64) -> PyResult<Duration> {
         .ok_or_else(|| PyValueError::new_err("timeout must be finite and positive"))
 }
 
-type Stats = (&'static str, u64, u64, u64, u64, u64, u32, Option<String>);
+type Stats = (
+    &'static str,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u32,
+    Option<String>,
+    u64,
+);
 
 #[pymethods]
 impl NativeLogs {
@@ -67,9 +77,10 @@ impl NativeLogs {
     fn new(
         py: Python<'_>,
         writer: String,
-        output: String,
+        output: Option<String>,
         format: &str,
         level: &str,
+        console: bool,
     ) -> PyResult<Self> {
         guard()?;
         let format = match format {
@@ -79,8 +90,16 @@ impl NativeLogs {
         };
         let level = parse_level(level)?;
         let context = py
-            .detach(|| LogContext::start(Path::new(&writer), Path::new(&output), format, level))
-            .map_err(|error| failure(py, error, &output, None))?;
+            .detach(|| {
+                LogContext::start(
+                    Path::new(&writer),
+                    output.as_deref().map(Path::new),
+                    format,
+                    level,
+                    console,
+                )
+            })
+            .map_err(|error| failure(py, error, output.as_deref(), None))?;
         Ok(Self { context, output })
     }
 
@@ -89,19 +108,32 @@ impl NativeLogs {
         py: Python<'_>,
         record: (String, String, String, String),
         source: (String, String, u32),
-        timeout: f64,
+        timeout: Option<f64>,
     ) -> PyResult<(String, u64)> {
         guard()?;
-        let timeout = duration(timeout)?;
+        let timeout = timeout.map(duration).transpose()?;
         let (level, event, message, fields) = record;
         let (module, function, line) = source;
         let level = parse_level(&level)?;
         let fields = serde_json::from_str(&fields)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let event = Event::new(level, module, function, line, event, message, fields);
-        py.detach(|| self.context.publish_explicit(event, timeout))
+        let publish = || self.context.publish_explicit(event, timeout);
+        let result = if timeout.is_some() {
+            py.detach(publish)
+        } else {
+            publish()
+        };
+        result
             .map(|receipt| (receipt.event_id, receipt.publish_sequence))
-            .map_err(|error| self.error(py, error))
+            .map_err(|error| {
+                // Do not acquire the stats lock to describe a failed try-publish.
+                if timeout.is_none() && error.stage != "validation" {
+                    failure(py, error, self.output.as_deref(), None)
+                } else {
+                    self.error(py, error)
+                }
+            })
     }
 
     fn flush(&self, py: Python<'_>, timeout: f64) -> PyResult<u64> {
@@ -116,7 +148,7 @@ impl NativeLogs {
         let stats = self
             .context
             .stats()
-            .map_err(|error| failure(py, error, &self.output, None))?;
+            .map_err(|error| failure(py, error, self.output.as_deref(), None))?;
         Ok((
             stats.state,
             stats.published,
@@ -126,6 +158,7 @@ impl NativeLogs {
             stats.backpressure_count,
             stats.writer_pid,
             stats.last_error,
+            stats.console_dropped,
         ))
     }
 

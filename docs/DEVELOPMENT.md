@@ -40,7 +40,7 @@ Windows x64 使用 MSVC、Ninja、CMake、LLVM/Clang、Git、Perl 和 rustup。�
 
 只有准备依赖需要联网。脚本优先检查离线缓存，缺失时通过临时浅仓库获取 btls-sys 指定的 BoringSSL 提交。正式构建从 Cargo 的 Git 检出导出独立副本，让 btls-sys 在副本内打补丁和编译。Clippy、Rust 测试与 wheel 共用 `python-target/boringssl` 下的库和头文件。不要自行设置 `BORING_BSSL_*`，也不要并行向同一构建目录写入。
 
-升级网络依赖时，按上游锁文件一起核对 core 的 wreq、根清单中的 btls 三个包、http2 和 netty 的完整 Git 修订。核对 btls-sys 中 `deps/boringssl` 的 gitlink，按需更新 `tools/fetch_rust.py` 的 `REVISION`。检查 Cargo.lock 的变更范围及实际启用的 feature，然后运行下方完整验收、[本地 HTTPS 回环](NETWORK-TLS-PRESETS.md#本地-https-互操作验证)和整页对照。生产依赖图以根工作区为准，`tools/network-probe` 的独立 Cargo 工程不参与打包。
+升级网络依赖时，按上游锁文件一起核对 core 的 wreq、根清单中的 btls 三个包、http2 和 netty 的完整 Git 修订。核对 btls-sys 中 `deps/boringssl` 的 gitlink，按需更新 `tools/fetch_rust.py` 的 `REVISION`。检查 Cargo.lock 的变更范围及实际启用的 feature，然后运行下方完整验收、[本地 HTTPS 回环](NETWORK-TLS-PRESETS.md#本地-https-互操作验证)和整页对照。生产依赖图以根工作区为准，`tools/network-probe` 只包含正式 wheel 的本机回环验证脚本和测试夹具，不进入生产依赖图。
 
 ## 验收流程
 

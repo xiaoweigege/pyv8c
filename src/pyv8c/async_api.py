@@ -10,15 +10,15 @@ from typing import Any, Coroutine, Self, Unpack
 
 from . import _pyv8c, sync_api
 from .logging import (
-    JsonValue,
+    LogBackpressureError,
     LogConfig,
     LogError,
-    LogLevel,
     LogReceipt,
     LogStats,
     _deadline,
-    _record,
-    _source,
+    _Logger,
+    _Record,
+    _Source,
 )
 from .logging import (
     Logs as _Logs,
@@ -68,6 +68,7 @@ __all__ = [
     "LogReceipt",
     "LogStats",
     "LogError",
+    "LogBackpressureError",
     "Logs",
 ]
 
@@ -103,29 +104,18 @@ async def _wait_log(future):
         raise
 
 
-class Logs:
+class Logs(_Logger[Coroutine[Any, Any, LogReceipt]]):
     """Asynchronous façade for the Browser's shared publication writer."""
 
     def __init__(self, logs: _Logs):
         self._logs = logs
+        self._opening = logs._opening
 
     async def _ready(self) -> None:
         """Await writer handshake without blocking the event-loop thread."""
-        await _wait_log(asyncio.wrap_future(self._logs._opening))
+        self._publisher = await _wait_log(asyncio.wrap_future(self._opening))
 
-    async def write(
-        self,
-        event: str,
-        *,
-        message: str = "",
-        level: LogLevel = "INFO",
-        fields: dict[str, JsonValue] | None = None,
-        timeout: float = 30,
-    ) -> LogReceipt:
-        _pyv8c.guard()
-        end = _deadline(timeout)
-        record = _record(event, message, level, fields)
-        source = _source(2)
+    async def _write(self, record: _Record, source: _Source, end: float) -> LogReceipt:
         future = asyncio.get_running_loop().run_in_executor(
             _log_workers,
             partial(self._logs._write, record, source, end),

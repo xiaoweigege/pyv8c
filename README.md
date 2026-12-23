@@ -16,6 +16,8 @@ with Browser() as browser:
 
 遇到 IDL 已暴露但尚未实现的 Web API 时，默认在标准错误流提醒一次，脚本继续执行。普通方法和 getter 返回 `undefined`，setter 忽略写入；Promise 接口兑现为 `undefined`，可构造接口保留空实例。每页按成员和操作去重，调用次数可通过 `profile.web_api_overrides.diagnostics()` 查看。占位值不代表功能可用，例如继续对 `undefined` 取属性仍会触发 JS 的 TypeError。详见[占位行为](docs/IDL.md#未实现成员)。
 
+通过 `Browser(log=LogConfig(console=True))` 在终端查看彩色运行日志。使用 `LogConfig(output="session.txt", console=True)` 可同时写入当前目录。同步和异步模式都直接调用 `browser.logs.info("开始加载 {}", url)`。发布遇到背压时的处理见[日志配置](docs/LOGGING.md)。
+
 可用 `Browser(trace=True)` 开启绑定跟踪，调用 `page.trace_report()` 汇总未实现成员、异常和调用来源，调用 `page.read_trace()` 取走原始事件。需要观测属性存在性、自有描述符或动态属性时，可在建页前选择 `TraceConfig(mode="deep")`。过滤、深度模式限制、文件输出和异步用法见[运行跟踪](docs/TRACE.md)。
 
 ## 构建和验收

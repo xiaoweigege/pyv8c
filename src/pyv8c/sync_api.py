@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Self, Unpack
 
 from . import _pyv8c
-from .logging import LogConfig, LogError, LogReceipt, Logs, LogStats
+from .logging import LogBackpressureError, LogConfig, LogError, LogReceipt, Logs, LogStats
 from .network import (
     CipherSuites,
     Hook,
@@ -59,6 +59,7 @@ __all__ = [
     "LogConfig",
     "Logs",
     "LogError",
+    "LogBackpressureError",
     "LogReceipt",
     "LogStats",
 ]

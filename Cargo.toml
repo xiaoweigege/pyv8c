@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["src/rust/*"]
-exclude = ["legacy", "tools/network-probe"]
+exclude = ["legacy"]
 default-members = ["src/rust/idl", "src/rust/web", "src/rust/bindings"]
 
 [profile.release]

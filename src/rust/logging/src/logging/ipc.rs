@@ -1,18 +1,17 @@
 //! Windows shared-memory publication ring and sidecar process protocol.
-use super::{Error, Event, Stats, journal::Journal};
+use super::{Error, Event, Stats, console::Console, journal::Journal};
 use std::ffi::c_void;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
-    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_TIMEOUT, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Memory::{
@@ -23,14 +22,16 @@ use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE,
     GetCurrentProcess, GetExitCodeProcess, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    WaitOnAddress, WakeByAddressAll,
 };
 
 const MAGIC: u64 = 0x3150_474f_4c43_5650; // PVCLOGP1
-const VERSION: u32 = 2;
-const CAPACITY: u64 = 256;
+const VERSION: u32 = 4;
+// Commit the mapping once. Small records consume only their aligned frame,
+// growing into untouched pages on demand without a new mapping or handshake.
+const RING_BYTES: usize = 16 * 1024 * 1024;
 const PAYLOAD_BYTES: usize = 64 * 1024;
-const SLOT_HEADER: usize = 4;
-const SLOT_BYTES: usize = SLOT_HEADER + PAYLOAD_BYTES;
+const HEADER: usize = size_of::<u32>();
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_BYTES: usize = 512;
@@ -60,9 +61,11 @@ struct Shared {
     error_text: [AtomicU8; ERROR_BYTES],
     write_seq: AtomicU64,
     read_seq: AtomicU64,
+    consumed_bytes: AtomicU64,
     durable_seq: AtomicU64,
     flush_seq: AtomicU64,
     backpressure: AtomicU64,
+    console_dropped: AtomicU64,
 }
 
 impl Shared {
@@ -70,7 +73,7 @@ impl Shared {
         Self {
             magic: MAGIC,
             version: VERSION,
-            capacity: CAPACITY as u32,
+            capacity: RING_BYTES as u32,
             host_pid,
             writer_pid: AtomicU32::new(0),
             ready: AtomicU32::new(0),
@@ -81,9 +84,11 @@ impl Shared {
             error_text: [const { AtomicU8::new(0) }; ERROR_BYTES],
             write_seq: AtomicU64::new(0),
             read_seq: AtomicU64::new(0),
+            consumed_bytes: AtomicU64::new(0),
             durable_seq: AtomicU64::new(0),
             flush_seq: AtomicU64::new(0),
             backpressure: AtomicU64::new(0),
+            console_dropped: AtomicU64::new(0),
         }
     }
 
@@ -166,13 +171,39 @@ impl Mapping {
     fn shared(&self) -> &Shared {
         unsafe { &*(self.base.cast::<Shared>()) }
     }
-    fn slot(&self, absolute: u64) -> (*mut u32, *mut u8) {
-        let index = absolute % CAPACITY;
-        let base = unsafe {
-            self.base
-                .add(size_of::<Shared>() + index as usize * SLOT_BYTES)
+    // A length header always fits at the aligned cursor. If the body would
+    // straddle the end, keep the header in place and put the body at offset 0.
+    fn header(&self, cursor: u64) -> *mut u32 {
+        let index = cursor as usize % RING_BYTES;
+        unsafe { self.base.add(size_of::<Shared>() + index).cast() }
+    }
+
+    fn frame(&self, cursor: u64, len: usize) -> (*mut u8, u64) {
+        let start = cursor as usize % RING_BYTES + HEADER;
+        let padding = if start + len > RING_BYTES {
+            RING_BYTES - start
+        } else {
+            0
         };
-        (base.cast::<u32>(), unsafe { base.add(SLOT_HEADER) })
+        let offset = (start + padding) % RING_BYTES;
+        let next = cursor + (HEADER + padding + len.next_multiple_of(HEADER)) as u64;
+        (unsafe { self.base.add(size_of::<Shared>() + offset) }, next)
+    }
+
+    // Only the sidecar consumes frames, after acquiring write_seq. Do not
+    // release any bytes to the producer until the entire batch is written.
+    fn decode(&self, cursor: &mut u64, sequence: u64) -> Result<Event, Error> {
+        let len = unsafe { ptr::read(self.header(*cursor)) } as usize;
+        if len == 0 || len > PAYLOAD_BYTES {
+            return Err(Error::new("write", "invalid shared log frame length"));
+        }
+        let (data, next) = self.frame(*cursor, len);
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let mut event: Event = serde_json::from_slice(bytes)
+            .map_err(|error| Error::new("write", format!("invalid event payload: {error}")))?;
+        event.local = sequence;
+        *cursor = next;
+        Ok(event)
     }
 }
 impl Drop for Mapping {
@@ -188,7 +219,7 @@ impl Drop for Mapping {
 }
 
 fn mapping_size() -> usize {
-    size_of::<Shared>() + CAPACITY as usize * SLOT_BYTES
+    size_of::<Shared>() + RING_BYTES
 }
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -259,7 +290,8 @@ fn map_open(name: &str) -> io::Result<Mapping> {
         base: view.Value.cast::<u8>(),
     };
     let shared = mapping.shared();
-    if shared.magic != MAGIC || shared.version != VERSION || shared.capacity as u64 != CAPACITY {
+    if shared.magic != MAGIC || shared.version != VERSION || shared.capacity as usize != RING_BYTES
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "log writer protocol mismatch",
@@ -299,31 +331,53 @@ fn wait(handle: HANDLE, millis: u32) -> io::Result<bool> {
 
 // Auto-reset events have exactly one host waiter each. Serializing flush and
 // publication independently lets producers continue while a file sync runs.
+// A try-publisher never waits, even to release its permit. Only explicit
+// waiting operations park on this process-local address. 0 free, 1 held,
+// 2 held with potential waiters.
 #[derive(Default)]
-struct Gate {
-    busy: Mutex<bool>,
-    changed: Condvar,
-}
-
-struct Permit<'a>(&'a Gate);
+struct Gate(AtomicU32);
+struct Permit<'a>(&'a AtomicU32);
 impl Gate {
+    fn try_enter(&self) -> Option<Permit<'_>> {
+        self.0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Permit(&self.0))
+    }
+
     fn enter(&self, budget: &Budget) -> Result<Permit<'_>, Error> {
-        let mut busy = self.busy.lock().unwrap();
-        while *busy {
-            busy = self
-                .changed
-                .wait_timeout(busy, budget.remaining()?)
-                .unwrap()
-                .0;
+        if let Some(permit) = self.try_enter() {
+            return Ok(permit);
         }
-        *busy = true;
-        Ok(Permit(self))
+        let busy = 2u32;
+        loop {
+            let ms = budget.millis()?;
+            if self.0.swap(busy, Ordering::Acquire) == 0 {
+                return Ok(Permit(&self.0));
+            }
+            // WaitOnAddress compares before sleeping, including races with Drop.
+            let ok = unsafe {
+                WaitOnAddress(
+                    self.0.as_ptr().cast(),
+                    (&raw const busy).cast(),
+                    size_of::<u32>(),
+                    ms,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_TIMEOUT as i32) {
+                    return Err(Error::io(budget.stage, error));
+                }
+            }
+        }
     }
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.busy.lock().unwrap() = false;
-        self.0.changed.notify_one();
+        if self.0.swap(0, Ordering::Release) == 2 {
+            unsafe { WakeByAddressAll(self.0.as_ptr().cast()) };
+        }
     }
 }
 
@@ -347,13 +401,16 @@ impl Budget {
         }
         Ok(remaining)
     }
+    fn millis(&self) -> Result<u32, Error> {
+        Ok(self
+            .remaining()?
+            .as_micros()
+            .div_ceil(1000)
+            .clamp(1, u128::from(u32::MAX - 1)) as u32)
+    }
     fn wait(&self, handles: &[HANDLE]) -> Result<u32, Error> {
         loop {
-            let ms = self
-                .remaining()?
-                .as_micros()
-                .div_ceil(1000)
-                .clamp(1, u128::from(u32::MAX - 1)) as u32;
+            let ms = self.millis()?;
             match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, ms) } {
                 WAIT_TIMEOUT => continue,
                 WAIT_FAILED => return Err(Error::io(self.stage, io::Error::last_os_error())),
@@ -371,13 +428,15 @@ pub(super) struct ProcessWriter {
     space: Handle,
     child: Child,
     publish: Gate,
+    produced_bytes: AtomicU64,
     flush: Gate,
     closing: AtomicBool,
+    file: bool,
 }
 
 // SAFETY: all host threads retain an Arc during calls; the mapping and handles
-// outlive every waiter. Only the publication permit writes slots. The writer
-// reads them between acquiring write_seq and releasing read_seq.
+// outlive every waiter. Only the publication permit writes frames. The writer
+// reads them between acquiring write_seq and releasing consumed_bytes.
 unsafe impl Send for ProcessWriter {}
 unsafe impl Sync for ProcessWriter {}
 
@@ -390,7 +449,12 @@ fn in_job() -> io::Result<bool> {
 }
 
 impl ProcessWriter {
-    pub fn start(executable: &Path, path: &Path, format: &str) -> Result<Self, Error> {
+    pub fn start(
+        executable: &Path,
+        path: Option<&Path>,
+        format: &str,
+        console: bool,
+    ) -> Result<Self, Error> {
         use std::os::windows::process::CommandExt;
         let open = |e| Error::io("open", e);
         let name = unique_name("map");
@@ -399,19 +463,32 @@ impl ProcessWriter {
         let wake = make_event(&format!("{name}.wake")).map_err(open)?;
         let ack = make_event(&format!("{name}.ack")).map_err(open)?;
         let space = make_event(&format!("{name}.space")).map_err(open)?;
-        let flags = CREATE_NO_WINDOW
-            | if in_job().map_err(open)? {
-                CREATE_BREAKAWAY_FROM_JOB
-            } else {
-                0
-            };
+        if path.is_none() && !console {
+            return Err(Error::new("open", "missing log destination"));
+        }
+        // An actual console buffer is only valid in processes sharing that
+        // console. Redirected handles work without creating a new window.
+        let flags = if console && io::stderr().is_terminal() {
+            0
+        } else {
+            CREATE_NO_WINDOW
+        } | if in_job().map_err(open)? {
+            CREATE_BREAKAWAY_FROM_JOB
+        } else {
+            0
+        };
         let mut child = Command::new(executable)
             .arg(&name)
-            .arg(path)
+            .arg(path.unwrap_or_else(|| Path::new("")))
             .arg(format)
+            .arg(console.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if console {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .creation_flags(flags)
             .spawn()
             .map_err(open)?;
@@ -443,8 +520,10 @@ impl ProcessWriter {
             space,
             child,
             publish: Gate::default(),
+            produced_bytes: AtomicU64::new(0),
             flush: Gate::default(),
             closing: AtomicBool::new(false),
+            file: path.is_some(),
         })
     }
 
@@ -475,15 +554,10 @@ impl ProcessWriter {
         Ok(())
     }
 
-    pub fn publish(&self, mut event: Event, timeout: Duration) -> Result<u64, Error> {
-        let budget = Budget::new(timeout, "publish");
-        let _permit = self.publish.enter(&budget)?;
-        let shared = self.mapping.shared();
-        let current = shared.write_seq.load(Ordering::Relaxed);
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| Error::new("publish", "publication sequence overflow"))?;
-        event.local = next;
+    pub fn publish(&self, event: Event, timeout: Option<Duration>) -> Result<u64, Error> {
+        let budget = timeout.map(|t| Budget::new(t, "publish"));
+        // Serialization is independent of ordering. The reader derives local
+        // from the committed sequence, never from a speculative reservation.
         let bytes =
             serde_json::to_vec(&event).map_err(|e| Error::new("validation", e.to_string()))?;
         if bytes.len() > PAYLOAD_BYTES {
@@ -492,28 +566,55 @@ impl ProcessWriter {
                 "encoded log record exceeds the 64 KiB limit",
             ));
         }
+        let shared = self.mapping.shared();
+        // Keep kernel calls outside the immediate producer's critical section.
+        if budget.is_none() {
+            self.check()?;
+        }
+        let permit = match &budget {
+            Some(b) => self.publish.enter(b)?,
+            None => self.publish.try_enter().ok_or_else(|| {
+                shared.backpressure.fetch_add(1, Ordering::Relaxed);
+                Error::new("backpressure", "another producer is publishing")
+            })?,
+        };
+        let next = shared
+            .write_seq
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(|| Error::new("publish", "publication sequence overflow"))?;
+        let cursor = self.produced_bytes.load(Ordering::Relaxed);
+        let (data, end) = self.mapping.frame(cursor, bytes.len());
         let mut stalled = false;
         loop {
             if self.closing.load(Ordering::Acquire) {
                 return Err(Error::new("publish", "log writer is closing"));
             }
-            self.check()?;
-            if current - shared.read_seq.load(Ordering::Acquire) < CAPACITY {
+            if budget.is_some() {
+                self.check()?;
+            }
+            if end - shared.consumed_bytes.load(Ordering::Acquire) <= RING_BYTES as u64 {
                 break;
             }
             if !stalled {
                 shared.backpressure.fetch_add(1, Ordering::Relaxed);
                 stalled = true;
             }
-            budget.wait(&[self.space.0, self.child.as_raw_handle()])?;
+            let Some(b) = &budget else {
+                return Err(Error::new("backpressure", "log buffer is full"));
+            };
+            b.wait(&[self.space.0, self.child.as_raw_handle()])?;
         }
-        let (len, data) = self.mapping.slot(current);
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-            ptr::write(len, bytes.len() as u32);
+            ptr::write(self.mapping.header(cursor), bytes.len() as u32);
         }
-        budget.remaining()?;
+        if let Some(b) = &budget {
+            b.remaining()?;
+        }
+        self.produced_bytes.store(end, Ordering::Relaxed);
         shared.write_seq.store(next, Ordering::Release);
+        drop(permit);
         signal(self.wake.0).map_err(|e| Error {
             published: true,
             ..Error::io("publish", e)
@@ -527,10 +628,15 @@ impl ProcessWriter {
         let target = shared.write_seq.load(Ordering::Acquire);
         let _permit = self.flush.enter(&budget)?;
         self.check()?;
-        if shared.durable_seq.load(Ordering::Acquire) < target {
+        let completed = if self.file {
+            &shared.durable_seq
+        } else {
+            &shared.read_seq
+        };
+        if completed.load(Ordering::Acquire) < target {
             shared.flush_seq.store(target, Ordering::Release);
             signal(self.wake.0).map_err(|e| Error::io("sync", e))?;
-            while shared.durable_seq.load(Ordering::Acquire) < target {
+            while completed.load(Ordering::Acquire) < target {
                 self.check()?;
                 budget.wait(&[self.ack.0, self.child.as_raw_handle()])?;
             }
@@ -560,6 +666,7 @@ impl ProcessWriter {
             backpressure_count: shared.backpressure.load(Ordering::Relaxed),
             writer_pid: self.pid(),
             last_error: error.map(|e| e.to_string()),
+            console_dropped: shared.console_dropped.load(Ordering::Acquire),
         }
     }
 
@@ -575,10 +682,15 @@ impl ProcessWriter {
         budget.wait(&[self.child.as_raw_handle()])?;
         self.check()?;
         let shared = self.mapping.shared();
-        if shared.durable_seq.load(Ordering::Acquire) != shared.write_seq.load(Ordering::Acquire) {
+        let completed = if self.file {
+            &shared.durable_seq
+        } else {
+            &shared.read_seq
+        };
+        if completed.load(Ordering::Acquire) != shared.write_seq.load(Ordering::Acquire) {
             return Err(Error::new(
                 "writer_exit",
-                "writer did not sync all published records",
+                "writer did not finish all published records",
             ));
         }
         Ok(())
@@ -600,7 +712,12 @@ impl Drop for ProcessWriter {
     }
 }
 
-pub fn writer_main(map_name: &str, path: &Path, format: &str) -> io::Result<()> {
+pub fn writer_main(
+    map_name: &str,
+    path: Option<&Path>,
+    format: &str,
+    console: bool,
+) -> io::Result<()> {
     let mapping = map_open(map_name)?;
     let shared = mapping.shared();
     let wake = open_event(&format!("{map_name}.wake"))?;
@@ -621,53 +738,80 @@ pub fn writer_main(map_name: &str, path: &Path, format: &str) -> io::Result<()> 
         Ordering::Release,
     );
     let result = (|| {
-        let mut journal =
-            Journal::open(path, format).map_err(|error| Error::io("recovery", error))?;
+        let mut journal = path
+            .map(|p| Journal::open(p, format))
+            .transpose()
+            .map_err(|error| Error::io("recovery", error))?;
+        let mirror = journal.is_some();
+        let mut display = if console {
+            match Console::start(mirror) {
+                Ok(output) => Some(output),
+                Err(_) if mirror => None,
+                Err(error) => return Err(Error::io("open", error)),
+            }
+        } else if mirror {
+            None
+        } else {
+            return Err(Error::new("open", "missing log destination"));
+        };
         shared.ready.store(1, Ordering::Release);
         signal(ack.0).map_err(|error| Error::io("open", error))?;
         loop {
             let read = shared.read_seq.load(Ordering::Acquire);
+            // Acquire the seal before the final observation of write_seq.
+            let closed = shared.closed.load(Ordering::Acquire) != 0;
             let published = shared.write_seq.load(Ordering::Acquire);
-            if read < published {
-                let end = published.min(read.saturating_add(64));
-                let mut events = Vec::with_capacity((end - read) as usize);
-                for absolute in read..end {
-                    let (len_ptr, data_ptr) = mapping.slot(absolute);
-                    let len = unsafe { ptr::read_volatile(len_ptr) } as usize;
-                    if len == 0 || len > PAYLOAD_BYTES {
-                        return Err(Error::new("write", "invalid shared log slot length"));
-                    }
-                    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len) };
-                    events.push(serde_json::from_slice::<Event>(bytes).map_err(|error| {
-                        Error::new("write", format!("invalid event payload: {error}"))
-                    })?);
-                }
-                journal
-                    .append_buffered(&events)
-                    .map_err(|error| Error::io("write", error))?;
-                shared.read_seq.store(end, Ordering::Release);
-                signal(space.0).map_err(|error| Error::io("write", error))?;
-                signal(ack.0).map_err(|error| Error::io("write", error))?;
-                continue;
-            }
             let flush = shared.flush_seq.load(Ordering::Acquire);
-            if flush > shared.durable_seq.load(Ordering::Acquire) && read >= flush {
-                journal
-                    .flush_durable()
+            let done = closed && read == published;
+            if let Some(file) = &journal
+                && (done || (flush > shared.durable_seq.load(Ordering::Acquire) && read >= flush))
+            {
+                file.flush_durable()
                     .map_err(|error| Error::io("sync", error))?;
                 shared.durable_seq.store(read, Ordering::Release);
                 signal(ack.0).map_err(|error| Error::io("sync", error))?;
-                continue;
             }
-            if shared.closed.load(Ordering::Acquire) != 0 {
-                journal
-                    .flush_durable()
-                    .map_err(|error| Error::io("sync", error))?;
-                shared.durable_seq.store(read, Ordering::Release);
+            if done {
+                if let Some(output) = display {
+                    shared
+                        .console_dropped
+                        .store(output.finish(read), Ordering::Release);
+                }
                 shared.done.store(1, Ordering::Release);
                 signal(ack.0).map_err(|error| Error::io("sync", error))?;
                 signal(space.0).map_err(|error| Error::io("sync", error))?;
                 return Ok(());
+            }
+            if read < published {
+                let end = published.min(read.saturating_add(64));
+                let mut events = Vec::with_capacity((end - read) as usize);
+                let mut cursor = shared.consumed_bytes.load(Ordering::Relaxed);
+                for absolute in read..end {
+                    events.push(mapping.decode(&mut cursor, absolute + 1)?);
+                }
+                if let Some(file) = &mut journal {
+                    file.append_buffered(&events)
+                        .map_err(|error| Error::io("write", error))?;
+                }
+                if console {
+                    let dropped = match &mut display {
+                        Some(output) => output
+                            .submit(events)
+                            .map_err(|error| Error::io("write", error))?,
+                        None => end - read,
+                    };
+                    if dropped != 0 {
+                        shared.console_dropped.fetch_add(dropped, Ordering::Relaxed);
+                    }
+                }
+                shared.read_seq.store(end, Ordering::Release);
+                shared.consumed_bytes.store(cursor, Ordering::Release);
+                signal(space.0).map_err(|error| Error::io("write", error))?;
+                // File flush waiters only need a signal after sync_all.
+                if !mirror {
+                    signal(ack.0).map_err(|error| Error::io("write", error))?;
+                }
+                continue;
             }
             let handles = [wake.0, host.0];
             match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) } {

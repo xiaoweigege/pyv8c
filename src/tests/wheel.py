@@ -951,7 +951,7 @@ def check_logging():
 from pathlib import Path
 from pyv8c import Browser, LogConfig
 path = Path(os.environ['PYV8C_LOG_CRASH_PATH'])
-browser = Browser(log=LogConfig(output=path, level='TRACE'))
+browser = Browser(log=LogConfig(output=path, console=True, level='TRACE'))
 receipt = browser.logs.write('app.before_crash', fields={'value': 7})
 print(json.dumps({'writer': browser.logs.stats().writer_pid, 'sequence': receipt.publish_sequence}), flush=True)
 ctypes.windll.kernel32.TerminateProcess(ctypes.windll.kernel32.GetCurrentProcess(), 0)
