@@ -41,6 +41,7 @@ impl Origin {
 
 pub(super) struct Record {
     sequence: u64,
+    call_id: u64,
     timestamp_ns: u128,
     realm_id: u32,
     generation: u32,
@@ -53,23 +54,10 @@ pub(super) struct Record {
     script: Option<Rc<str>>,
 }
 
-// Same identity for the exported event and for aggregation. Values and
-// receiver IDs deliberately do not split calls to the same member.
-#[derive(Hash, Eq, PartialEq)]
-pub(super) struct Key<'a> {
-    realm_id: u32,
-    generation: u32,
-    script: Option<&'a str>,
-    interface: &'a str,
-    member: &'a str,
-    kind: &'static str,
-    pub route: &'static str,
-    pub outcome: &'static str,
-}
-
 #[derive(Serialize)]
 pub(super) struct Event<'a> {
     sequence: u64,
+    call_id: u64,
     timestamp_ns: u128,
     page_id: u64,
     realm_id: u32,
@@ -86,6 +74,7 @@ pub(super) struct Event<'a> {
     outcome: &'static str,
     is_construct: bool,
     truncated: bool,
+    phase: &'static str,
     script: Option<&'a str>,
 }
 
@@ -159,6 +148,7 @@ impl Record {
         };
         Self {
             sequence,
+            call_id: input.call_id,
             timestamp_ns,
             realm_id: input.realm,
             generation: input.generation,
@@ -172,53 +162,20 @@ impl Record {
         }
     }
 
-    pub(super) fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + match &self.origin {
-                Origin::Property { key, .. } => key.len(),
-                Origin::Binding { arguments, .. } => {
-                    arguments.capacity() * size_of::<Snapshot>()
-                        + arguments.iter().map(Snapshot::bytes).sum::<usize>()
-                }
-            }
-            + self.value.bytes()
-            + self.error.as_ref().map_or(0, Snapshot::bytes)
-            + self.script.as_ref().map_or(0, |s| s.len())
-    }
-
-    pub(super) fn key<'a>(&'a self, plan: &'a Plan) -> Key<'a> {
-        let (interface, member, kind, route) = self.origin.identify(plan);
-        Key {
-            realm_id: self.realm_id,
-            generation: self.generation,
-            script: self.script.as_deref(),
-            interface,
-            member,
-            kind,
-            route,
-            outcome: if matches!(self.origin, Origin::Property { .. }) {
-                "probe"
-            } else if self.error.is_some() {
-                "throw"
-            } else {
-                "return"
-            },
-        }
-    }
-
     pub(super) fn event<'a>(&'a self, page_id: u64, plan: &'a Plan) -> Event<'a> {
-        let key = self.key(plan);
+        let (interface, member, kind, route) = self.origin.identify(plan);
         Event {
             sequence: self.sequence,
+            call_id: self.call_id,
             timestamp_ns: self.timestamp_ns,
             page_id,
-            realm_id: key.realm_id,
-            generation: key.generation,
+            realm_id: self.realm_id,
+            generation: self.generation,
             depth: self.depth,
-            kind: key.kind,
-            interface: key.interface,
-            member: key.member,
-            route: key.route,
+            kind,
+            interface,
+            member,
+            route,
             receiver: self.receiver.view(plan),
             arguments: self
                 .origin
@@ -228,10 +185,23 @@ impl Record {
                 .collect(),
             value: self.value.view(plan),
             error: self.error.as_ref().map(|e| e.view(plan)),
-            outcome: key.outcome,
+            outcome: if matches!(self.origin, Origin::Property { .. }) {
+                "probe"
+            } else if self.flags & 8 != 0 {
+                "call"
+            } else if self.error.is_some() {
+                "throw"
+            } else {
+                "return"
+            },
             is_construct: self.flags & 1 != 0,
             truncated: self.flags & 4 != 0,
-            script: key.script,
+            phase: if self.flags & 8 != 0 {
+                "enter"
+            } else {
+                "complete"
+            },
+            script: self.script.as_deref(),
         }
     }
 }

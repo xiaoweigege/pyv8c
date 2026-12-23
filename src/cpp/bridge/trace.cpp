@@ -234,6 +234,23 @@ void State::Observe(Id index, const Info& info) {
   }
   if (!selected) return Invoke(index, info);
 
+  if (trace_filters & 4) {
+    in.call_id = ++trace_call_sequence;
+    v8::TryCatch preview_errors(vm);
+    Preview preview(*this, in.flags);
+    in.receiver = preview.Receiver(info.This());
+    TraceValue arguments[kMaxArgs]{};
+    in.count = std::min(info.Length(), kMaxArgs);
+    for (int i = 0; i < static_cast<int>(in.count); ++i) {
+      try { arguments[i] = preview.Read(info[i]); }
+      catch (...) { arguments[i].type = TraceValue::Unknown; }
+    }
+    in.args = arguments;
+    if (info.Length() > kMaxArgs) in.flags |= 4;
+    in.flags |= (info.IsConstructCall() ? 1u : 0u) | 8u;
+    bindings_trace_record(session, &in);
+    in.flags &= ~8u;
+  }
   v8::TryCatch caught(vm);
   {
     struct Depth {

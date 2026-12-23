@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Literal, Self, get_args
 
 from . import _pyv8c
-from .trace import TraceConfig
 
 type LogLevel = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"]
 type LogFormat = Literal["loguru", "jsonl"]
@@ -307,16 +306,13 @@ class _Logger[Result](ABC):
 class Logs(_Logger[LogReceipt]):
     """Thread-safe publication API for a single Browser. Browser owns shutdown."""
 
-    def __init__(
-        self, config: LogConfig, trace: TraceConfig | None, executor: Executor | None = None
-    ):
+    def __init__(self, config: LogConfig, executor: Executor | None = None):
         _pyv8c.guard()
         if not isinstance(config, LogConfig):
             raise TypeError("log must be a LogConfig or None")
         self._paths = [] if config.output is None else [Path(config.output)]
         if config.output is not None and config.format == "loguru":
             self._paths.append(Path(str(config.output) + ".idx"))
-        self.check_trace(trace)
         if executor is None:
             self._opening = Future()
             self._publisher = self._open(config)
@@ -334,15 +330,6 @@ class Logs(_Logger[LogReceipt]):
             )
         except _pyv8c.NativeError as error:
             raise LogError(error) from error
-
-    def check_trace(self, trace: TraceConfig | None) -> None:
-        if trace is not None and trace.output is not None:
-            output = Path(trace.output).resolve()
-            for path in self._paths:
-                if output == path.resolve() or (
-                    output.exists() and path.exists() and output.samefile(path)
-                ):
-                    raise ValueError("Trace and Browser logs must use different files")
 
     @property
     def _native(self) -> _pyv8c.NativeLogs:

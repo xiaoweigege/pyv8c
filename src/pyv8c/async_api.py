@@ -34,18 +34,7 @@ from .network import (
     TransportCapabilities,
     TransportInput,
 )
-from .operation import OperationHandle
-from .trace import (
-    TraceBatch,
-    TraceConfig,
-    TraceEvent,
-    TraceGroup,
-    TraceReport,
-    _drain,
-    _report,
-    _report_command,
-    _toggle,
-)
+from .trace import TraceConfig, TraceReader, TraceReport
 from .web_api_overrides import WebAPIOverrides
 
 __all__ = [
@@ -59,10 +48,8 @@ __all__ = [
     "TLSOptions",
     "CipherSuites",
     "WebAPIOverrides",
-    "TraceBatch",
     "TraceConfig",
-    "TraceEvent",
-    "TraceGroup",
+    "TraceReader",
     "TraceReport",
     "LogConfig",
     "LogReceipt",
@@ -76,15 +63,6 @@ __all__ = [
 # returning the awaitable also makes cancellation of its first waiter harmless.
 _closers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pyv8c-close")
 _log_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pyv8c-log")
-
-# A cancelled waiter must not let an in-flight callback delivery be collected.
-_finishing_traces: set[asyncio.Task[TraceBatch]] = set()
-
-
-def _trace_finished(task: asyncio.Task[TraceBatch]) -> None:
-    _finishing_traces.discard(task)
-    if not task.cancelled():
-        task.exception()
 
 
 async def _wait_closed(future):
@@ -204,11 +182,15 @@ class Browser(_Closable[sync_api.Browser]):
 
     @property
     def logs(self) -> Logs | None:
+        if self._native.logs is not None and (
+            self._logs is None or self._logs._logs is not self._native.logs
+        ):
+            self._logs = Logs(self._native.logs)
         return self._logs
 
     async def __aenter__(self) -> Self:
-        if self._logs is not None:
-            await self._logs._ready()
+        if self.logs is not None:
+            await self.logs._ready()
         return self
 
     @property
@@ -285,40 +267,9 @@ class Page(_Closable[sync_api.Page]):
         _pyv8c.guard()
         return await self._native.submit(source, timeout, filename=filename)._owned_wait()
 
-    def _submit_trace(self, command: str) -> OperationHandle[str]:
-        _pyv8c.guard()
-        self._native._trace_used = True
-        op = self._native._page.submit_trace(command)
-        return OperationHandle(self._native, op)
-
     async def set_trace(self, enabled: bool) -> None:
-        await self._submit_trace(_toggle(enabled))._owned_wait()
-
-    async def trace_report(self, *, limit: int | None = 50) -> TraceReport:
-        """Summarize buffered events without consuming them or calling the observer."""
-        return _report(await self._submit_trace(_report_command(limit))._owned_wait())
-
-    async def read_trace(self) -> TraceBatch:
-        operation = self._submit_trace('{"op":"drain"}')
-        config = self._native._trace
-        if config is None or config.callback is None:
-            return _drain(await operation._owned_wait(), config)
-
-        # A drain consumes the native buffer. Finish delivering the consumed
-        # batch even if the caller stops waiting between submission and return.
-        async def deliver() -> TraceBatch:
-            return _drain(await operation.wait(), config)
-
-        task = asyncio.create_task(deliver())
-        _finishing_traces.add(task)
-        task.add_done_callback(_trace_finished)
-        # wait() leaves the task running on cancellation. Unlike shield(), it
-        # doesn't also report a later owner error to the loop on Python 3.15.
-        await asyncio.wait((task,))
-        return task.result()
-
-    async def flush_trace(self) -> TraceBatch:
-        return await self.read_trace()
+        _pyv8c.guard()
+        await asyncio.to_thread(self._native.set_trace, enabled)
 
     async def goto(self, url: str, timeout: float = 30) -> str:
         _pyv8c.guard()

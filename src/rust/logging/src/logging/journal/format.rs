@@ -67,16 +67,20 @@ impl Clock {
         } else {
             out.extend_from_slice(b" - ");
         }
-        if event.message.is_empty() {
+        if event.name == "web_api.trace" {
+            write_trace(out, &event.fields)?;
+        } else if event.message.is_empty() {
             out.extend_from_slice(event.name.as_bytes());
         } else {
             out.extend_from_slice(event.message.as_bytes());
         }
-        for (key, value) in &event.fields {
-            out.push(b' ');
-            out.extend_from_slice(key.as_bytes());
-            out.push(b'=');
-            serde_json::to_writer(&mut *out, value)?;
+        if event.name != "web_api.trace" {
+            for (key, value) in &event.fields {
+                out.push(b' ');
+                out.extend_from_slice(key.as_bytes());
+                out.push(b'=');
+                serde_json::to_writer(&mut *out, value)?;
+            }
         }
         if color {
             out.extend_from_slice(b"\x1b[0m");
@@ -133,6 +137,91 @@ pub(super) fn index_record(
     out.extend_from_slice(&crc32fast::hash(text).to_le_bytes());
     debug_assert_eq!(out.len() - start, 48);
     out.extend_from_slice(&crc32fast::hash(&out[start..]).to_le_bytes());
+}
+
+fn write_trace(
+    out: &mut Vec<u8>,
+    fields: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> io::Result<()> {
+    let text = |key: &str| {
+        fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    let verb = match text("kind") {
+        "get" => "GET",
+        "set" => "SET",
+        "construct" => "NEW",
+        "method" => "CALL",
+        "has" => "HAS",
+        "descriptor" => "DESCRIPTOR",
+        "define" => "DEFINE",
+        "delete" => "DELETE",
+        other => other,
+    };
+    let call_id = fields
+        .get("call_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let page = fields
+        .get("page_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let realm = fields
+        .get("realm_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    write!(
+        out,
+        "{verb} P{page}:R{realm} #{call_id} {}.{}",
+        text("interface"),
+        text("member")
+    )?;
+    if let Some(script) = fields.get("script").and_then(serde_json::Value::as_str) {
+        write!(out, " [{}]", script)?;
+    }
+    if text("phase") == "enter" {
+        out.extend_from_slice(b" [enter]");
+    }
+    if let Some(args) = fields
+        .get("arguments")
+        .and_then(serde_json::Value::as_array)
+        && !args.is_empty()
+    {
+        write!(
+            out,
+            "({})",
+            args.iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
+    }
+    match text("outcome") {
+        "throw" => write!(
+            out,
+            " ! {}",
+            fields.get("error").unwrap_or(&serde_json::Value::Null)
+        )?,
+        "probe" => write!(
+            out,
+            " = {}",
+            fields.get("value").unwrap_or(&serde_json::Value::Null)
+        )?,
+        _ => write!(
+            out,
+            " → {}",
+            fields.get("value").unwrap_or(&serde_json::Value::Null)
+        )?,
+    }
+    if matches!(text("route"), "unimplemented" | "unimplemented_promise") {
+        out.extend_from_slice(b" [unimplemented]");
+    }
+    if fields.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        out.extend_from_slice(b" [truncated]");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,5 +292,30 @@ mod tests {
             r##" | INFO     | pyv8c.network:request:86 - network.response count=3 language="zh-CN""##
         ));
         assert_eq!(text.as_bytes().last(), Some(&10));
+    }
+
+    #[test]
+    fn trace_loguru_line_keeps_page_realm_call_and_phase() {
+        let mut event = sample();
+        event.level = "TRACE".into();
+        event.module = "pyv8c.trace".into();
+        event.name = "web_api.trace".into();
+        event.message.clear();
+        event.fields = std::collections::BTreeMap::from([
+            ("call_id".into(), serde_json::json!(17)),
+            ("page_id".into(), serde_json::json!(3)),
+            ("realm_id".into(), serde_json::json!(4)),
+            ("kind".into(), serde_json::json!("get")),
+            ("interface".into(), serde_json::json!("Navigator")),
+            ("member".into(), serde_json::json!("language")),
+            ("phase".into(), serde_json::json!("enter")),
+            ("script".into(), serde_json::json!("app.js")),
+            ("outcome".into(), serde_json::json!("call")),
+            ("value".into(), serde_json::json!({"type":"undefined"})),
+        ]);
+        let mut text = Vec::new();
+        Clock::default().loguru(&mut text, &event, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("GET P3:R4 #17 Navigator.language [app.js] [enter]"));
     }
 }

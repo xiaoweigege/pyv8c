@@ -269,7 +269,7 @@ void TestNodeRealms(pyv8c::Bindings& bindings, pyv8c::Realm& a, pyv8c::Realm& b,
 void TestProbes(pyv8c::Engine& engine, pyv8c::Agent& agent, const std::vector<uint8_t>& bytes) {
   pyv8c::Bindings deep(engine, bytes);
   constexpr auto config =
-      R"({"op":"configure","mode":"deep","enabled":true,"buffer_size":128,"max_string_length":80})";
+      R"({"op":"configure","mode":"deep","enabled":true,"max_string_length":80})";
   if (!deep.Trace(config, [](void*, const char*, size_t) {}, nullptr))
     throw std::runtime_error("deep trace configuration failed");
   pyv8c::Realm a(agent, deep.installer()), b(agent, deep.installer());

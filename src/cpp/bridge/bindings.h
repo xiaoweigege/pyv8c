@@ -10,7 +10,7 @@ struct Session;
 class Bindings final {
  public:
   using Wake = void (*)(void*);
-  using LogSink = void (*)(void*, std::uint8_t, const char*, std::size_t);
+  using LogSink = bool (*)(void*, std::uint8_t, const char*, std::size_t);
   Bindings(Engine&, std::span<const std::uint8_t> idl, std::uint64_t worker_id = 0,
            const char* worker_url = nullptr, Wake wake = nullptr, void* wake_data = nullptr,
            LogSink log = nullptr, void* log_data = nullptr);

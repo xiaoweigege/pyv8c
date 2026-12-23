@@ -57,6 +57,7 @@ struct State {
   Id trace_limit = 0;
   Id trace_filters = 0;
   Id trace_depth = 0;
+  std::uint64_t trace_call_sequence = 0;
   Id generation = 0;
   int RealmKey() const { return kBrands + 2 * view.count + kSingletonCount; }
   Id RealmId(v8::Local<v8::Context> ctx) const {

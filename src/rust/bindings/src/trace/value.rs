@@ -65,13 +65,6 @@ impl Snapshot {
             },
         }
     }
-
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::Text(s) | Self::Tagged(_, Some(s)) => s.capacity(),
-            _ => 0,
-        }
-    }
 }
 
 impl RawValue {
@@ -144,7 +137,8 @@ pub(super) struct Input {
     pub args: *const RawValue,
     pub count: usize,
     pub property: *const Property,
+    pub call_id: u64,
 }
 
 const _: () = assert!(size_of::<RawValue>() == 40 && size_of::<Property>() == 24);
-const _: () = assert!(size_of::<Input>() == 184 && std::mem::offset_of!(Input, property) == 176);
+const _: () = assert!(size_of::<Input>() == 192 && std::mem::offset_of!(Input, property) == 176);

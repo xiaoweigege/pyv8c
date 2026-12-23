@@ -18,7 +18,7 @@ with Browser() as browser:
 
 通过 `Browser(log=LogConfig(console=True))` 在终端查看彩色运行日志。使用 `LogConfig(output="session.txt", console=True)` 可同时写入当前目录。同步和异步模式都直接调用 `browser.logs.info("开始加载 {}", url)`。发布遇到背压时的处理见[日志配置](docs/LOGGING.md)。
 
-可用 `Browser(trace=True)` 开启绑定跟踪，调用 `page.trace_report()` 汇总未实现成员、异常和调用来源，调用 `page.read_trace()` 取走原始事件。需要观测属性存在性、自有描述符或动态属性时，可在建页前选择 `TraceConfig(mode="deep")`。过滤、深度模式限制、文件输出和异步用法见[运行跟踪](docs/TRACE.md)。
+`Browser(trace=True)` 会把 Web API Trace 直接写入 Browser 日志。默认显示彩色控制台；配置 `LogConfig(output="session.jsonl", format="jsonl")` 可在宿主异常退出后读取已发布记录。使用 `TraceReader` 流式分析文件；过滤和深度属性跟踪见[运行跟踪](docs/TRACE.md)。
 
 ## 构建和验收
 

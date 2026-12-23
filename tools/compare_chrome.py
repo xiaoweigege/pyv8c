@@ -1072,26 +1072,25 @@ def chrome(executable, version, reflection, url, deep_fixture=False):
             browser.close()
 
 
-def check_trace(page, mode, deep_fixture):
-    report = page.trace_report(limit=None)
-    batch = page.read_trace()
-    assert not batch.dropped and not report.dropped
-    assert report.total == len(batch.events) == sum(g.count for g in report.groups)
-    assert report.exceptions == sum(e.outcome == "throw" for e in batch.events)
+def check_trace(path, mode, deep_fixture):
+    from pyv8c import TraceReader
+
+    reader = TraceReader(path)
+    events = list(reader.events())
+    report = reader.report()
+    assert report.total == len(events)
+    assert report.exceptions == sum(e["outcome"] == "throw" for e in events)
     assert report.unimplemented == sum(
-        e.route in ("unimplemented", "unimplemented_promise") for e in batch.events
+        e["route"] in ("unimplemented", "unimplemented_promise") for e in events
     )
-    assert report.group_count == len(report.groups)
-    assert any((g.sample.script or "").endswith("/dir/asset.js") for g in report.groups)
-    bindings = [e for e in batch.events if e.route != "property"]
-    assert {e.kind for e in bindings} >= {"construct", "method", "get"}
-    assert any((e.script or "").endswith("/dir/asset.js") for e in bindings)
-    probes = [e for e in batch.events if e.route == "property"]
-    assert report.probes == len(probes)
-    assert bool(probes) == (mode == "deep")
-    assert all(e.outcome == "probe" for e in probes)
+    assert any((e.get("script") or "").endswith("/dir/asset.js") for e in events)
+    assert {e["kind"] for e in events if e["route"] != "property"} >= {"construct", "method", "get"}
+    probes = [e for e in events if e["route"] == "property"]
+    assert report.probes == len(probes) and bool(probes) == (mode == "deep")
     if mode == "deep" and deep_fixture:
-        kinds = {e.kind for e in probes if e.interface == "DOMRect" and e.member == "extra"}
+        kinds = {
+            e["kind"] for e in probes if e["interface"] == "DOMRect" and e["member"] == "extra"
+        }
         assert kinds >= {"has", "descriptor", "get", "set", "define", "delete"}, kinds
 
 
@@ -1104,12 +1103,21 @@ def host(idl, url, trace_mode="off", fixture_name="basic"):
 
         options["trace"] = TraceConfig(mode=trace_mode)
     deep_fixture = fixture_name == "deep"
-    with Browser(idl_path=idl, **options) as browser:
-        page = browser.new_profile().new_page()
-        result = probe(page, url, sys.stdin.read(), deep_fixture)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        trace_path = Path(directory) / "trace.jsonl"
         if trace_mode != "off":
-            check_trace(page, trace_mode, deep_fixture)
-        print(json.dumps(result))
+            from pyv8c import LogConfig
+
+            options["log"] = LogConfig(output=trace_path, format="jsonl")
+        with Browser(idl_path=idl, **options) as browser:
+            page = browser.new_profile().new_page()
+            result = probe(page, url, sys.stdin.read(), deep_fixture)
+            if trace_mode != "off":
+                browser.logs.flush()
+                check_trace(trace_path, trace_mode, deep_fixture)
+            print(json.dumps(result))
 
 
 def main():

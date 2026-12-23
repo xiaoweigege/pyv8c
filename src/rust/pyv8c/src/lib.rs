@@ -304,11 +304,7 @@ impl NativePage {
             .map_err(operation_error)?;
         Ok(Pending(Kind::Script(op)))
     }
-    fn take_final_trace(&self, py: Python<'_>) -> PyResult<String> {
-        guard()?;
-        py.detach(|| self.owner().take_final_trace())
-            .map_err(NativeError::new_err)
-    }
+
     #[cfg(feature = "navigation")]
     fn submit_navigation(&self, py: Python<'_>, url: String, timeout: f64) -> PyResult<Pending> {
         guard()?;

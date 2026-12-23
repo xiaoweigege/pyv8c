@@ -128,7 +128,6 @@ pub(crate) struct State {
     active: Option<(u64, Interrupt)>,
     next: u64,
     jobs: HashMap<u64, Waiting>,
-    final_trace: Option<Result<String, String>>,
     #[cfg(feature = "navigation")]
     navigation: Option<(u64, Cancel)>,
     #[cfg(feature = "navigation")]
@@ -549,7 +548,6 @@ impl Owner {
                 };
                 // Deep probes belong to the templates of the first Realm,
                 // even when collection starts disabled.
-                let mut trace_used = trace.is_some();
                 if let Some(command) = trace
                     && let Err(error) = session.trace(&command)
                 {
@@ -593,10 +591,7 @@ impl Owner {
                             Work::Script(source, filename) => session
                                 .evaluate(&source, filename.as_deref().unwrap_or_default())
                                 .map_err(Error::Failed),
-                            Work::Trace(command) => {
-                                trace_used = true;
-                                session.trace(&command).map_err(Error::Failed)
-                            }
+                            Work::Trace(command) => session.trace(&command).map_err(Error::Failed),
                             Work::Diagnostics(reset) => {
                                 session.diagnostics(reset).map_err(Error::Failed)
                             }
@@ -669,10 +664,6 @@ impl Owner {
                 }
                 // Closing interrupts active JS first. Only the owner may drain
                 // the session, before its destruction and the stopped signal.
-                if trace_used {
-                    let tail = session.trace(r#"{"op":"finish"}"#);
-                    shared.lock().unwrap().final_trace = Some(tail);
-                }
             })
             .map_err(|e| e.to_string())?;
         let owner = Self {
@@ -707,15 +698,6 @@ impl Owner {
     }
     pub fn submit_trace(&self, command: String) -> Result<Operation, Error> {
         self.enqueue(Work::Trace(command), None, false)
-    }
-    pub fn take_final_trace(&self) -> Result<String, String> {
-        self.state
-            .lock()
-            .unwrap()
-            .final_trace
-            .take()
-            .transpose()
-            .map(Option::unwrap_or_default)
     }
     pub fn diagnostics(&self, reset: bool) -> Reply {
         self.call(Work::Diagnostics(reset), None)

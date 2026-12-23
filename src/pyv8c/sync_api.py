@@ -26,18 +26,7 @@ from .network import (
     _bind,
 )
 from .operation import OperationHandle
-from .trace import (
-    TraceBatch,
-    TraceConfig,
-    TraceEvent,
-    TraceGroup,
-    TraceReport,
-    _drain,
-    _report,
-    _report_command,
-    _resolve,
-    _toggle,
-)
+from .trace import TraceConfig, TraceReader, TraceReport, _resolve, _toggle
 from .web_api_overrides import WebAPIOverrides
 
 __all__ = [
@@ -51,10 +40,8 @@ __all__ = [
     "TLSOptions",
     "CipherSuites",
     "WebAPIOverrides",
-    "TraceBatch",
     "TraceConfig",
-    "TraceEvent",
-    "TraceGroup",
+    "TraceReader",
     "TraceReport",
     "LogConfig",
     "Logs",
@@ -140,9 +127,20 @@ class Browser:
         self._profiles: weakref.WeakSet[Profile] = weakref.WeakSet()
         self._closed = False
         self._lock = threading.RLock()
-        self._logs = None if log is None else Logs(log, self._trace, _log_executor)
+        if self._trace is not None and log is None:
+            log = LogConfig(console=True)
+        self._log_executor = _log_executor
+        self._logs = None if log is None else Logs(log, _log_executor)
         with _lock:
             _browsers.add(self)
+
+    def _ensure_trace_logging(self) -> None:
+        if self._logs is None:
+            with self._lock:
+                if self._closed:
+                    raise _closed("Browser")
+                if self._logs is None:
+                    self._logs = Logs(LogConfig(console=True), self._log_executor)
 
     @property
     def idl_version(self) -> str:
@@ -237,8 +235,8 @@ class Profile:
     ):
         self.browser = browser
         self._trace = _resolve(trace, browser._trace)
-        if browser._logs is not None:
-            browser._logs.check_trace(self._trace)
+        if self._trace is not None:
+            browser._ensure_trace_logging()
         self._transport = _transport(transport, browser._transport)
         self._environment = (
             browser._environment
@@ -334,9 +332,8 @@ class Page:
     def __init__(self, profile: Profile, *, trace: bool | TraceConfig | None = None):
         self.profile = profile
         self._trace = _resolve(trace, profile._trace)
-        if profile.browser._logs is not None:
-            profile.browser._logs.check_trace(self._trace)
-        self._trace_used = self._trace is not None
+        if self._trace is not None:
+            profile.browser._ensure_trace_logging()
         self._page = _pyv8c.NativePage(
             profile.browser._idl,
             profile._environment,
@@ -355,19 +352,11 @@ class Page:
         self.set_trace(enabled)
 
     def set_trace(self, enabled: bool) -> None:
-        self._trace_used = True
+        if enabled and self.profile.browser._logs is None:
+            raise RuntimeError(
+                "enable Trace through Browser(trace=True) or configure Browser(log=...) before creating the Page"
+            )
         self._page.trace(_toggle(enabled))
-
-    def trace_report(self, *, limit: int | None = 50) -> TraceReport:
-        """Summarize buffered events without consuming them or calling the observer."""
-        return _report(self._page.trace(_report_command(limit)))
-
-    def read_trace(self) -> TraceBatch:
-        """Drain captured events and deliver callbacks on this thread."""
-        return _drain(self._page.trace('{"op":"drain"}'), self._trace)
-
-    def flush_trace(self) -> TraceBatch:
-        return self.read_trace()
 
     def goto(self, url: str, timeout: float = 30) -> str:
         self._check_network()
@@ -437,8 +426,3 @@ class Page:
         self._page.close()
         with self.profile._lock:
             self.profile._pages.discard(self)
-        if self._trace_used:
-            raw = self._page.take_final_trace()
-            if raw and self._trace is not None and self._trace.callback is not None:
-                # Never run user code under a Profile or Browser lock.
-                callbacks.callback(_drain, raw, self._trace)

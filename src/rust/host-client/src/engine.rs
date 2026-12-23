@@ -9,7 +9,7 @@ use crate::logging::{Event as LogEvent, Level as LogLevel, LogContext};
 use crate::overrides::{Entry, Override};
 use crate::owner::Wake;
 pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
-type LogSink = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize);
+type LogSink = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool;
 unsafe extern "C" {
     pub fn nr_engine_abi() -> u32;
     pub fn nr_engine_catalog_idl(idl: *const u8, len: usize, sink: Sink, data: *mut c_void) -> i32;
@@ -206,20 +206,21 @@ impl Session {
             level: u8,
             text: *const c_char,
             len: usize,
-        ) {
-            let _ = std::panic::catch_unwind(|| {
+        ) -> bool {
+            std::panic::catch_unwind(|| {
                 if data.is_null() || (len != 0 && text.is_null()) || len > isize::MAX as usize {
-                    return;
+                    return false;
                 }
-                let Some(level) = (match level {
+                let trace = level == 0;
+                let Some(parsed_level) = (match level {
                     0 => Some(LogLevel::Trace),
                     1 => Some(LogLevel::Debug),
                     2 => Some(LogLevel::Info),
                     3 => Some(LogLevel::Warning),
                     4 => Some(LogLevel::Error),
-                    _ => return,
+                    _ => return false,
                 }) else {
-                    return;
+                    return false;
                 };
                 let bytes = if len == 0 {
                     &[]
@@ -227,11 +228,22 @@ impl Session {
                     unsafe { std::slice::from_raw_parts(text.cast(), len) }
                 };
                 let Ok(message) = std::str::from_utf8(bytes) else {
-                    return;
+                    return false;
                 };
                 let context = unsafe { &*data.cast::<LogContext>() };
+                if trace {
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
+                        return false;
+                    };
+                    let Some(fields) = value.as_object() else {
+                        return false;
+                    };
+                    return context
+                        .publish_trace(fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                        .is_ok();
+                }
                 let event = LogEvent::new(
-                    level,
+                    parsed_level,
                     "pyv8c.bindings",
                     "unimplemented",
                     0,
@@ -239,8 +251,9 @@ impl Session {
                     message,
                     Default::default(),
                 );
-                let _ = context.publish_auto(event, Duration::from_secs(1));
-            });
+                context.publish_auto(event, Duration::from_secs(1)).is_ok()
+            })
+            .unwrap_or(false)
         }
         let wake = Box::new(wake);
         let (id, url) = worker.map_or((0, std::ptr::null()), |(id, url)| (id, url.as_ptr()));

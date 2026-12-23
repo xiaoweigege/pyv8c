@@ -67,7 +67,7 @@ struct EngineSession {
   }
 };
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e52000dU; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e52000eU; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)

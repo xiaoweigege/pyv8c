@@ -13,7 +13,7 @@ using ReadCookies = bool (*)(const void*, const char*, std::size_t, Sink, void*)
 // Borrowed until nr_engine_destroy returns. May run on other threads; the
 // callback only wakes the owner and never calls back into the engine.
 using OwnerWake = void (*)(void*);
-using LogSink = void (*)(void*, std::uint8_t, const char*, std::size_t);
+using LogSink = bool (*)(void*, std::uint8_t, const char*, std::size_t);
 using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
 struct OverrideEntry {
   // Null fixed and callback denote environment provenance only (trace).

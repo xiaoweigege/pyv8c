@@ -247,6 +247,25 @@ impl LogContext {
         })
     }
 
+    /// Trace publication ignores the ordinary log-level filter and waits for
+    /// bounded shared-ring admission. The independent writer owns persistence.
+    pub fn publish_trace(&self, fields: BTreeMap<String, Value>) -> Result<Receipt, Error> {
+        let event = Event::new(
+            Level::Trace,
+            "pyv8c.trace",
+            "",
+            0,
+            "web_api.trace",
+            "",
+            fields,
+        );
+        let result = self.publish_explicit(event, Some(Duration::from_secs(30)));
+        if let Err(error) = &result {
+            let _ = self.automatic_failure.set(error.clone());
+        }
+        result
+    }
+
     pub fn publish_auto(&self, event: Event, timeout: Duration) -> Result<Option<Receipt>, Error> {
         let result = match Level::parse(&event.level) {
             Some(level) if !self.enabled(level) => return Ok(None),

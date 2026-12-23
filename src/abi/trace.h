@@ -34,9 +34,10 @@ struct TraceInput {
   const TraceValue* args;
   std::size_t count;
   const TraceProperty* property;  // null for a completed binding
+  std::uint64_t call_id;
 };
 static_assert(sizeof(TraceControl) == 16 && sizeof(TraceValue) == 40 && sizeof(TraceProperty) == 24);
-static_assert(sizeof(TraceInput) == 184 && offsetof(TraceInput, property) == 176);
+static_assert(sizeof(TraceInput) == 192 && offsetof(TraceInput, property) == 176);
 extern "C" {
 bool bindings_trace_control(Session*, const char*, std::size_t, TraceControl*,
                             void (*sink)(void*, const char*, std::size_t), void*) noexcept;

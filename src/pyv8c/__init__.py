@@ -12,7 +12,7 @@ with _os.add_dll_directory(str(_package)):
     from .network import CipherSuites, Request, Response, TLSOptions, Transport
     from .operation import OperationHandle
     from .sync_api import Browser, Page, Profile, _shutdown
-    from .trace import TraceBatch, TraceConfig, TraceEvent, TraceGroup, TraceReport
+    from .trace import TraceConfig, TraceReader, TraceReport
     from .web_api_overrides import WebAPIOverrides
 
 _native.initialize(str(_package))
@@ -29,10 +29,8 @@ __all__ = [
     "Transport",
     "TLSOptions",
     "CipherSuites",
-    "TraceBatch",
     "TraceConfig",
-    "TraceEvent",
-    "TraceGroup",
+    "TraceReader",
     "TraceReport",
     "LogConfig",
     "LogError",

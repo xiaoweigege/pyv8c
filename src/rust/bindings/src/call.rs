@@ -92,8 +92,8 @@ pub(crate) struct Session {
     misses: HashMap<u32, u64>,
     report: Vec<u8>,
     next: u64,
-    log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize)>,
-    log_data: *mut c_void,
+    pub(crate) log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool>,
+    pub(crate) log_data: *mut c_void,
 }
 impl Plan {
     pub(crate) fn inherits(&self, mut id: u32, base: u32) -> bool {
@@ -198,7 +198,7 @@ unsafe extern "C" fn bindings_open(
     worker_url: *const c_char,
     wake: Option<unsafe extern "C" fn(*mut c_void)>,
     wake_data: *mut c_void,
-    log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize)>,
+    log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool>,
     log_data: *mut c_void,
     out: *mut View,
     error: *mut u8,

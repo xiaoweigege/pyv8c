@@ -1,8 +1,7 @@
 //! An owner-local recorder. No JS handles, Python callbacks or mutable state
-//! in the shared binding plan. Only complete records enter the bounded buffer.
+//! in the shared binding plan. Complete snapshots publish to the Browser log ring.
 mod filter;
 mod record;
-mod report;
 mod value;
 
 use crate::{Plan, call::Session, plan};
@@ -11,8 +10,7 @@ use pyv8c_web::Action;
 use record::Record;
 use serde::Deserialize;
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
+    io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     slice, str,
     sync::atomic::{AtomicU64, Ordering},
@@ -20,7 +18,6 @@ use std::{
 };
 use value::Input;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Deserialize, PartialEq)]
@@ -42,11 +39,9 @@ struct Config {
     events: Vec<String>,
     #[serde(default)]
     routes: Vec<String>,
-    buffer_size: usize,
     max_string_length: u32,
-    output: Option<String>,
     #[serde(default)]
-    deliver_on_close: bool,
+    record_calls: bool,
 }
 
 #[derive(Deserialize)]
@@ -55,9 +50,6 @@ enum Command {
     Configure(Config),
     Set { enabled: bool },
     Enabled,
-    Report { limit: Option<usize> },
-    Drain,
-    Finish,
 }
 
 fn identity(plan: &Plan, i: usize, target: u32) -> (&str, &str, &'static str, &'static str) {
@@ -86,33 +78,17 @@ struct Recorder {
     start: Instant,
     page_id: u64,
     sequence: u64,
-    records: Vec<Record>,
-    bytes: usize,
     last_script: Option<std::rc::Rc<str>>,
-    dropped: u64,
     scratch: Vec<u8>,
-    output: Option<BufWriter<File>>,
-    failure: Option<std::io::Error>,
+    failed: Option<String>,
 }
 
 impl Recorder {
     fn new(config: Config, plan: &Plan) -> Result<Self> {
         ensure!(
-            (1..=65536).contains(&config.max_string_length)
-                && (1..=1_000_000).contains(&config.buffer_size),
+            (1..=65536).contains(&config.max_string_length),
             "Invalid trace limits"
         );
-        let output = config
-            .output
-            .as_ref()
-            .map(|path| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map(BufWriter::new)
-            })
-            .transpose()?;
         Ok(Self {
             mask: filter::slots(&config, plan),
             probes: filter::properties(&config, plan),
@@ -120,24 +96,22 @@ impl Recorder {
             page_id: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
             start: Instant::now(),
             sequence: 0,
-            records: Vec::new(),
-            bytes: 0,
             last_script: None,
-            dropped: 0,
             scratch: Vec::new(),
-            output,
-            failure: None,
+            failed: None,
         })
     }
 
-    fn record(&mut self, plan: &Plan, input: &Input) {
+    fn record(
+        &mut self,
+        plan: &Plan,
+        input: &Input,
+        log: Option<
+            unsafe extern "C" fn(*mut std::ffi::c_void, u8, *const std::ffi::c_char, usize) -> bool,
+        >,
+        data: *mut std::ffi::c_void,
+    ) {
         self.sequence += 1;
-        if self.output.is_none()
-            && (self.records.len() >= self.config.buffer_size || self.bytes >= MAX_BYTES)
-        {
-            self.dropped += 1;
-            return;
-        }
         let record = Record::capture(
             plan,
             input,
@@ -145,69 +119,62 @@ impl Recorder {
             self.start.elapsed().as_nanos(),
             &mut self.last_script,
         );
-        if let Some(out) = &mut self.output {
-            self.scratch.clear();
-            if let Err(e) =
-                serde_json::to_writer(&mut self.scratch, &record.event(self.page_id, plan))
-                    .map_err(std::io::Error::other)
-                    .and_then(|_| {
-                        self.scratch.push(b'\n');
-                        out.write_all(&self.scratch)
-                    })
-            {
-                self.failure = Some(e);
-                self.output = None;
-            }
+        let Some(log) = log else {
+            self.failed = Some("Trace requires Browser(log=...)".to_owned());
+            return;
+        };
+        self.scratch.clear();
+        if serde_json::to_writer(&mut self.scratch, &record.event(self.page_id, plan)).is_err() {
+            self.failed = Some("Trace event serialization failed".to_owned());
+            return;
         }
-        let bytes = record.bytes();
-        if self.records.len() < self.config.buffer_size && self.bytes + bytes <= MAX_BYTES {
-            self.bytes += bytes;
-            self.records.push(record);
-        } else {
-            self.dropped += 1;
+        if self.scratch.len() > 60 * 1024 {
+            self.failed = Some("Trace event exceeds the shared log frame limit".to_owned());
+            return;
         }
-    }
-
-    fn drain(&mut self, plan: &Plan, report: &mut Vec<u8>, closing: bool) -> Result<()> {
-        if let Some(error) = self.failure.take() {
-            return Err(error.into());
+        if !unsafe {
+            log(
+                data.cast(),
+                0,
+                self.scratch.as_ptr().cast(),
+                self.scratch.len(),
+            )
+        } {
+            self.failed =
+                Some("Trace event was not published to the Browser log writer".to_owned());
         }
-        if let Some(file) = &mut self.output {
-            file.flush()?;
-        }
-        if closing && !self.config.deliver_on_close {
-            return Ok(());
-        }
-        report.extend_from_slice(br#"{"events":["#);
-        for (i, record) in self.records.iter().enumerate() {
-            if i != 0 {
-                report.push(b',');
-            }
-            serde_json::to_writer(&mut *report, &record.event(self.page_id, plan))?;
-        }
-        write!(report, "],\"dropped\":{}}}", self.dropped)?;
-        // The serialized reply is also transient. Do not retain a deep
-        // capture's high-water mark for the remaining lifetime of the page.
-        self.records = Vec::new();
-        self.last_script = None;
-        self.scratch = Vec::new();
-        self.bytes = 0;
-        self.dropped = 0;
-        Ok(())
     }
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     recorder: Option<Box<Recorder>>,
+    pub(crate) failed: bool,
 }
 
 impl State {
     fn command(&mut self, cmd: Command, plan: &Plan) -> Result<Vec<u8>> {
+        if matches!(cmd, Command::Set { enabled: false }) {
+            self.failed = false;
+            if let Some(recorder) = &mut self.recorder {
+                recorder.config.enabled = false;
+                recorder.failed = None;
+            }
+            return Ok(b"{}".to_vec());
+        }
+        ensure!(!self.failed, "Trace publication failed");
+        if let Some(recorder) = &self.recorder {
+            ensure!(
+                recorder.failed.is_none(),
+                "{}",
+                recorder.failed.as_deref().unwrap_or("Trace failure")
+            );
+        }
         let mut output = Vec::new();
         match cmd {
             Command::Configure(config) => {
                 ensure!(self.recorder.is_none(), "Trace is already configured");
+                self.failed = false;
                 self.recorder = Some(Box::new(Recorder::new(config, plan)?));
             }
             Command::Enabled => {
@@ -217,6 +184,9 @@ impl State {
             Command::Set { enabled } => {
                 if let Some(recorder) = &mut self.recorder {
                     recorder.config.enabled = enabled;
+                    if !enabled {
+                        self.failed = false;
+                    }
                 } else if enabled {
                     self.recorder = Some(Box::new(Recorder::new(
                         Config {
@@ -226,30 +196,11 @@ impl State {
                             interfaces: vec![],
                             events: vec![],
                             routes: vec![],
-                            buffer_size: 8192,
                             max_string_length: 4096,
-                            output: None,
-                            deliver_on_close: false,
+                            record_calls: false,
                         },
                         plan,
                     )?));
-                }
-            }
-            Command::Report { limit } => {
-                let (page, records, dropped) =
-                    self.recorder.as_ref().map_or((0, &[][..], 0), |r| {
-                        (r.page_id, r.records.as_slice(), r.dropped)
-                    });
-                let summary = report::summarize(plan, page, records, dropped, limit);
-                serde_json::to_writer(&mut output, &summary)?;
-            }
-            Command::Drain | Command::Finish => {
-                if let Some(recorder) = &mut self.recorder {
-                    recorder.drain(plan, &mut output, matches!(cmd, Command::Finish))?;
-                } else if matches!(cmd, Command::Drain) {
-                    output.extend_from_slice(br#"{"events":[],"dropped":0}"#);
-                } else {
-                    return Ok(output);
                 }
             }
         }
@@ -295,8 +246,9 @@ unsafe extern "C" fn bindings_trace_control(
         } else {
             0
         };
-        reply.filtered =
-            u32::from(!r.mask.is_empty()) | (u32::from(!r.config.scripts.is_empty()) << 1);
+        reply.filtered = u32::from(!r.mask.is_empty())
+            | (u32::from(!r.config.scripts.is_empty()) << 1)
+            | (u32::from(r.config.record_calls) << 2);
         if !r.probes.is_empty() {
             reply.probes = r.probes.as_ptr();
         }
@@ -336,7 +288,16 @@ unsafe extern "C" fn bindings_trace_select(
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_trace_record(s: &mut Session, input: &Input) {
-    if let Some(recorder) = &mut s.trace.recorder {
-        let _ = catch_unwind(AssertUnwindSafe(|| recorder.record(&s.plan, input)));
-    }
+    let failed = if let Some(recorder) = &mut s.trace.recorder {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            recorder.record(&s.plan, input, s.log, s.log_data)
+        }));
+        if result.is_err() {
+            recorder.failed = Some("Trace observer panicked".to_owned());
+        }
+        recorder.failed.is_some()
+    } else {
+        false
+    };
+    s.trace.failed |= failed;
 }
