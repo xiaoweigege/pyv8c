@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from pyv8c import Browser, NativeError, Response, _pyv8c
+from pyv8c import Browser, LogConfig, NativeError, Response, _pyv8c
 from pyv8c.async_api import Browser as AsyncBrowser
 
 
@@ -910,6 +910,77 @@ def check_navigation():
             thread.join()
 
 
+def check_logging():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        text_path = root / "text.log"
+        json_path = root / "events.jsonl"
+        with Browser(log=LogConfig(output=text_path, level="TRACE")) as browser:
+            assert browser.logs is not None
+            stats = browser.logs.stats()
+            assert stats.state == "open" and stats.writer_pid > 0
+            first = browser.logs.write(
+                "app.started", message="runtime ready", level="INFO", fields={"pages": 2}
+            )
+            assert first.publish_sequence == 1
+            assert browser.logs.flush() == first.publish_sequence
+            stats = browser.logs.stats()
+            assert stats.published == stats.written == stats.durable == 1
+            assert stats.pending_records == 0
+        text = text_path.read_text(encoding="utf-8")
+        assert " | INFO     | __main__:check_logging:" in text
+        assert text.endswith(" - runtime ready pages=2\n")
+        with Browser(log=LogConfig(output=root / "stub.log", level="TRACE")) as browser:
+            page = browser.new_page()
+            page.evaluate("try { new AudioContext() } catch {}")
+            assert browser.logs.flush() >= 1
+        stub_text = (root / "stub.log").read_text(encoding="utf-8")
+        assert (
+            " | WARNING  | pyv8c.bindings:unimplemented:- - AudioContext.constructor" in stub_text
+        )
+        assert "AudioContext.constructor" in stub_text
+        with Browser(log=LogConfig(output=json_path, format="jsonl")) as browser:
+            assert browser.logs is not None
+            browser.logs.write("app.json", fields={"ok": True})
+        records = [json.loads(line) for line in json_path.read_text(encoding="utf-8").splitlines()]
+        assert len(records) == 1 and records[0]["event"]["name"] == "app.json"
+        assert records[0]["event"]["fields"] == {"ok": True}
+
+        crash_path = root / "crash" / "published.log"
+        script = """import ctypes, json, os
+from pathlib import Path
+from pyv8c import Browser, LogConfig
+path = Path(os.environ['PYV8C_LOG_CRASH_PATH'])
+browser = Browser(log=LogConfig(output=path, level='TRACE'))
+receipt = browser.logs.write('app.before_crash', fields={'value': 7})
+print(json.dumps({'writer': browser.logs.stats().writer_pid, 'sequence': receipt.publish_sequence}), flush=True)
+ctypes.windll.kernel32.TerminateProcess(ctypes.windll.kernel32.GetCurrentProcess(), 0)
+"""
+        import os
+        import subprocess
+
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            env={**os.environ, "PYV8C_LOG_CRASH_PATH": str(crash_path)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert child.returncode == 0, (
+            f"child failed: code={child.returncode}, stderr={child.stderr!r}, stdout={child.stdout!r}"
+        )
+        json.loads(child.stdout)
+        import time
+
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if crash_path.exists() and crash_path.stat().st_size:
+                break
+            time.sleep(0.05)
+        lines = crash_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 and "app.before_crash" in lines[0]
+
+
 async def check_async():
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
@@ -969,6 +1040,14 @@ async def check_async():
                 unblock.set()
             assert await asyncio.gather(shared.wait(), shared.wait()) == ["true", "true"]
 
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "async.log"
+        async with AsyncBrowser(log=LogConfig(output=path)) as browser:
+            assert browser.logs is not None
+            receipt = await browser.logs.write("async.finished", fields={"ok": True})
+            assert await browser.logs.flush() == receipt.publish_sequence
+        assert "async.finished" in path.read_text(encoding="utf-8")
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
@@ -986,5 +1065,6 @@ if __name__ == "__main__":
         check_dom_events()
         check_timers()
     check_messaging()
+    check_logging()
     asyncio.run(check_async())
     print(sys.version, "GIL", sys._is_gil_enabled(), "OK")

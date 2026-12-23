@@ -92,6 +92,8 @@ pub(crate) struct Session {
     misses: HashMap<u32, u64>,
     report: Vec<u8>,
     next: u64,
+    log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize)>,
+    log_data: *mut c_void,
 }
 impl Plan {
     pub(crate) fn inherits(&self, mut id: u32, base: u32) -> bool {
@@ -196,6 +198,8 @@ unsafe extern "C" fn bindings_open(
     worker_url: *const c_char,
     wake: Option<unsafe extern "C" fn(*mut c_void)>,
     wake_data: *mut c_void,
+    log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize)>,
+    log_data: *mut c_void,
     out: *mut View,
     error: *mut u8,
     len: usize,
@@ -245,6 +249,8 @@ unsafe extern "C" fn bindings_open(
             misses: HashMap::new(),
             report: Vec::new(),
             next: 0,
+            log,
+            log_data,
         })))
     });
     let reason = match result {
@@ -316,15 +322,20 @@ extern "C" fn bindings_stub(
     let n = session.misses.entry(index).or_default();
     *n = n.saturating_add(1);
     if *n == 1 {
-        use std::io::Write;
         // Diagnostics are owner-local, independent of Trace. Never convert
         // arguments, invoke a script or fail the JS call on a closed stderr.
         let key = session.plan.diagnostic_key(index);
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "[pyv8c] WARNING: {} is not implemented",
-            key.escape_debug()
-        );
+        if let Some(log) = session.log {
+            let text = key.as_bytes();
+            unsafe { log(session.log_data, 3, text.as_ptr().cast(), text.len()) };
+        } else {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[pyv8c] WARNING: {} is not implemented",
+                key.escape_debug()
+            );
+        }
     }
     true
 }

@@ -13,6 +13,7 @@ using ReadCookies = bool (*)(const void*, const char*, std::size_t, Sink, void*)
 // Borrowed until nr_engine_destroy returns. May run on other threads; the
 // callback only wakes the owner and never calls back into the engine.
 using OwnerWake = void (*)(void*);
+using LogSink = void (*)(void*, std::uint8_t, const char*, std::size_t);
 using Extension = int (*)(void*, const char*, std::size_t, Sink, void*);
 struct OverrideEntry {
   // Null fixed and callback denote environment provenance only (trace).
@@ -37,7 +38,8 @@ __declspec(dllexport) std::int32_t nr_engine_create(const std::uint8_t* idl, std
                                                     std::size_t count, EngineSession** out, Sink sink,
                                                     void* data, std::uint64_t worker_id,
                                                     const char* worker_url, OwnerWake wake,
-                                                    void* wake_data, const EngineProfile* profile) noexcept;
+                                                    void* wake_data, LogSink log, void* log_data,
+                                                    const EngineProfile* profile) noexcept;
 std::int32_t nr_engine_catalog_idl(const std::uint8_t*,std::size_t,Sink,void*) noexcept;
 // Source and filename are borrowed UTF-8 spans. Empty filenames denote anonymous scripts.
 __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* source, std::size_t size,

@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import threading
 import weakref
+from concurrent.futures import Executor
 from contextlib import ExitStack
 from os import PathLike
 from pathlib import Path
 from typing import Self, Unpack
 
 from . import _pyv8c
+from .logging import LogConfig, LogError, LogReceipt, Logs, LogStats
 from .network import (
     CipherSuites,
     Hook,
@@ -54,6 +56,11 @@ __all__ = [
     "TraceEvent",
     "TraceGroup",
     "TraceReport",
+    "LogConfig",
+    "Logs",
+    "LogError",
+    "LogReceipt",
+    "LogStats",
 ]
 _browsers: weakref.WeakSet[Browser] = weakref.WeakSet()
 _lock = threading.RLock()
@@ -77,9 +84,11 @@ def _close_all(items, callbacks: ExitStack):
 
 
 def _shutdown() -> None:
-    with ExitStack() as callbacks, _lock:
-        _close_all(list(_browsers), callbacks)
-        _pyv8c.shutdown()
+    with _lock:
+        browsers = list(_browsers)
+    with ExitStack() as callbacks:
+        _close_all(browsers, callbacks)
+    _pyv8c.shutdown()
 
 
 type Environment = dict[str, dict[str, object]]
@@ -114,6 +123,8 @@ class Browser:
         environment: Input = None,
         transport: TransportInput = None,
         trace: bool | TraceConfig = False,
+        log: LogConfig | None = None,
+        _log_executor: Executor | None = None,
     ):
         _pyv8c.guard()
         self._trace = _resolve(trace)
@@ -128,12 +139,17 @@ class Browser:
         self._profiles: weakref.WeakSet[Profile] = weakref.WeakSet()
         self._closed = False
         self._lock = threading.RLock()
+        self._logs = None if log is None else Logs(log, self._trace, _log_executor)
         with _lock:
             _browsers.add(self)
 
     @property
     def idl_version(self) -> str:
         return self._version
+
+    @property
+    def logs(self) -> Logs | None:
+        return self._logs
 
     @property
     def transport_capabilities(self) -> TransportCapabilities | None:
@@ -150,8 +166,14 @@ class Browser:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            self.close()
+        except BaseException as close_error:
+            if exc is None:
+                raise
+            exc.add_note(f"Browser close failed: {close_error}")
+        return False
 
     def new_profile(
         self,
@@ -192,7 +214,11 @@ class Browser:
 
     def _close(self, callbacks: ExitStack) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
+            if self._logs is not None:
+                callbacks.callback(self._logs._close)
             _close_all(list(self._profiles), callbacks)
             self._default = None
 
@@ -210,6 +236,8 @@ class Profile:
     ):
         self.browser = browser
         self._trace = _resolve(trace, browser._trace)
+        if browser._logs is not None:
+            browser._logs.check_trace(self._trace)
         self._transport = _transport(transport, browser._transport)
         self._environment = (
             browser._environment
@@ -255,8 +283,14 @@ class Profile:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            self.close()
+        except BaseException as close_error:
+            if exc is None:
+                raise
+            exc.add_note(f"Profile close failed: {close_error}")
+        return False
 
     def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
         _pyv8c.guard()
@@ -299,6 +333,8 @@ class Page:
     def __init__(self, profile: Profile, *, trace: bool | TraceConfig | None = None):
         self.profile = profile
         self._trace = _resolve(trace, profile._trace)
+        if profile.browser._logs is not None:
+            profile.browser._logs.check_trace(self._trace)
         self._trace_used = self._trace is not None
         self._page = _pyv8c.NativePage(
             profile.browser._idl,
@@ -306,6 +342,7 @@ class Page:
             profile.web_api_overrides._snapshot(),
             profile._network,
             self._trace._command() if self._trace is not None else None,
+            profile.browser._logs._native if profile.browser._logs is not None else None,
         )
 
     @property

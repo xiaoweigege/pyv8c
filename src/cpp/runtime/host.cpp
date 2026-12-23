@@ -47,8 +47,9 @@ struct EngineSession {
   EngineSession(std::span<const uint8_t> idl, const char *environment,
                 const OverrideEntry *entries, std::size_t count,
                 std::uint64_t worker_id, const char *worker_url,
-                OwnerWake wake, void *wake_data, const EngineProfile *profile)
-      : bindings(engine, idl, worker_id, worker_url, wake, wake_data) {
+                OwnerWake wake, void *wake_data, LogSink log, void* log_data,
+                const EngineProfile *profile)
+      : bindings(engine, idl, worker_id, worker_url, wake, wake_data, log, log_data) {
     if (environment)
       bindings.Environment(environment, profile);
     for (std::size_t i = 0; i < count; ++i) {
@@ -66,7 +67,7 @@ struct EngineSession {
   }
 };
 
-std::uint32_t nr_engine_abi() noexcept { return 0x4e52000cU; }
+std::uint32_t nr_engine_abi() noexcept { return 0x4e52000dU; }
 
 std::int32_t nr_engine_initialize(const char *directory) noexcept {
   if (!directory)
@@ -99,14 +100,16 @@ std::int32_t nr_engine_create(const uint8_t *idl, std::size_t len,
                               EngineSession **out, Sink sink,
                               void *data, std::uint64_t worker_id,
                               const char *worker_url, OwnerWake wake,
-                              void *wake_data, const EngineProfile *profile) noexcept {
+                              void *wake_data, LogSink log, void* log_data,
+                              const EngineProfile *profile) noexcept {
   if (!idl || !len || !out || !sink || (count && !entries) || !wake || !wake_data ||
+      ((log == nullptr) != (log_data == nullptr)) ||
       (worker_id != 0) != (worker_url != nullptr))
     return 1;
   *out = nullptr;
   return Invoke(sink, data, [&] {
     *out = new EngineSession({idl, len}, environment, entries, count,
-                             worker_id, worker_url, wake, wake_data, profile);
+                             worker_id, worker_url, wake, wake_data, log, log_data, profile);
     return 0;
   });
 }

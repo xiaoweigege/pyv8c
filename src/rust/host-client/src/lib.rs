@@ -4,6 +4,7 @@ mod engine;
 pub use engine::ProfileState;
 mod idl;
 pub use idl::{Idl, Member};
+pub use pyv8c_logging::logging;
 #[cfg(feature = "navigation")]
 mod navigation;
 mod operation;

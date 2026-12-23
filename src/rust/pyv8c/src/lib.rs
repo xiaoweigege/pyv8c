@@ -1,4 +1,5 @@
 mod callbacks;
+mod logging;
 #[cfg(feature = "navigation")]
 mod navigation;
 mod operation;
@@ -194,7 +195,7 @@ fn operation_error(error: Error) -> PyErr {
 #[pymethods]
 impl NativePage {
     #[new]
-    #[pyo3(signature=(idl,environment,entries,network,trace=None))]
+    #[pyo3(signature=(idl,environment,entries,network,trace=None,logs=None))]
     fn new(
         py: Python<'_>,
         idl: &FrozenIdl,
@@ -202,6 +203,7 @@ impl NativePage {
         entries: Vec<Input>,
         network: Option<&Bound<'_, PyAny>>,
         trace: Option<String>,
+        logs: Option<PyRef<'_, logging::NativeLogs>>,
     ) -> PyResult<Self> {
         guard()?;
         let environment = Some(environment.1.clone());
@@ -210,6 +212,7 @@ impl NativePage {
             .map(process_override)
             .collect::<PyResult<Vec<_>>>()?;
         let bytes = idl.0.bytes();
+        let logs = logs.as_ref().map(|logs| logs.context());
         #[cfg(feature = "navigation")]
         let network = network
             .ok_or_else(|| NativeError::new_err("Profile network is required"))?
@@ -224,7 +227,15 @@ impl NativePage {
             Some(_) => return Err(NativeError::new_err("Network support was not built")),
         };
         py.detach(move || {
-            Owner::start(bytes, environment, overrides, trace, network, profile_state)
+            Owner::start(
+                bytes,
+                environment,
+                overrides,
+                trace,
+                network,
+                profile_state,
+                logs,
+            )
         })
         .map(|owner| Self(Some(owner)))
         .map_err(NativeError::new_err)
@@ -349,6 +360,7 @@ fn _pyv8c(module: &Bound<'_, PyModule>) -> PyResult<()> {
         return Err(PyImportError::new_err("subinterpreters are not supported"));
     }
     module.add_class::<NativePage>()?;
+    module.add_class::<logging::NativeLogs>()?;
     module.add_class::<Pending>()?;
     module.add_class::<FrozenIdl>()?;
     module.add_class::<Environment>()?;

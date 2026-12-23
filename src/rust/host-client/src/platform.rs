@@ -19,7 +19,7 @@ pub fn initialize(directory: CString) -> Result<(), String> {
     if crate::in_callback() {
         return Err("Cannot initialize the platform from a callback".into());
     }
-    if unsafe { engine::nr_engine_abi() } != 0x4e52_000c {
+    if unsafe { engine::nr_engine_abi() } != 0x4e52_000d {
         return Err("Incompatible pyv8c engine ABI (expected NR11)".into());
     }
     let mut platform = PLATFORM.lock().unwrap();

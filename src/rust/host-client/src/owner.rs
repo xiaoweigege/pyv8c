@@ -10,6 +10,7 @@ use crate::{
     Override,
     engine::{Interrupt, Session, TaskError, TaskWait},
     in_callback,
+    logging::LogContext,
     operation::{Operation, Slot},
     platform::{Clock, Watch},
 };
@@ -20,7 +21,6 @@ type Network = std::convert::Infallible;
 use std::{
     collections::HashMap,
     ffi::CString,
-    io::Write,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -33,6 +33,17 @@ pub enum Error {
     Timeout,
     Failed(String),
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("owner is closed"),
+            Self::StaleDocument => f.write_str("document is stale"),
+            Self::Timeout => f.write_str("operation timed out"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for Error {}
 type Reply = Result<String, Error>;
 type Shared = Arc<Mutex<State>>;
 // A wake from another Isolate never owns the channel. Removing pending on
@@ -50,7 +61,9 @@ struct Settings {
     clock: Clock,
     idl: Arc<[u8]>,
     environment: Option<CString>,
+    #[cfg(feature = "navigation")]
     network: Option<Network>,
+    pub(crate) logs: Option<Arc<LogContext>>,
 }
 
 enum Message {
@@ -372,7 +385,13 @@ fn next_message(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !run_task(session, shared, &settings.clock, None) {
+        if !run_task(
+            session,
+            shared,
+            &settings.clock,
+            settings.logs.as_deref(),
+            None,
+        ) {
             State::stop(shared);
             return None;
         }
@@ -384,6 +403,7 @@ fn run_task(
     session: &Session,
     shared: &Shared,
     clock: &Clock,
+    logs: Option<&LogContext>,
     entry: Option<(&[u8], &str)>,
 ) -> bool {
     let mut state = shared.lock().unwrap();
@@ -440,7 +460,17 @@ fn run_task(
         Ok(Err(TaskError::Failed(ref error))) => error,
         Err(_) => return false,
     };
-    let _ = writeln!(std::io::stderr().lock(), "pyv8c task: {message}");
+    if logs.is_some() {
+        tracing::warn!(
+            operation_id = id,
+            during_navigation = loading.is_some(),
+            error = message,
+            "runtime.task_failed"
+        );
+    } else {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "pyv8c task: {message}");
+    }
     !closed && entry.is_none()
 }
 
@@ -469,18 +499,25 @@ impl Owner {
         trace: Option<String>,
         network: Option<Network>,
         profile_state: Option<Arc<crate::ProfileState>>,
+        logs: Option<Arc<LogContext>>,
     ) -> Result<Self, String> {
         if in_callback() {
             return Err("Cannot start a page from an owner callback".into());
         }
         #[cfg(feature = "navigation")]
         let profile = network.clone().ok_or("Missing Profile network")?;
+        #[cfg(not(feature = "navigation"))]
+        let _ = &network;
+        #[cfg(feature = "navigation")]
+        let owner_network = network.clone();
         let clock = Clock::get()?;
         let settings = Settings {
             clock: clock.clone(),
             idl,
             environment,
-            network: network.clone(),
+            #[cfg(feature = "navigation")]
+            network: owner_network,
+            logs,
         };
         let stopped = Slot::new();
         let signal = stopped.clone();
@@ -490,6 +527,8 @@ impl Owner {
         let thread = thread::Builder::new()
             .name("pyv8c-page".into())
             .spawn(move || {
+                let dispatch = settings.logs.as_ref().map(|logs| logs.dispatch());
+                let _tracing = dispatch.as_ref().map(tracing::dispatcher::set_default);
                 let _done = Finished(signal);
                 #[cfg(feature = "navigation")]
                 let _children = worker::Children(&shared);
@@ -500,6 +539,7 @@ impl Owner {
                     None,
                     wake,
                     profile_state,
+                    settings.logs.clone(),
                 ) {
                     Ok(session) => session,
                     Err(error) => {
@@ -586,6 +626,13 @@ impl Owner {
                                 Ok(generation.to_string())
                             }
                         }));
+                    if let (Some(_), Ok(Err(error))) = (&settings.logs, &outcome) {
+                        tracing::warn!(
+                            operation_id = job.id,
+                            error = %error,
+                            "runtime.host_operation_failed"
+                        );
+                    }
                     let waiting = trace_waiter.or_else(|| {
                         let mut state = shared.lock().unwrap();
                         state.active = None;

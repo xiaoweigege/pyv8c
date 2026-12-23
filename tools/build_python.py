@@ -168,6 +168,28 @@ def main() -> None:
                 env=env,
                 text=True,
             ).strip()
+        logging_crate = root / "src/rust/logging/Cargo.toml"
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--manifest-path",
+                str(logging_crate),
+                "--locked",
+                "--offline",
+                "--release",
+                "--bin",
+                "pyv8c-log-writer",
+            ],
+            env=env,
+            cwd=root,
+            check=True,
+        )
+        writer = Path(env["CARGO_TARGET_DIR"]) / "release/pyv8c-log-writer.exe"
+        if not writer.is_file():
+            raise RuntimeError(f"Cargo did not produce the log writer: {writer}")
+        shutil.copy2(writer, package / writer.name)
+        hashes[writer.name] = digest(writer.read_bytes())
         subprocess.run(
             [
                 "maturin",

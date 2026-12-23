@@ -27,6 +27,8 @@ impl Ticket {
 }
 
 pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> bool {
+    #[cfg(not(feature = "navigation"))]
+    let _ = settings;
     let Some(commands) = session.resources() else {
         return false;
     };
@@ -114,7 +116,7 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
             shared.lock().unwrap().resources.remove(&id);
         }
         #[cfg(not(feature = "navigation"))]
-        let _ = (&settings.network, cmd.body);
+        let _ = cmd.body;
         if !session.resource_complete(cmd.ticket, FAILED, &[]) {
             return false;
         }

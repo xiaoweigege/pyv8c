@@ -9,6 +9,20 @@ from os import PathLike
 from typing import Any, Coroutine, Self, Unpack
 
 from . import _pyv8c, sync_api
+from .logging import (
+    JsonValue,
+    LogConfig,
+    LogError,
+    LogLevel,
+    LogReceipt,
+    LogStats,
+    _deadline,
+    _record,
+    _source,
+)
+from .logging import (
+    Logs as _Logs,
+)
 from .network import (
     CipherSuites,
     Hook,
@@ -50,11 +64,17 @@ __all__ = [
     "TraceEvent",
     "TraceGroup",
     "TraceReport",
+    "LogConfig",
+    "LogReceipt",
+    "LogStats",
+    "LogError",
+    "Logs",
 ]
 
 # Never schedule a close behind the default executor's jobs. Submitting before
 # returning the awaitable also makes cancellation of its first waiter harmless.
 _closers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pyv8c-close")
+_log_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pyv8c-log")
 
 # A cancelled waiter must not let an in-flight callback delivery be collected.
 _finishing_traces: set[asyncio.Task[TraceBatch]] = set()
@@ -68,6 +88,62 @@ def _trace_finished(task: asyncio.Task[TraceBatch]) -> None:
 
 async def _wait_closed(future):
     await asyncio.shield(asyncio.wrap_future(future))
+
+
+async def _wait_log(future):
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+
+        def consume(done):
+            if not done.cancelled():
+                done.exception()
+
+        future.add_done_callback(consume)
+        raise
+
+
+class Logs:
+    """Asynchronous façade for the Browser's shared publication writer."""
+
+    def __init__(self, logs: _Logs):
+        self._logs = logs
+
+    async def _ready(self) -> None:
+        """Await writer handshake without blocking the event-loop thread."""
+        await _wait_log(asyncio.wrap_future(self._logs._opening))
+
+    async def write(
+        self,
+        event: str,
+        *,
+        message: str = "",
+        level: LogLevel = "INFO",
+        fields: dict[str, JsonValue] | None = None,
+        timeout: float = 30,
+    ) -> LogReceipt:
+        _pyv8c.guard()
+        end = _deadline(timeout)
+        record = _record(event, message, level, fields)
+        source = _source(2)
+        future = asyncio.get_running_loop().run_in_executor(
+            _log_workers,
+            partial(self._logs._write, record, source, end),
+        )
+        return await _wait_log(future)
+
+    async def flush(self, *, timeout: float = 30) -> int:
+        _pyv8c.guard()
+        end = _deadline(timeout)
+        future = asyncio.get_running_loop().run_in_executor(
+            _log_workers, partial(self._logs._flush, end)
+        )
+        return await _wait_log(future)
+
+    async def stats(self) -> LogStats:
+        _pyv8c.guard()
+        future = asyncio.get_running_loop().run_in_executor(_log_workers, self._logs.stats)
+        return await _wait_log(future)
 
 
 class _Closable[T: sync_api.Browser | sync_api.Profile | sync_api.Page]:
@@ -88,8 +164,14 @@ class _Closable[T: sync_api.Browser | sync_api.Profile | sync_api.Page]:
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        try:
+            await self.close()
+        except BaseException as close_error:
+            if exc is None:
+                raise
+            exc.add_note(f"close failed: {close_error}")
+        return False
 
 
 async def _create(factory, **kwargs):
@@ -115,13 +197,29 @@ class Browser(_Closable[sync_api.Browser]):
         environment: sync_api.Input = None,
         transport: TransportInput = None,
         trace: bool | TraceConfig = False,
+        log: LogConfig | None = None,
     ):
         super().__init__(
             sync_api.Browser(
-                idl_path=idl_path, environment=environment, transport=transport, trace=trace
+                idl_path=idl_path,
+                environment=environment,
+                transport=transport,
+                trace=trace,
+                log=log,
+                _log_executor=_log_workers,
             )
         )
+        self._logs = None if self._native.logs is None else Logs(self._native.logs)
         self._default: Profile | None = None
+
+    @property
+    def logs(self) -> Logs | None:
+        return self._logs
+
+    async def __aenter__(self) -> Self:
+        if self._logs is not None:
+            await self._logs._ready()
+        return self
 
     @property
     def idl_version(self) -> str:

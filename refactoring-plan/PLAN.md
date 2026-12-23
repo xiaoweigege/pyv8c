@@ -20,7 +20,8 @@
 | W10 | Web Storage、Canvas 2D、SVG 几何和媒体查询。验证跨页隔离、像素、矩阵和视口变化 | 已完成（常用范围） |
 | [N0–N10](#n0n10-独立传输与-clienthello-配置) | 独立于 IDL 和 Environment 的传输策略，含 ClientHello 受支持字段的显式配置 | N0–N10 已完成 |
 | [U0–U7](#u0u7-仅使用-wreq) | 固定最新 wreq 的 Git 修订，Rust 管理传输配置、预设与会话，验证协议互操作和升级成本 | U0–U7 已完成 |
-| [T1–T9](#t1t9-tls-协议能力与互操作) | 分离 TLS 能力、策略与预设，验证真实握手、证书及连接行为 | T1–T4 已完成，下一步 T5 |
+| [T1–T9](#t1t9-tls-协议能力与互操作) | 分离 TLS 能力、策略与预设，验证真实握手、证书及连接行为 | T1–T4 已完成，T5–T9 暂停 |
+| [L1–L8 可靠运行日志](LOGGING.md) | tracing、Browser 级共享内存发布与独立 Rust writer；默认 Loguru 风格文本、可选 JSONL、Python API、背压与异常恢复 | L1–L8 已完成；双 ABI、强退恢复、Chrome 对照与性能验收记录见 LOGGING.md |
 
 **阶段复核：** [W0–W10 架构审查与性能复测](W0-W10-REVIEW.md) 记录整改前的复现与测量。下表记录修复和验收，不把旧报告中的失败当作当前结论。
 

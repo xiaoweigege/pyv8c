@@ -62,6 +62,8 @@ impl Entry {
                 let thread = thread::Builder::new()
                     .name("pyv8c-worker".into())
                     .spawn(move || {
+                        let dispatch = profile.logs.as_ref().map(|logs| logs.dispatch());
+                        let _tracing = dispatch.as_ref().map(tracing::dispatcher::set_default);
                         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let _children = Children(&owner);
                             if owner.lock().unwrap().pending.is_none() {
@@ -74,11 +76,17 @@ impl Entry {
                                 Some((id, &url_c)),
                                 wake,
                                 None,
+                                profile.logs.clone(),
                             ) else {
                                 return false;
                             };
-                            let started =
-                                run_task(&session, &owner, &profile.clock, Some((&source, &url)));
+                            let started = run_task(
+                                &session,
+                                &owner,
+                                &profile.clock,
+                                profile.logs.as_deref(),
+                                Some((&source, &url)),
+                            );
                             drop(source);
                             started
                                 && next_job(&receive, &session, &owner, &profile).is_none()

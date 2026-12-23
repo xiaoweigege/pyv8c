@@ -5,9 +5,11 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::logging::{Event as LogEvent, Level as LogLevel, LogContext};
 use crate::overrides::{Entry, Override};
 use crate::owner::Wake;
 pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type LogSink = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize);
 unsafe extern "C" {
     pub fn nr_engine_abi() -> u32;
     pub fn nr_engine_catalog_idl(idl: *const u8, len: usize, sink: Sink, data: *mut c_void) -> i32;
@@ -32,6 +34,8 @@ unsafe extern "C" {
         worker_url: *const c_char,
         wake: unsafe extern "C" fn(*mut c_void),
         wake_data: *mut c_void,
+        log: Option<LogSink>,
+        log_data: *mut c_void,
         profile: *const c_void,
     ) -> i32;
     fn nr_engine_eval(
@@ -170,6 +174,7 @@ pub struct Session {
     _overrides: Vec<Override>,
     _wake: Box<Wake>,
     _profile: Option<Arc<ProfileState>>,
+    _logs: Option<Arc<LogContext>>,
 }
 pub struct Interrupt(NonNull<c_void>);
 // The owner unpublishes this under the same mutex before resetting or dropping
@@ -189,15 +194,58 @@ impl Session {
         worker: Option<(u64, &CStr)>,
         wake: Wake,
         profile: Option<Arc<ProfileState>>,
+        logs: Option<Arc<LogContext>>,
     ) -> Result<Self, String> {
         unsafe extern "C" fn notify(data: *mut c_void) {
             // The registered endpoint holds the DLL-side lock throughout
             // this signal. Never acquire an owner lock on this path.
             unsafe { &*data.cast::<Wake>() }.send();
         }
+        unsafe extern "C" fn publish_warning(
+            data: *mut c_void,
+            level: u8,
+            text: *const c_char,
+            len: usize,
+        ) {
+            let _ = std::panic::catch_unwind(|| {
+                if data.is_null() || (len != 0 && text.is_null()) || len > isize::MAX as usize {
+                    return;
+                }
+                let Some(level) = (match level {
+                    0 => Some(LogLevel::Trace),
+                    1 => Some(LogLevel::Debug),
+                    2 => Some(LogLevel::Info),
+                    3 => Some(LogLevel::Warning),
+                    4 => Some(LogLevel::Error),
+                    _ => return,
+                }) else {
+                    return;
+                };
+                let bytes = if len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(text.cast(), len) }
+                };
+                let Ok(message) = std::str::from_utf8(bytes) else {
+                    return;
+                };
+                let context = unsafe { &*data.cast::<LogContext>() };
+                let event = LogEvent::new(
+                    level,
+                    "pyv8c.bindings",
+                    "unimplemented",
+                    0,
+                    "web_api.unimplemented",
+                    message,
+                    Default::default(),
+                );
+                let _ = context.publish_auto(event, Duration::from_secs(1));
+            });
+        }
         let wake = Box::new(wake);
         let (id, url) = worker.map_or((0, std::ptr::null()), |(id, url)| (id, url.as_ptr()));
         let entries: Vec<_> = overrides.iter().map(Override::entry).collect();
+        let log_sink: Option<LogSink> = logs.as_ref().map(|_| publish_warning as LogSink);
         let mut out = std::ptr::null_mut();
         let mut text = String::new();
         let status = unsafe {
@@ -214,6 +262,10 @@ impl Session {
                 url,
                 notify,
                 std::ptr::from_ref(wake.as_ref()).cast_mut().cast(),
+                log_sink,
+                logs.as_ref().map_or(std::ptr::null_mut(), |value| {
+                    Arc::as_ptr(value).cast_mut().cast()
+                }),
                 profile
                     .as_ref()
                     .map_or(std::ptr::null(), |p| p.ptr.as_ptr().cast_const()),
@@ -228,6 +280,7 @@ impl Session {
                 _overrides: overrides,
                 _wake: wake,
                 _profile: profile,
+                _logs: logs,
             })
             .ok_or_else(|| "Empty session".into())
     }

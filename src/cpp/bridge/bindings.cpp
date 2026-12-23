@@ -11,8 +11,8 @@
 
 namespace pyv8c {
 Bindings::Bindings(Engine& engine, std::span<const uint8_t> idl, std::uint64_t worker_id,
-                   const char* worker_url, Wake wake, void* wake_data)
-    : state_(std::make_unique<bridge::State>(engine.isolate(), idl, worker_id, worker_url, wake, wake_data)) {}
+                   const char* worker_url, Wake wake, void* wake_data, LogSink log, void* log_data)
+    : state_(std::make_unique<bridge::State>(engine.isolate(), idl, worker_id, worker_url, wake, wake_data, log, log_data)) {}
 std::string_view Bindings::Diagnostics(bool reset) {
   size_t size = 0;
   auto* bytes = bindings_report(state_->session, reset, &size);
@@ -77,9 +77,11 @@ void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
 }
 
 State::State(v8::Isolate* isolate, std::span<const uint8_t> idl, std::uint64_t worker_id,
-             const char* worker_url, Bindings::Wake wake, void* wake_data) : vm(isolate) {
+             const char* worker_url, Bindings::Wake wake, void* wake_data,
+             Bindings::LogSink log, void* log_data) : vm(isolate) {
   char error[1024]{};
   session = bindings_open(idl.data(), idl.size(), worker_id, worker_url, wake, wake_data,
+                          log, log_data,
                           &view, error, sizeof(error));
   if (!session) throw std::runtime_error(error);
   if (view.version != 15 || view.size != sizeof(View) || view.global >= view.count) {

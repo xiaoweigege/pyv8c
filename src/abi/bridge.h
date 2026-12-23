@@ -162,7 +162,9 @@ bool bindings_mount(Session*, Id realm, std::uint64_t global, const char*, size_
 bool bindings_environment(Session*, const char*, size_t, const void*) noexcept;
 bool bindings_service(Session*, Id, std::uint64_t, Id, const ServiceInput*, size_t, ServiceReply*) noexcept;
 using Wake = void (*)(void*);
-Session* bindings_open(const std::uint8_t*, std::size_t, std::uint64_t, const char*, Wake, void*, View*, char*, std::size_t) noexcept;
+using LogSink = void (*)(void*, std::uint8_t, const char*, std::size_t);
+Session* bindings_open(const std::uint8_t*, std::size_t, std::uint64_t, const char*, Wake, void*,
+                       LogSink, void*, View*, char*, std::size_t) noexcept;
 // Validate and record a placeholder. Only a constructor returns a new handle.
 bool bindings_stub(Session*, Id, std::uint64_t, bool, std::uint64_t* handle) noexcept;
 const char* bindings_report(Session*, bool, std::size_t*) noexcept;
