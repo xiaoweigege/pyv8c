@@ -48,8 +48,11 @@ pub struct Transport(TransportConfig);
 
 #[pymethods]
 impl Transport {
-    fn capabilities(&self) -> String {
-        self.0.capabilities().to_string()
+    fn capabilities(&self) -> PyResult<String> {
+        self.0
+            .capabilities()
+            .map(|data| data.to_string())
+            .map_err(|e| NativeError::new_err(e.to_string()))
     }
 
     #[new]
@@ -63,7 +66,7 @@ impl Transport {
                 ));
             }
             (None, Some(profiles)) => TransportConfig::with_profiles(profiles)
-                .map_err(|e| NativeError::new_err(format!("invalid TLS profiles: {e}")))?,
+                .map_err(|e| NativeError::new_err(format!("invalid TLS profiles: {e:#}")))?,
             (None, None) => TransportConfig::default(),
         };
         match patch {
@@ -71,7 +74,7 @@ impl Transport {
             Some(patch) => config
                 .with_patch(patch)
                 .map(Self)
-                .map_err(|e| NativeError::new_err(format!("invalid transport: {e}"))),
+                .map_err(|e| NativeError::new_err(format!("invalid transport: {e:#}"))),
         }
     }
 

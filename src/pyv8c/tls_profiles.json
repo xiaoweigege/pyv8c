@@ -8,6 +8,13 @@
         "source": "Chrome for Testing ClientHello capture"
       },
       "tls": {
+        "alpn_protocols": ["h2", "http/1.1"],
+        "alps_protocols": ["h2"],
+        "alps_use_new_codepoint": true,
+        "ocsp_stapling": true,
+        "signed_cert_timestamps": true,
+        "ech_grease": "default",
+        "pre_shared_key": true,
         "cipher_suites": {
           "tls12": [
             "ECDHE-ECDSA-AES128-GCM-SHA256",
@@ -41,12 +48,33 @@
       }
     },
     "chrome154": {
+      "trust_anchors_scope": "profile_roots",
       "metadata": {
         "browser": "Chrome",
         "version": "154.0.8030.0",
         "source": "Chrome for Testing ClientHello capture"
       },
       "tls": {
+        "alpn_protocols": ["h2", "http/1.1"],
+        "alps_protocols": ["h2"],
+        "alps_use_new_codepoint": true,
+        "ocsp_stapling": true,
+        "signed_cert_timestamps": true,
+        "ech_grease": "default",
+        "pre_shared_key": true,
+        "trust_anchors": [
+          "82df130201",
+          "82df130206",
+          "839a648c9b2d0107",
+          "839a648c9b2d0109",
+          "839a648c9b2d010a",
+          "839a648c9b2d010c",
+          "839a648c9b2d010d",
+          "839a648c9b2d0112",
+          "839a648c9b2d0113",
+          "d6790901",
+          "d6790904"
+        ],
         "cipher_suites": {
           "tls12": [
             "ECDHE-ECDSA-AES128-GCM-SHA256",

@@ -34,24 +34,54 @@ def _capture(sock, direction, version, content_type, msg_type, data):
     if direction != "read" or content_type != 22 or msg_type != 1 or hasattr(sock, "hello"):
         return
     hello = _Reader(data)
-    hello.take(4 + 2 + 32)  # Handshake header, legacy version and random.
-    hello.vector(1)  # Legacy session ID.
+    hello.take(4)  # Handshake header.
+    legacy_version = hello.number()
+    hello.take(32)  # Random.
+    session_id_length = len(hello.vector(1))
     info = dict(cipher=hello.ids(), curves=[], sigalgs=[], key_shares=[], extensions=[])
+    info.update(size=len(data), legacy_version=legacy_version, session_id_length=session_id_length)
+    info["extension_lengths"] = {}
     hello.vector(1)  # Legacy compression methods.
     extensions = _Reader(hello.vector() if hello.data else b"")
     while extensions.data:
         kind = extensions.number()
         info["extensions"].append(kind)
         payload = _Reader(extensions.vector())
+        info["extension_lengths"][kind] = len(payload.data)
         if kind == 10:
             info["curves"] = payload.ids()
         elif kind == 13:
             info["sigalgs"] = payload.ids()
+        elif kind in (16, 17513, 17613):
+            protocols = _Reader(payload.vector())
+            names = []
+            while protocols.data:
+                names.append(bytes(protocols.vector(1)).decode("ascii"))
+            info["alpn" if kind == 16 else "alps"] = names
+        elif kind in (27, 43):
+            field = "certificate_compression" if kind == 27 else "supported_versions"
+            info[field] = [n for (n,) in struct.iter_unpack("!H", payload.vector(1))]
+        elif kind == 28:
+            info["record_size_limit"] = payload.number()
+        elif kind == 34:
+            info["delegated_credentials"] = payload.ids()
+        elif kind == 45:
+            info["psk_modes"] = list(payload.vector(1))
+        elif kind == 4832:
+            info["server_padding"] = payload.number()
+        elif kind == 65037 and payload.number(1) == 0:  # ECH outer
+            info["ech_kdf"] = payload.number()
+            info["ech_aead"] = payload.number()
+        elif kind == 0xCA34:
+            ids = _Reader(payload.vector())
+            info["trust_anchors"] = []
+            while ids.data:
+                info["trust_anchors"].append(ids.vector(1).hex())
         elif kind == 51:
             shares = _Reader(payload.vector())
             while shares.data:
                 info["key_shares"].append(shares.number())
-                shares.vector()  # Skip the key exchange bytes.
+                info.setdefault("key_lengths", []).append(len(shares.vector()))
     sock.hello = info
 
 
@@ -64,6 +94,8 @@ class _Handler(BaseHTTPRequestHandler):
             {
                 **self.connection.hello,
                 "version": self.connection.version(),
+                "negotiated_alpn": self.connection.selected_alpn_protocol(),
+                "session_reused": self.connection.session_reused,
                 "negotiated_cipher": self.connection.cipher()[0],
             }
         ).encode()

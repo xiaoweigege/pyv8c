@@ -4,9 +4,11 @@ from collections.abc import Callable
 from os import PathLike
 from typing import Literal, NamedTuple, TypedDict
 
+_EchGrease = Literal["default", "aes_128_gcm", "chacha20_poly1305", "nss_pre_3_127", "nss_3_127"]
+
 
 class CipherSuites(TypedDict, total=False):
-    """BoringSSL cipher names, split by protocol generation."""
+    """Ordered cipher names. TLS 1.2 accepts BoringSSL and IANA names."""
 
     tls12: list[str]
     tls13: list[str]
@@ -25,6 +27,21 @@ class TLSOptions(TypedDict, total=False):
     certificate_compression: list[Literal["brotli"]]
     grease_sigalgs: bool | None
     grease: bool | None
+    alpn_protocols: list[Literal["h2", "http/1.1"]] | None
+    alps_protocols: list[Literal["h2", "http/1.1"]]
+    alps_use_new_codepoint: bool | None
+    session_ticket: bool | None
+    ech_grease: _EchGrease | None
+    ocsp_stapling: bool | None
+    signed_cert_timestamps: bool | None
+    record_size_limit: int | None
+    pre_shared_key: bool | None
+    psk_dhe_ke: bool | None
+    psk_skip_session_ticket: bool | None
+    renegotiation: bool | None
+    delegated_credentials: list[str]
+    trust_anchors: list[str] | None
+    server_padding: int | None
 
 
 class Transport(TypedDict, total=False):
@@ -46,12 +63,21 @@ class TransportCapabilities(TypedDict):
     tls_versions: list[str]
     tls_profiles: list[str]
     tls_fields: list[str]
+    backend_cipher_suites: CipherSuites
+    tls12_restrictions: dict[
+        str, list[Literal["requires_aead", "requires_ecdhe", "requires_rsa_or_ecdsa_auth"]]
+    ]
+    tls12_iana_names: dict[str, str]
     cipher_suites: CipherSuites
     curves: list[str]
     key_shares: list[str]
     sigalgs: list[str]
     extension_order: list[str]
     certificate_compression: list[Literal["brotli"]]
+    alpn_protocols: list[Literal["h2", "http/1.1"]]
+    alps_protocols: list[Literal["h2", "http/1.1"]]
+    ech_grease: list[_EchGrease]
+    delegated_credentials: list[str]
     defaults: Transport
     notes: dict[str, str]
 

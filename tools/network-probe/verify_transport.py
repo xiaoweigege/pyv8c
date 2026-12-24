@@ -43,6 +43,77 @@ def verify_page(browser, origin, version):
         return expected
 
 
+def verify_extensions(browser, observe, url):
+    # Each response closes its TCP connection. Resumption requires a fresh handshake.
+    selected = {"tls_profile": "extended"}
+    with browser.new_profile(transport=selected) as profile:
+        page = profile.new_page()
+        first = observe(page, url)
+        resumed = observe(page, url)
+        with browser.new_profile(transport=selected) as isolated:
+            fresh = observe(isolated.new_page(), url)
+    assert first["version"] == "TLSv1.3" and first["negotiated_alpn"] == "http/1.1", first
+    assert first["alpn"] == ["http/1.1", "h2"] and first["alps"] == ["h2"], first
+    assert {5, 18, 35, 17613} <= set(first["extensions"]), first
+    assert first["ech_aead"] == 1 and first["record_size_limit"] == 1200, first
+    assert first["trust_anchors"] == ["0102", "abcd"] and first["server_padding"] == 0, first
+    assert first["delegated_credentials"] == [0x0403] and first["psk_modes"] == [1], first
+    assert not first["session_reused"] and not fresh["session_reused"], (first, fresh)
+    assert resumed["session_reused"] and 41 in resumed["extensions"], resumed
+    assert 35 not in resumed["extensions"], resumed
+
+    def override(**settings):
+        with browser.new_profile(transport={**selected, "tls": settings}) as profile:
+            return observe(profile.new_page(), url)
+
+    changed = override(
+        alps_protocols=["http/1.1"],
+        alps_use_new_codepoint=False,
+        ech_grease="chacha20_poly1305",
+        delegated_credentials=[],
+        trust_anchors=[],
+        server_padding=64,
+        psk_dhe_ke=False,
+        pre_shared_key=False,
+        ocsp_stapling=False,
+        signed_cert_timestamps=False,
+    )
+    assert 17513 in changed["extensions"] and changed["alps"] == ["http/1.1"], changed
+    assert not {5, 18, 34, 45, 17613}.intersection(changed["extensions"]), changed
+    assert changed["trust_anchors"] == [] and changed["server_padding"] == 64, changed
+    assert changed["ech_aead"] == 3, changed
+    ech = {}
+    for policy in ("default", "nss_pre_3_127", "nss_3_127"):
+        result = override(ech_grease=policy)
+        assert result["version"] == "TLSv1.3" and result["ech_aead"] in (1, 3), result
+        ech[policy] = result["ech_aead"]
+    cleared = override(alpn_protocols=[], alps_protocols=[], trust_anchors=None, ech_grease=None)
+    assert not {16, 17513, 17613, 0xCA34, 65037}.intersection(cleared["extensions"]), cleared
+    assert cleared["negotiated_alpn"] is None, cleared
+    capped = override(max_version="1.2", session_ticket=False, renegotiation=False)
+    assert capped["version"] == "TLSv1.2", capped
+    assert not {34, 35, 4832, 17613, 0xCA34, 65037, 65281}.intersection(capped["extensions"]), (
+        capped
+    )
+    protocols = {}
+    for protocol, http in (("http/1.1", "1.1"), ("h2", "2.0")):
+        settings = {**selected, "tls": {"alpn_protocols": [protocol]}}
+        with browser.new_profile(transport=settings) as profile:
+            actual = observe(profile.new_page())
+            assert actual["alpn"] == protocol and actual["http"] == http, actual
+            protocols[protocol] = actual["http"]
+    return dict(
+        first=first,
+        resumed=resumed,
+        isolated=fresh,
+        changed=changed,
+        cleared=cleared,
+        capped=capped,
+        ech=ech,
+        protocols=protocols,
+    )
+
+
 def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled, profiles_path=None):
     from pyv8c import Browser, NativeError
 
@@ -242,16 +313,33 @@ def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled, profil
                 client_hello["general_only" if general else "signatures_only"] = result
             custom = None
             if profiles_path is not None:
-                with Browser(
-                    tls_profiles_path=profiles_path,
-                    transport={"tls": {"ca_pem": ca}},
-                ) as custom_browser:
+                with Browser(tls_profiles_path=profiles_path) as custom_browser:
                     with custom_browser.new_profile(
                         transport={"tls_profile": "local_fixture"}
                     ) as profile:
                         response = profile.new_page().request(hello.url, timeout=4)
                         assert response.status == 200
                         custom = json.loads(response.body)
+                    client_hello["extended"] = verify_extensions(custom_browser, observe, hello.url)
+                    # IDs alone cannot authorize the fixture. A replacement root store
+                    # preserves IDs only when the preset declares them independently.
+                    choice = {"tls_profile": "user_choice"}
+                    with custom_browser.new_profile(transport=choice) as untrusted:
+                        rejected(untrusted.new_page(), hello.url)
+                    for name, ids in [("user_choice", ["bb", "0102"]), ("bound", None)]:
+                        patch = {"tls_profile": name, "tls": {"ca_pem": ca}}
+                        with custom_browser.new_profile(transport=patch) as profile:
+                            offer = observe(profile.new_page(), hello.url)
+                            assert offer.get("trust_anchors") == ids, offer
+                            assert offer["cipher"] == [0x1301, 0xC030, 0xC02F], offer
+                            assert offer["negotiated_cipher"] == "TLS_AES_128_GCM_SHA256"
+                            client_hello[name] = offer
+                    patch = {**choice, "tls": {"ca_pem": ca, "max_version": "1.2"}}
+                    with custom_browser.new_profile(transport=patch) as profile:
+                        offer = observe(profile.new_page(), hello.url)
+                        assert offer["cipher"] == [0xC030, 0xC02F], offer
+                        assert offer["version"] == "TLSv1.2" and "trust_anchors" not in offer
+                        client_hello["user_choice_12"] = offer
                 assert custom["cipher"] == [0x1301, 0x1303], custom
                 assert custom["curves"] == [23, 29], custom
                 assert custom["sigalgs"] == [0x0804, 0x0403], custom
@@ -290,14 +378,52 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         cert, key = certificate(Path(work))
         profiles = Path(work) / "tls_profiles.json"
+        choice = {
+            "metadata": {"browser": "Fixture", "version": "3"},
+            "tls": {
+                "cipher_suites": {
+                    "tls12": [
+                        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                        "ECDHE-RSA-AES128-GCM-SHA256",
+                    ],
+                    "tls13": ["TLS_AES_128_GCM_SHA256"],
+                },
+                "trust_anchors": ["bb", "0102"],
+                "grease": False,
+            },
+        }
         profiles.write_text(
             json.dumps(
                 {
                     "schema_version": 1,
                     "profiles": {
+                        "user_choice": choice,
+                        "bound": {**choice, "trust_anchors_scope": "profile_roots"},
+                        "extended": {
+                            "metadata": {"browser": "Fixture", "version": "2"},
+                            "tls": {
+                                "ca_pem": cert.read_text(),
+                                "alpn_protocols": ["http/1.1", "h2"],
+                                "alps_protocols": ["h2"],
+                                "alps_use_new_codepoint": True,
+                                "session_ticket": True,
+                                "ech_grease": "aes_128_gcm",
+                                "ocsp_stapling": True,
+                                "signed_cert_timestamps": True,
+                                "record_size_limit": 1200,
+                                "pre_shared_key": True,
+                                "psk_dhe_ke": True,
+                                "psk_skip_session_ticket": True,
+                                "renegotiation": True,
+                                "delegated_credentials": ["ecdsa_secp256r1_sha256"],
+                                "trust_anchors": ["0102", "ABCD"],
+                                "server_padding": 0,
+                            },
+                        },
                         "local_fixture": {
                             "metadata": {"browser": "Fixture", "version": "1"},
                             "tls": {
+                                "ca_pem": cert.read_text(),
                                 "min_version": "1.3",
                                 "max_version": "1.3",
                                 "cipher_suites": {
@@ -320,7 +446,7 @@ def main():
                                 ],
                                 "grease": False,
                             },
-                        }
+                        },
                     },
                 }
             ),

@@ -302,10 +302,13 @@ class ProxyServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def certificate(directory):
+def certificate(directory, *, localhost=False):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "loopback probe")])
     now = datetime.datetime.now(datetime.timezone.utc)
+    names = [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    if localhost:
+        names.append(x509.DNSName("localhost"))
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -315,9 +318,7 @@ def certificate(directory):
         .not_valid_before(now - datetime.timedelta(minutes=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(
-            x509.SubjectAlternativeName(
-                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
-            ),
+            x509.SubjectAlternativeName(names),
             False,
         )
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)

@@ -14,9 +14,14 @@ use std::{
 const MAX_BYTES: usize = 1 << 20;
 const MAX_PROFILES: usize = 256;
 
-#[derive(Clone, Default)]
+struct Preset {
+    tls: Value,
+    bind_to_roots: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Catalog {
-    profiles: BTreeMap<String, Value>,
+    profiles: BTreeMap<String, Preset>,
 }
 
 impl Catalog {
@@ -60,7 +65,7 @@ impl Catalog {
             );
             let path = format!("tls_profiles.profiles.{name}");
             let profile = object(profile, &path)?;
-            exact_keys(profile, &["metadata", "tls"], &path)?;
+            exact_keys(profile, &["metadata", "tls", "trust_anchors_scope"], &path)?;
             validate_metadata(
                 profile
                     .get("metadata")
@@ -87,10 +92,29 @@ impl Catalog {
             input.end().context("invalid trailing TLS profile data")?;
             let mut value = Map::new();
             value.insert("tls".to_owned(), normalized.clone());
-            let checked: Settings = serde_json::from_value(Value::Object(value))
+            let mut checked: Settings = serde_json::from_value(Value::Object(value))
                 .with_context(|| format!("invalid {path}.tls settings"))?;
-            policy::validate(&checked).with_context(|| format!("invalid {path}.tls settings"))?;
-            output.insert(name.clone(), normalized);
+            policy::validate_and_normalize(&mut checked)
+                .with_context(|| format!("invalid {path}.tls settings"))?;
+            let scope = profile.get("trust_anchors_scope");
+            ensure!(
+                scope.is_none() || checked.tls.trust_anchors.is_some(),
+                "{path}.trust_anchors_scope requires tls.trust_anchors"
+            );
+            let bind_to_roots = match scope.map(Value::as_str) {
+                None | Some(Some("independent")) => false,
+                Some(Some("profile_roots")) => true,
+                _ => {
+                    anyhow::bail!("{path}.trust_anchors_scope must be independent or profile_roots")
+                }
+            };
+            output.insert(
+                name.clone(),
+                Preset {
+                    tls: normalized,
+                    bind_to_roots,
+                },
+            );
         }
         Ok(Self { profiles: output })
     }
@@ -102,82 +126,89 @@ impl Catalog {
     /// Resolve a sparse transport patch. Profile leaves supply defaults; explicit
     /// values win recursively, including empty arrays, null resets, and false.
     pub(super) fn resolve(&self, explicit: &Value) -> Result<Value> {
-        let mut defaults = Map::new();
-        if let Some(name) = explicit.get("tls_profile").and_then(Value::as_str) {
-            let profile = self
-                .profiles
-                .get(name)
-                .with_context(|| format!("unsupported transport.tls_profile: {name}"))?;
-            defaults.insert("tls".to_owned(), profile.clone());
-        }
-        let mut resolved = Value::Object(defaults);
+        let Some(name) = explicit.get("tls_profile").and_then(Value::as_str) else {
+            return Ok(explicit.clone());
+        };
+        let profile = self
+            .profiles
+            .get(name)
+            .with_context(|| format!("unsupported transport.tls_profile: {name}"))?;
+        let mut resolved = Value::Object(Map::from_iter([("tls".to_owned(), profile.tls.clone())]));
         merge(&mut resolved, explicit);
-        if explicit
-            .get("tls")
-            .and_then(|tls| tls.get("extension_order"))
-            .is_some()
-            && explicit
-                .get("tls")
-                .and_then(|tls| tls.get("permute_extensions"))
-                .is_none()
-            && let Some(tls) = resolved.get_mut("tls").and_then(Value::as_object_mut)
+        let Some(patch) = explicit.get("tls") else {
+            return Ok(resolved);
+        };
+        let Some(tls) = resolved.get_mut("tls").and_then(Value::as_object_mut) else {
+            return Ok(resolved);
+        };
+        // Drop dependent preset defaults, never silently remove explicit settings.
+        if profile.bind_to_roots
+            && patch.get("trust_anchors").is_none()
+            && tls.get("ca_pem").and_then(Value::as_str)
+                != profile.tls.get("ca_pem").and_then(Value::as_str)
         {
-            tls.remove("permute_extensions");
+            // Only IDs bound to this preset's CA bundle depend on its replacement.
+            tls.remove("trust_anchors");
         }
-        if explicit
-            .get("tls")
-            .and_then(|tls| tls.get("grease"))
-            .and_then(Value::as_bool)
-            == Some(false)
-            && explicit
-                .get("tls")
-                .and_then(|tls| tls.get("grease_sigalgs"))
-                .is_none()
-            && let Some(tls) = resolved.get_mut("tls").and_then(Value::as_object_mut)
+        if patch.get("alps_protocols").is_none()
+            && let Some(protocols) = patch.get("alpn_protocols").and_then(Value::as_array)
+            && let Some(alps) = tls.get_mut("alps_protocols").and_then(Value::as_array_mut)
         {
-            tls.remove("grease_sigalgs");
+            alps.retain(|protocol| protocols.contains(protocol));
         }
-
-        // A TLS 1.2 cap removes only incompatible values inherited from a
-        // selected profile. Explicitly supplied values remain visible to the
-        // policy validator, which reports the conflicting input.
-        let tls12_only = explicit
-            .get("tls")
-            .and_then(|tls| tls.get("max_version"))
-            .and_then(Value::as_str)
-            == Some("1.2");
-        if tls12_only {
-            let tls = resolved.get_mut("tls").and_then(Value::as_object_mut);
-            if let Some(tls) = tls {
-                if explicit
-                    .get("tls")
-                    .and_then(|tls| tls.get("sigalgs"))
-                    .is_none()
-                    && let Some(sigalgs) = tls.get_mut("sigalgs").and_then(Value::as_array_mut)
-                {
-                    sigalgs.retain(|name| {
-                        !name
-                            .as_str()
-                            .is_some_and(|name| super::policy::ML_DSA.contains(&name))
-                    });
+        for (field, reset) in [
+            ("permute_extensions", patch.get("extension_order").is_some()),
+            (
+                "grease_sigalgs",
+                patch
+                    .get("grease")
+                    .is_some_and(|v| v.as_bool() != Some(true)),
+            ),
+            (
+                "alps_use_new_codepoint",
+                tls.get("alps_protocols")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty),
+            ),
+            (
+                "psk_skip_session_ticket",
+                patch
+                    .get("pre_shared_key")
+                    .is_some_and(|v| v.as_bool() != Some(true)),
+            ),
+        ] {
+            if reset && patch.get(field).is_none() {
+                tls.remove(field);
+            }
+        }
+        if patch.get("max_version").and_then(Value::as_str) == Some("1.2") {
+            if patch.get("sigalgs").is_none()
+                && let Some(sigalgs) = tls.get_mut("sigalgs").and_then(Value::as_array_mut)
+            {
+                sigalgs.retain(|name| {
+                    !name
+                        .as_str()
+                        .is_some_and(|name| policy::ML_DSA.contains(&name))
+                });
+            }
+            for field in [
+                "certificate_compression",
+                "key_shares",
+                "alps_protocols",
+                "alps_use_new_codepoint",
+                "ech_grease",
+                "delegated_credentials",
+                "trust_anchors",
+                "server_padding",
+            ] {
+                if patch.get(field).is_none() {
+                    tls.remove(field);
                 }
-                if explicit
-                    .get("tls")
-                    .and_then(|tls| tls.get("certificate_compression"))
-                    .is_none()
-                {
-                    tls.remove("certificate_compression");
-                }
-                if explicit
-                    .get("tls")
-                    .and_then(|tls| tls.get("cipher_suites"))
-                    .and_then(|suites| suites.get("tls13"))
-                    .is_none()
-                    && let Some(suites) =
-                        tls.get_mut("cipher_suites").and_then(Value::as_object_mut)
-                {
-                    suites.remove("tls13");
-                }
+            }
+            if patch.pointer("/cipher_suites/tls13").is_none()
+                && let Some(suites) = tls.get_mut("cipher_suites").and_then(Value::as_object_mut)
+            {
+                suites.remove("tls13");
             }
         }
         Ok(resolved)

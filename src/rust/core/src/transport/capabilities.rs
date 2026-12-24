@@ -1,15 +1,68 @@
 //! Public names mapped to options of the pinned wreq backend.
-use wreq::tls::{ExtensionType, KeyShare, Tls13Cipher};
+use anyhow::{Context, Result};
+use btls::{
+    nid::Nid,
+    ssl::{SslContext, SslMethod},
+};
+use std::sync::LazyLock;
+use wreq::tls::{
+    AlpnProtocol, AlpsProtocol, EchGrease, EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher,
+};
 
 pub(super) const PROXY_SCHEMES: [&str; 2] = ["http", "https"];
-pub(super) const ECDHE_AEAD: [&str; 6] = [
-    "ECDHE-ECDSA-AES128-GCM-SHA256",
-    "ECDHE-RSA-AES128-GCM-SHA256",
-    "ECDHE-ECDSA-AES256-GCM-SHA384",
-    "ECDHE-RSA-AES256-GCM-SHA384",
-    "ECDHE-ECDSA-CHACHA20-POLY1305",
-    "ECDHE-RSA-CHACHA20-POLY1305",
+pub(super) const ALPN_PROTOCOLS: &[(&str, AlpnProtocol)] = &[
+    ("h2", AlpnProtocol::HTTP2),
+    ("http/1.1", AlpnProtocol::HTTP1),
 ];
+pub(super) const ALPS_PROTOCOLS: &[(&str, AlpsProtocol)] = &[
+    ("h2", AlpsProtocol::HTTP2),
+    ("http/1.1", AlpsProtocol::HTTP1),
+];
+pub(super) const ECH_POLICIES: &[(&str, EchGrease)] = &[
+    ("default", EchGrease::Default),
+    ("aes_128_gcm", EchGrease::Aead(EchGreaseAead::AES_128_GCM)),
+    (
+        "chacha20_poly1305",
+        EchGrease::Aead(EchGreaseAead::CHACHA20_POLY1305),
+    ),
+    ("nss_pre_3_127", EchGrease::NssPre3127),
+    ("nss_3_127", EchGrease::Nss3127),
+];
+pub(super) struct Tls12Cipher {
+    pub name: &'static str,
+    pub iana: Option<&'static str>,
+    pub aead: bool,
+    pub kx: Option<Nid>,
+    pub auth: Option<Nid>,
+}
+
+// Inspect a disposable context only. No connection or client uses this rule.
+fn inventory() -> Result<Vec<Tls12Cipher>> {
+    let mut ctx = SslContext::builder(SslMethod::tls())?;
+    ctx.set_strict_cipher_list("ALL")?;
+    let ciphers = ctx.ciphers().context("empty backend cipher inventory")?;
+    let mut suites: Vec<_> = ciphers
+        .iter()
+        .map(|c| Tls12Cipher {
+            name: c.name(),
+            iana: c.standard_name(),
+            aead: c.cipher_is_aead(),
+            kx: c.cipher_kx_nid(),
+            auth: c.cipher_auth_nid(),
+        })
+        .collect();
+    suites.sort_unstable_by_key(|c| c.name);
+    Ok(suites)
+}
+
+pub(super) fn tls12_ciphers() -> Result<&'static [Tls12Cipher]> {
+    static SUITES: LazyLock<Result<Vec<Tls12Cipher>, String>> =
+        LazyLock::new(|| inventory().map_err(|error| error.to_string()));
+    SUITES
+        .as_deref()
+        .map_err(|error| anyhow::anyhow!("TLS cipher inventory: {error}"))
+}
+
 pub(super) const TLS13_CIPHERS: &[(&str, Tls13Cipher)] = &[
     ("TLS_AES_128_GCM_SHA256", Tls13Cipher::AES_128_GCM_SHA256),
     ("TLS_AES_256_GCM_SHA384", Tls13Cipher::AES_256_GCM_SHA384),
@@ -28,6 +81,8 @@ pub(super) const GROUPS: &[(&str, KeyShare)] = &[
 ];
 pub(super) const EXTENSIONS: &[(&str, ExtensionType)] = &[
     ("server_name", ExtensionType::SERVER_NAME),
+    ("trust_anchors", ExtensionType::TRUST_ANCHORS),
+    ("server_padding", ExtensionType::SERVER_PADDING),
     ("status_request", ExtensionType::STATUS_REQUEST),
     ("supported_groups", ExtensionType::SUPPORTED_GROUPS),
     ("signature_algorithms", ExtensionType::SIGNATURE_ALGORITHMS),

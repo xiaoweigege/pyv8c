@@ -1,7 +1,10 @@
 //! Only this module builds clients. Session owns redirects, cancellation and pools.
 use super::{
-    TlsVersion, TransportConfig,
-    capabilities::{EXTENSIONS, GROUPS, PROXY_SCHEMES, TLS13_CIPHERS},
+    Tls, TlsVersion, TransportConfig,
+    capabilities::{
+        ALPN_PROTOCOLS, ALPS_PROTOCOLS, ECH_POLICIES, EXTENSIONS, GROUPS, PROXY_SCHEMES,
+        TLS13_CIPHERS,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use std::{num::NonZeroU32, time::Duration};
@@ -71,42 +74,102 @@ fn convert<T: Copy>(values: &[String], entries: &[(&str, T)]) -> Result<Vec<T>> 
         .collect()
 }
 
+fn trust_anchor_ids(values: &[String]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for value in values {
+        output.push((value.len() / 2) as u8);
+        for i in (0..value.len()).step_by(2) {
+            output.push(u8::from_str_radix(&value[i..i + 2], 16)?);
+        }
+    }
+    Ok(output)
+}
+
+fn tls_options(tls: &Tls) -> Result<TlsOptions> {
+    let mut options = TlsOptions::builder()
+        .min_tls_version(tls.min_version.map(wreq::tls::TlsVersion::from))
+        .max_tls_version(tls.max_version.map(wreq::tls::TlsVersion::from))
+        .record_size_limit(tls.record_size_limit)
+        .server_padding(tls.server_padding)
+        .permute_extensions(tls.permute_extensions)
+        .grease_sigalgs_enabled(tls.grease_sigalgs)
+        .grease_enabled(tls.grease);
+    if let Some(protocols) = &tls.alpn_protocols {
+        options = options.alpn_protocols(convert(protocols, ALPN_PROTOCOLS)?);
+    }
+    if !tls.alps_protocols.is_empty() {
+        options = options.alps_protocols(convert(&tls.alps_protocols, ALPS_PROTOCOLS)?);
+    }
+    if let Some(enabled) = tls.alps_use_new_codepoint {
+        options = options.alps_use_new_codepoint(enabled);
+    }
+    if let Some(enabled) = tls.session_ticket {
+        options = options.session_ticket(enabled);
+    }
+    if let Some(policy) = &tls.ech_grease {
+        let (_, value) = ECH_POLICIES
+            .iter()
+            .find(|(name, _)| *name == policy)
+            .context("missing validated ECH GREASE policy")?;
+        options = options.ech_grease(*value);
+    }
+    if let Some(enabled) = tls.ocsp_stapling {
+        options = options.enable_ocsp_stapling(enabled);
+    }
+    if let Some(enabled) = tls.signed_cert_timestamps {
+        options = options.enable_signed_cert_timestamps(enabled);
+    }
+    if let Some(enabled) = tls.pre_shared_key {
+        options = options.pre_shared_key(enabled);
+    }
+    if let Some(enabled) = tls.psk_dhe_ke {
+        options = options.psk_dhe_ke(enabled);
+    }
+    if let Some(skip) = tls.psk_skip_session_ticket {
+        options = options.psk_skip_session_ticket(skip);
+    }
+    if let Some(enabled) = tls.renegotiation {
+        options = options.renegotiation(enabled);
+    }
+    if !tls.delegated_credentials.is_empty() {
+        options = options.delegated_credentials(tls.delegated_credentials.join(":"));
+    }
+    if let Some(anchors) = &tls.trust_anchors {
+        options = options.trust_anchors(trust_anchor_ids(anchors)?);
+    }
+    let ciphers = &tls.cipher_suites;
+    if !ciphers.tls12.is_empty() {
+        options = options.cipher_list(ciphers.tls12.join(":"));
+    }
+    if !ciphers.tls13.is_empty() {
+        options = options.tls13_cipher_list(convert(&ciphers.tls13, TLS13_CIPHERS)?);
+    }
+    if !tls.curves.is_empty() {
+        options = options.curves_list(tls.curves.join(":"));
+    }
+    if !tls.sigalgs.is_empty() {
+        options = options.sigalgs_list(tls.sigalgs.join(":"));
+    }
+    if !tls.key_shares.is_empty() {
+        options = options.key_shares(convert(&tls.key_shares, GROUPS)?);
+    }
+    if !tls.extension_order.is_empty() {
+        options = options.extension_permutation(convert(&tls.extension_order, EXTENSIONS)?);
+    }
+    if !tls.certificate_compression.is_empty() {
+        options = options.certificate_compressors(super::certificate::BROTLI);
+    }
+    Ok(options.build())
+}
+
 impl TransportConfig {
     pub(crate) fn client(&self) -> Result<wreq::Client> {
         let settings = &self.0.effective;
         let tls = &settings.tls;
-        let mut options = TlsOptions::builder()
-            .min_tls_version(tls.min_version.map(wreq::tls::TlsVersion::from))
-            .max_tls_version(tls.max_version.map(wreq::tls::TlsVersion::from))
-            .permute_extensions(tls.permute_extensions)
-            .grease_sigalgs_enabled(tls.grease_sigalgs)
-            .grease_enabled(tls.grease);
-        let ciphers = &tls.cipher_suites;
-        if !ciphers.tls12.is_empty() {
-            options = options.cipher_list(ciphers.tls12.join(":"));
-        }
-        if !ciphers.tls13.is_empty() {
-            options = options.tls13_cipher_list(convert(&ciphers.tls13, TLS13_CIPHERS)?);
-        }
-        if !tls.curves.is_empty() {
-            options = options.curves_list(tls.curves.join(":"));
-        }
-        if !tls.sigalgs.is_empty() {
-            options = options.sigalgs_list(tls.sigalgs.join(":"));
-        }
-        if !tls.key_shares.is_empty() {
-            options = options.key_shares(convert(&tls.key_shares, GROUPS)?);
-        }
-        if !tls.extension_order.is_empty() {
-            options = options.extension_permutation(convert(&tls.extension_order, EXTENSIONS)?);
-        }
-        if !tls.certificate_compression.is_empty() {
-            options = options.certificate_compressors(super::certificate::BROTLI);
-        }
         let mut client = wreq::Client::builder()
             .redirect(wreq::redirect::Policy::none())
             .no_proxy()
-            .tls_options(options.build());
+            .tls_options(tls_options(tls)?);
         if let Some(roots) = &tls.roots {
             client = client.tls_cert_store(roots.clone());
         }

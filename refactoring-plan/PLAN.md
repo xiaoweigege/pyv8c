@@ -29,3 +29,35 @@
 使用 build/runtime-ninja 完成完整 SDK/wheel 验收：Rust workspace 35 个测试通过，C++ realm 与 Chrome 145/154 bindings 3 组通过，SDK Chrome 145/154 2 组通过。Python 3.15 与 3.15t 使用同一 wheel，各 37 项全部通过；PyO3、wheel 内容和 210 个 Rust 文件布局检查通过。Chrome 145（896 个接口）和 154（917 个接口）对照均覆盖 basic/deep 两种本地 fixture 与两种 Python ABI，全部匹配。未进行页面吞吐基准，因本轮重构目标是结构和生命周期，不据此宣称性能提升。
 
 关键产物：build/runtime-ninja/architecture-final.log、build/runtime-ninja/python-verification.json、build/architecture/ Chrome 对照结果。最终 wheel SHA-256 为 61847ea5aae7a37065749eeea3aff6e3e049da94b6781ea053b2b01e4b24ddfa。当前分支保留为未提交工作区修改。
+
+## TLS 配置扩展（已完成）
+
+保持 wreq 修订 `db2e54e` 和 Transport 架构，沿用 `tls_profiles.json` 的 `schema_version: 1`。新增 15 个字段，覆盖 ALPN/ALPS、会话票据与恢复、ECH GREASE、OCSP/SCT、记录大小、重协商、委托凭据、信任锚 ID 和服务端填充。Rust 统一处理目录、显式覆盖、协议约束和后端映射；Python 提供类型和配置入口。两份内置预设显式列出原有 ALPN 顺序。详见 [TLS 配置与验证边界](../docs/NETWORK-TLS-PRESETS.md)。
+
+- 增量复用 `build/runtime-ninja`：Rust 37、原生 3、SDK 2 项通过；3.15 和 3.15t 各 37 项通过，同一 wheel 和扩展通过 PyO3 审计。两种解释器分别执行文档 3 个示例通过。
+- 两种模式均通过本地 HTTPS 回环测试。自定义目录与 Profile 覆盖的 ClientHello 可区分 ALPS 新旧编码、5 种 ECH GREASE 配置的扩展声明、空列表和扩展省略。真实握手覆盖 TLS 1.2/1.3、HTTP/1.1 和 HTTP/2、同 Profile 重连恢复及跨 Profile 隔离；不受信证书和主机名不符仍拒绝。没有将客户端声明当作服务端已协商的能力。
+- [双版本 Chrome 实测](../docs/NETWORK-TLS-PRESETS.md#本机-chrome-对照)：两个内置预设启用 ALPS、OCSP、SCT、ECH GREASE 和会话缓存，154 增加与当前默认根库匹配的 11 个信任锚 ID。默认首次握手的扩展编号集合已对齐；pyv8c 不提供 Chrome 另列的六个旧套件，154 信任锚集合与顺序仍有差异。3.15 和 3.15t 分别 20/20 次回环重连恢复成功。
+- 证据：`build/tls-compare/` 下的 `before*.json`、`after*.json`、`free*.json`、`anchors.json` 和 `summary.json`；`build/runtime-ninja/` 下的 `tls-chrome.log`、`python-verification.json`、`transport-315.json`、`transport-315t.json`。wheel SHA-256：`c65775266a3385d462f9eda11b1efdb529f8f4ece1c286255c0306eb733a2998`。
+
+## C1–C6 套件与信任锚配置（已完成）
+
+沿用 Transport、目录格式 1、wreq `db2e54e` 和 btls `bfa0872`。core 直接读取已锁定的 btls 元数据；无新包、版本升级或 C++/ABI 改动。使用见[配置示例](../docs/NETWORK-TLS-PRESETS.md)。
+
+| 项目 | 交付与验证 |
+| --- | --- |
+| C1 能力与策略 | 临时 SSL 上下文只读取一次 BoringSSL 的套件元数据；TLS 1.2 按认证、密钥交换与 AEAD 属性筛选，TLS 1.3 走 wreq 类型映射。当前构建 TLS 1.2 后端清单 29 项、可选 6 项，TLS 1.3 可选 3 项。 |
+| C2 数据归属 | 版本选择、顺序与 ID 均在 `tls_profiles.json`。TLS 1.2 支持 IANA 和 BoringSSL 两种名称，按同一套件去重，保留用户指定顺序。 |
+| C3 信任锚 | 预设 `trust_anchors_scope` 默认 `independent`；内置 154 显式选择 `profile_roots`。用临时证书验证更换根库时的保留与省略，不受信证书仍被拒绝。 |
+| C4 能力查询 | `backend_cipher_suites`、`cipher_suites`、`tls12_iana_names` 区分识别范围、允许范围和别名。错误包含预设名及字段路径，区分未知、策略拒绝与重复项。 |
+| C5 覆盖与隔离 | Browser 与 Profile 共享不可变目录，按最终预设、Browser 显式项、Profile 显式项合并。覆盖失败不污染已有配置；空列表和 null 含义单独验证。 |
+| C6 实测 | 两种 ABI 均验证外部目录的 ClientHello 顺序、TLS 1.2/1.3 实际协商、证书与主机名拒绝、HTTP/2、代理与连接隔离。Chrome 145/154 分别对照域名和 IP 各 5 轮，pyv8c 共 40/40 次重连恢复。内置 145 仅套件不同，154 另有信任锚集合差异。 |
+
+增量复用 `build/runtime-ninja`：Rust 37 项、原生 3 组、SDK 2 组、Python 3.15 和 3.15t 各 37 项通过。双版本 Chrome 页面行为 16 组匹配。两个 ABI 各执行 3 个文档示例及全部 6 个 IANA 名称。Clippy、Ruff、布局和 PyO3 审计通过，wheel SHA-256 `c58724cd1451e3ef266e998d596f0c9f62c4872398d0ae9f6aebdb23fe9ebf24`。
+
+证据在 `build/tls-c1-c6/`。3.15 首次额外回环 `/drip` 等待响应头超时一次，原 200 ms 读取预算下随后两轮通过，未确认单次超时根因。首次 Chrome 145 共用端口时收到 16 份而非 15 份 ClientHello；改用同证书、独立端口，保留严格数量断言，并逐条核对成功握手与服务端采样。原始失败与复测日志分别保留。
+
+### C4 补充：套件限制诊断与顺序验证（已完成）
+
+Rust 的同一份规则生成 `tls12_restrictions` 和配置错误，按 BoringSSL 名称报告全部未满足条件。保持原有许可范围和可选套件别名映射。当前构建 29 项中可选 6 项，其余 23 项逐一验证配置失败及字段下标；其中 18 项不满足 AEAD、14 项不满足 ECDHE、5 项不满足证书认证要求，原因有重叠。
+
+复用 `build/runtime-ninja` 增量构建。Rust 37 项、原生 3 组、SDK 2 组、Python 3.15 / 3.15t 各 37 项、Clippy、Ruff 和 PyO3 审计通过。每种 Python 模式完成 3 个文档示例、6 个 IANA 别名和 TLS 回环验证。另测 6 个套件全部按 Browser 顺序发送、Profile 反向覆盖、新 Profile 再继承，共 6 次真实 TLS 1.2 握手；服务端在两种顺序下均协商同一套件。证据：`build/tls-policy/`，wheel SHA-256 `97c89ebdeb81ff07acd16897bd14e184f0311c87a76125513e0e6e67ceb448f4`。

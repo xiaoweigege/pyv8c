@@ -35,18 +35,22 @@ Rust 在创建 Browser 或 Profile 时读取、校验并冻结配置。先选最
 | 省略字段、空对象、`transport=None` | 继承。嵌套对象按字段合并，例如单独设置 `tls.max_version` 不会清除 `tls.min_version`。 |
 | `"tls_profile": None` | 取消预设，保留显式的 `tls` 字段。 |
 | 可选标量为 `None` | 恢复后端默认，例如 `proxy` 恢复直连、`tls.ca_pem` 恢复内置受信根。 |
-| 列表为 `[]` | 清除该列表的继承值和预设值，恢复后端默认。非空列表整份替换，不追加。 |
+| 普通列表为 `[]` | 清除该列表的继承值和预设值，恢复后端默认。非空列表整份替换，不追加。 |
+| `tls.alpn_protocols`、`tls.trust_anchors` | `[]` 分别表示不发送 ALPN、发送空的信任锚 ID 列表；快照保留这两种空列表。用 `None` 恢复后端默认。 |
+| `tls.cipher_suites` | `tls12` 和 `tls13` 独立覆盖，保留列表顺序。TLS 1.2 的 IANA 名称会规范成 BoringSSL 名称。 |
 | `False` | 明确关闭对应布尔选项。 |
 
-JSON 文件中的 `null` 和 `false` 分别对应 Python 的 `None` 和 `False`。字符串参数表示**文件路径**，不能直接传 JSON 文本。对象和列表不接受 `null`。文件在创建时读取一次，后续修改不会影响已创建的实例。
+JSON 文件中的 `null` 和 `false` 分别对应 Python 的 `None` 和 `False`。对象和普通列表不接受 `null`。给 `transport` 传字符串时必须是**文件路径**，不能直接传 JSON 文本。文件在创建时读取一次，后续修改不会影响已创建的实例。
 
 `browser.transport` 和 `profile.transport` 返回有效设置的副本。恢复默认的字段会省略，快照不区分预设值与显式值。需要继承时直接调用 `browser.new_profile()`，不要把快照重新传入。`browser.transport_capabilities` 列出当前安装包允许的字段和可选值。`extension_order` 只列出可排序的名称；可用的证书压缩算法要读 `certificate_compression`，不要根据扩展名称推断功能已经启用。
+
+选择密码套件时读 `browser.transport_capabilities["cipher_suites"]`。同一份能力表中的 `backend_cipher_suites` 列出后端识别范围，`tls12_restrictions` 按套件名给出受限原因。`tls.trust_anchors` 仅声明 ID，验证证书使用 `ca_pem` 指定的根库或内置根库。外部预设可用 `trust_anchors_scope` 声明 ID 是否跟随根库。详见[配置示例和覆盖规则](NETWORK-TLS-PRESETS.md#选择套件和信任锚)。
 
 未知字段、JSON 重复键、类型错误、重复列表项或冲突的协议设置会在创建时抛出 `pyv8c.NativeError`，错误信息包含相应字段路径。创建失败不会改变已有 Profile 的设置。通过配置校验不保证对端支持该策略，证书或协商错误在实际请求时报告。
 
 ## 共享范围
 
-同一 Profile 下，页面导航、子资源、Worker、Fetch、XHR、CORS 预检和 `page.request()` 共用网络会话。首次实际联网才创建 wreq Client 和连接池。不同 Profile 即使配置相同，也不共享连接池或 Cookie。要更改策略，请新建 Profile。
+同一 Profile 下，页面导航、子资源、Worker、Fetch、XHR、CORS 预检和 `page.request()` 共用网络会话。首次实际联网才创建 wreq Client 和连接池。不同 Profile 即使配置相同，也不共享连接池、TLS 会话缓存或 Cookie。要更改策略，请新建 Profile。
 
 请求头由环境和请求本身决定。Rust 会话负责逐跳重定向、Cookie、取消和截止时间；`page.request()` 是宿主请求，不套用脚本的 CORS 规则。只有显式注册的 `loader` 或 `interceptor` 才会进入 Python。
 
