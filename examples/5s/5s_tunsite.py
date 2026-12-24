@@ -27,6 +27,10 @@ from pyv8c.async_api import Browser
 from pyv8c.foundation.host_errors import HostStateError, RealmBusyError
 
 URL = 'https://www.nodeseek.com/signIn.html'
+
+# URL = 'https://getmeld.ai/contact'
+# URL = 'https://www.yummyyum.co.uk/contact/'
+
 DEFAULT_PROXY = 'http://127.0.0.1:7890'
 DEFAULT_PROXY = 'http://127.0.0.1:9000'
 CHECKBOX = 'input[type="checkbox"]'
@@ -48,7 +52,10 @@ def unverified_tls():
 
 
 SITE_KEY_PATTERN = re.compile(r'''["'`](0x4[A-Za-z0-9_-]{20,})["'`]''')
-KNOWN_SITE_KEYS = {'www.nodeseek.com': '0x4AAAAAAAaNy7leGjewpVyR'}
+KNOWN_SITE_KEYS = {
+    'www.nodeseek.com': '0x4AAAAAAAaNy7leGjewpVyR',
+    'getmeld.ai': '0x4AAAAAACzhqAvY9yWnxRlx',
+}
 _TURNSTILE_PAGE = '''<!doctype html><html><head><title>Turnstile</title></head><body>
 <form id="login"><div id="turnstile"></div></form>
 <script>
@@ -99,6 +106,7 @@ async def find_site_key(page, url):
                 if response.status == 200:
                     keys.update(SITE_KEY_PATTERN.findall(response.text))
                 if keys:
+                    # print('找到 keys')
                     break
     if len(keys) != 1:
         raise RuntimeError('无法从当前页面识别唯一的 Turnstile site key')

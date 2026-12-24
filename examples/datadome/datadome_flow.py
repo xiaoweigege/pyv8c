@@ -28,13 +28,13 @@ from pyv8c.async_api import Browser
 from pyv8c.foundation import profile_path
 from pyv8c.network.curl_cffi import CurlCffiTransport
 
-URL = 'https://www.canlii.org/'
+# URL = 'https://www.canlii.org/'
 # URL = 'https://www.neimanmarcus.com/'
 # URL = 'https://www.cma-cgm.com/'
 # URL = 'https://www.liberation.fr/'
 # URL = 'https://www.hermes.com/us/en/product/sursoie-to-go-pouch-H087533CCAB/'
 # URL = 'https://www.seloger.com/' # ip 封禁有
-# URL = 'https://www.ubaldi.com/accueil/' # 有 captcha, 没通过
+# URL = 'https://www.ubaldi.com/accueil/' # 有 captcha, 没通过 风控好像挺高的, 一旦环境没有通过,后面好像通过挺难的.
 # URL = 'https://www.shutterstock.com/zh/?dd_referrer='
 # URL = 'https://www.yelp.com/?dd_referrer='
 # URL = 'https://www.hellyhansen.com/'
