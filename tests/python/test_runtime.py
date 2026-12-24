@@ -12,6 +12,7 @@ from pyv8c.async_api import Browser as AsyncBrowser
 from src.tests import wheel
 
 test_isolation = wheel.check_sync
+test_evaluate_contracts = wheel.check_evaluate_contracts
 test_overrides = wheel.check_override_contracts
 test_close_races = wheel.check_close
 test_callbacks = wheel.check_callbacks
@@ -167,7 +168,11 @@ def test_tls_profile_catalog_is_loaded_per_browser(tmp_path):
         with pytest.raises(NativeError, match="unsupported transport.tls_profile"):
             custom.new_profile(transport={"tls_profile": "chrome154"})
     with Browser() as default:
-        assert set(default.transport_capabilities["tls_profiles"]) == {"chrome145", "chrome154"}
+        assert set(default.transport_capabilities["tls_profiles"]) == {
+            "chrome145",
+            "chrome154",
+            "chrome159",
+        }
 
     profiles.write_text(profiles.read_text().replace(iana, "UNKNOWN"), encoding="utf-8")
     with pytest.raises(NativeError, match=r"local_test.*cipher_suites.tls12\[0\].*UNKNOWN"):

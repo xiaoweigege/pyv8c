@@ -38,7 +38,13 @@ flowchart LR
 
 普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
 
-宿主[操作票据](../src/rust/host-client/src/operation.rs)只发布一次不可变结果。各等待者拥有独立的等待期限，在锁外借用同一份响应。[PyO3](../src/rust/pyv8c/src/operation.rs)直接构造 Python 值，SDK 直接编码为调用方持有的回复；两条路径都不向外传递 Rust 借用。
+宿主[操作票据](../src/rust/host-client/src/operation.rs)只发布一次结果。异步提交的各等待者拥有独立的等待期限，在锁外借用同一份不可变响应；私有同步调用通过单消费者完成通道移动交付字符串，省去订阅表和结果 clone。两者共用同一 owner 队列、操作身份、取消、超时和关闭路径。[PyO3](../src/rust/pyv8c/src/operation.rs)直接构造 Python 值，SDK 直接编码为调用方持有的回复；两条路径都不向外传递 Rust 借用。
+
+## 脚本执行与结果
+
+宿主 evaluate 的已编译脚本由 C++ 引擎适配层按 Realm 保存，Rust 继续负责操作调度、绝对期限和生命周期。缓存键为精确源码与 filename；当前只编译普通 classic script，无其他可变编译选项。缓存最多 64 项、256 KiB 源码与文件名，单项超过 64 KiB 不保留。命中后把 UnboundScript 重新绑定到当前 Context，重新建立顶层函数并执行声明、副作用和微任务检查点。缓存不保存执行结果、运行时异常或跨 Realm 活句柄；退役 Realm 前释放全部 persistent。未来增加行列偏移或编译模式时，必须同步扩展缓存键或绕过缓存。
+
+V8 将结果按替换孤立代理的规则直接写入 C++ UTF-8 字符串，嵌入 NUL 使用长度表示。Rust 在复制前验证 UTF-8，违反内部协议则报告失败，不能在 ABI 回调中抛出异常或静默修复字节。数学内核、V8 版本、Memory Saver 和微任务语义不因这条优化路径改变。
 
 ## 内部状态与资源边界
 

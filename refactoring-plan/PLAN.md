@@ -69,3 +69,24 @@ Rust 直接从锁定的 BoringSSL 清单生成 `cipher_suites`，不再生成限
 ### Chrome 145 预设修正
 
 将 Chrome 145 实测的 6 项 CBC / 静态 RSA 套件加入 `chrome145` 预设，使其 TLS 1.2 列表与 Chrome 145 的 12 项 ClientHello 套件一致。两种主机名的归一化字段差异均为空，Chrome 与 pyv8c 各 5 轮会话恢复均通过。证据：`build/tls-compare/chrome145-after.json`。重新构建 wheel 后，Python 3.15 / 3.15t 各 37 项、Rust workspace、SDK 和 TLS 套件回环验证通过。
+
+## evaluate 性能 P0–P3
+
+依据 build/bench-eval-path/REPORT.md 的分段诊断。本批不调整执行语义、V8/网络依赖或原生 ABI；C++ 改动仅用于 V8 字符串编码与已编译 Script 句柄的缓存，缓存属于 Realm，由 owner 访问，随 Realm 释放，不能跨 Context 共用。
+
+| 项目 | 实施与验收 | 状态 |
+|---|---|---|
+| P0 | Rust 接收端受检 UTF-8；V8 直接编码为 C++ 结果缓冲；校验 ASCII/中文/emoji/NUL/孤立代理及大字符串 | 完成 |
+| P1 | Realm 专属、有条数和源码字节上限的 LRU UnboundScript 缓存；验证副作用、重声明、异常文件名、跨 Realm、导航与关闭 | 完成 |
+| P2 | 同步操作单消费者移动交付，保留异步 Slot 的多等待者与通知；使用原 owner 队列、票据、deadline、取消和关闭路径 | 完成 |
+| P3 | 扩大整数/浮点/数组/JSON/正则负载，串行 Chrome 145/154 对照；单列数学内核版本差异，不替换内建或改变 V8 版本 | 完成 |
+
+复用 build/runtime-ninja 增量构建，双 Python ABI 全量及原生回归。性能使用同一机器、独立子进程、前后交替，每进程预热后五轮，保留均值/P95/P99、CPU、内存及所有原始轮次。优化前安装包冻结于 build/eval-p0-p3/before-site。
+
+### P0–P3 验收结果
+
+已完成，详见 [性能与验证报告](EVALUATE-PERFORMANCE.md)。Rust 37 项、原生 3 组、SDK 2 组、两种 Python 各 38 项通过；同一 wheel 和扩展通过 PyO3 审计。Chrome145/154、本地 basic/deep 场景及两 ABI 的 16 组主机对照通过。关闭/取消回归至少五轮，编码、文件名、声明、副作用、导航与 Realm 隔离均验证。
+
+在同机前后交替的正式 wheel 测试中，64 KiB ASCII 返回延迟降低 36%（3.15）/45%（3.15t），1 MiB 降低 39%/51%。短调用整体无稳定大幅改善，3.15 的 navigator P99 存在回退；并发 JSON 吞吐未提升。单独比较缓存时，重复 32 KiB 源码约降低 20%，一次性源码有约 1 µs 开销。直接复用 bound Script 的早期方案在 let 重声明回归失败，正式实现使用每次重新绑定的 UnboundScript，未保留该不安全路径，也未宣称原型 IIFE 的数倍收益。
+
+P3 验证了整数、数组、JSON、正则与数学负载，保留当前 V8 行为。大输入、NaN、Infinity 和有符号零与 Chrome154 对照一致；三角函数仍主要受当前引擎内核影响。没有更换数学内建、删除检查点或增加忙等。原始数据、优化前包、隔离单项实验及验证日志在 build/eval-p0-p3；本轮未提交 Git。

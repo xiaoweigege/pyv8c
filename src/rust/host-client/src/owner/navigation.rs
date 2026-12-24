@@ -1,6 +1,6 @@
 //! A navigation keeps the same operation ticket and absolute deadline across
 //! HTTP, engine commit, parser tasks, load barriers and the final callbacks.
-use super::{Error, Job, Message, Operation, OperationId, Owner, Reply, State, Work};
+use super::{Error, Job, Operation, OperationId, Owner, Reply, State, Work};
 use crate::engine::Session;
 use pyv8c_core::{Cancel, Document};
 use std::{sync::Arc, time::Instant};
@@ -54,7 +54,7 @@ impl Owner {
         state.navigation = Some((id, cancel.clone()));
         drop(state);
         if let Some(old) = old {
-            old.slot.complete(Err(Error::Closed));
+            old.complete(Err(Error::Closed));
         }
         // Network completion only enqueues a commit. All calls to the engine
         // and their completion notifications remain on the owning thread.
@@ -77,11 +77,7 @@ impl Owner {
                         work: Work::Commit(Box::new(document), token, started),
                         deadline: Some(deadline),
                     };
-                    if state
-                        .pending
-                        .as_ref()
-                        .is_some_and(|send| send.send(Message::Job(job)).is_ok())
-                    {
+                    if state.send_job(job) {
                         return;
                     }
                     Error::Closed

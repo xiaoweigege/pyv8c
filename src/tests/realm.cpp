@@ -41,6 +41,28 @@ int main(int argc, char** argv) {
     if (first.Evaluate("throw new TypeError('failed')").status != pyv8c::Result::Exception)
       throw std::runtime_error("Expected exception");
     Expect(first, "count", "2");
+    // Reusing compiled code must still instantiate declarations, run side
+    // effects and finish each top-level microtask checkpoint.
+    for (int i = 0; i < 4; ++i) {
+      Expect(first, "window.count++; Promise.resolve().then(() => count++); count",
+             std::to_string(3 + i * 2));
+    }
+    Expect(second, "typeof count", "undefined");
+    Expect(first, "let cachedLexical = 1; cachedLexical", "1");
+    if (first.Evaluate("let cachedLexical = 1; cachedLexical").status != pyv8c::Result::Exception)
+      throw std::runtime_error("Cached script bypassed lexical redeclaration");
+    for (const auto* filename : {"first.js", "second.js", "first.js"}) {
+      const auto result = first.Evaluate(
+          "try { throw new Error('location'); } catch (e) { e.stack; }", filename);
+      if (result.status != pyv8c::Result::Ok || result.text.find(filename) == std::string::npos)
+        throw std::runtime_error("Cached script lost its origin");
+    }
+    Expect(first, "'a\\0b'", std::string("a\0b", 3));
+    Expect(first, "'\\ud800'", "\xef\xbf\xbd");
+    Expect(first, "'\\u6c49\\ud83d\\ude00'", "\xe6\xb1\x89\xf0\x9f\x98\x80");
+    Expect(first, "'x'.repeat(1048576)", std::string(1048576, 'x'));
+    for (int i = 0; i < 80; ++i) Expect(first, std::to_string(i), std::to_string(i));
+    Expect(first, "count", "10");
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

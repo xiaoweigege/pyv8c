@@ -1,7 +1,7 @@
 #include "runtime/realm.h"
+#include "runtime/scripts.h"
 
 #include <libplatform/libplatform.h>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -60,6 +60,7 @@ Realm::Realm(Agent& agent, const Installer& install) : agent_(agent) {
   id_ = id;
   retire_ = retire;
   context_.Reset(vm, context);
+  scripts_ = std::make_unique<ScriptCache>();
 }
 
 Realm::~Realm() {
@@ -67,6 +68,7 @@ Realm::~Realm() {
   v8::Isolate::Scope entered(vm);
   v8::HandleScope handles(vm);
   const auto ctx = context();
+  scripts_.reset();
   if (retire_) retire_(ctx);
   ctx->DetachGlobal();
   context_.Reset();
@@ -88,47 +90,11 @@ Result Realm::Run(std::string_view source, std::string_view filename, bool strin
   const bool top_level = !vm->InContext();
   v8::Context::Scope scope(ctx);
   v8::TryCatch catcher(vm);
-  auto result = RunScript(ctx, source, filename, stringify);
+  auto result = RunScript(ctx, source, filename, stringify, stringify ? scripts_.get() : nullptr);
   if (result.status == Result::Terminated) return result;
   if (top_level) agent_.queue()->PerformCheckpoint(vm);
   if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
   return result;
 }
 
-Result RunScript(v8::Local<v8::Context> ctx, std::string_view source, std::string_view filename, bool stringify) {
-  auto* vm = v8::Isolate::GetCurrent();
-  v8::TryCatch catcher(vm);
-  if (source.size() > v8::String::kMaxLength) return {Result::Exception, "Source exceeds V8 string limit"};
-  std::optional<v8::ScriptOrigin> origin;
-  if (!filename.empty()) {
-    if (filename.size() > v8::String::kMaxLength)
-      return {Result::Exception, "Filename exceeds V8 string limit"};
-    v8::Local<v8::String> name;
-    if (!v8::String::NewFromUtf8(vm, filename.data(), v8::NewStringType::kNormal,
-                                 static_cast<int>(filename.size())).ToLocal(&name)) {
-      if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
-      return {Result::Exception, "Invalid script filename"};
-    }
-    origin.emplace(name);
-  }
-  v8::Local<v8::String> text;
-  v8::Local<v8::Script> script;
-  v8::Local<v8::Value> value;
-  const bool ok = v8::String::NewFromUtf8(vm, source.empty() ? "" : source.data(), v8::NewStringType::kNormal,
-                                          static_cast<int>(source.size()))
-                      .ToLocal(&text) &&
-                  v8::Script::Compile(ctx, text, origin ? &*origin : nullptr).ToLocal(&script) &&
-                  script->Run(ctx).ToLocal(&value) &&
-                  (!stringify || value->ToString(ctx).ToLocal(&text));
-  if (catcher.HasTerminated() || vm->IsExecutionTerminating()) return {Result::Terminated, {}};
-  if (!ok) {
-    const auto message = catcher.Message();
-    text = message.IsEmpty() ? v8::String::NewFromUtf8Literal(vm, "JavaScript exception") : message->Get();
-    catcher.Reset();
-  }
-  if (ok && !stringify) return {Result::Ok, {}};
-  v8::String::Utf8Value utf8(vm, text);
-  if (!*utf8) throw std::bad_alloc();
-  return {ok ? Result::Ok : Result::Exception, std::string(*utf8, utf8.length())};
-}
 }  // namespace pyv8c

@@ -87,11 +87,15 @@ unsafe extern "C" {
     fn nr_engine_cancel_load(page: *mut c_void);
 }
 
-pub(crate) unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size: usize) {
+unsafe extern "C" fn collect(data: *mut c_void, text: *const u8, size: usize) {
     if size != 0 {
         let bytes = unsafe { std::slice::from_raw_parts(text, size) };
-        let output = unsafe { &mut *data.cast::<String>() };
-        *output = String::from_utf8_lossy(bytes).into_owned();
+        let output = unsafe { &mut *data.cast::<Result<String, std::str::Utf8Error>>() };
+        // The engine replaces lone UTF-16 surrogates before emitting UTF-8.
+        // Reject a broken ABI contract rather than silently rewriting bytes.
+        if output.is_ok() {
+            *output = std::str::from_utf8(bytes).map(str::to_owned);
+        }
     }
 }
 
@@ -260,7 +264,7 @@ impl Session {
         let entries: Vec<_> = overrides.iter().map(Override::entry).collect();
         let log_sink: Option<LogSink> = logs.as_ref().map(|_| publish_warning as LogSink);
         let mut out = std::ptr::null_mut();
-        let mut text = String::new();
+        let mut text: Result<String, std::str::Utf8Error> = Ok(String::new());
         let status = unsafe {
             nr_engine_create(
                 idl.as_ptr(),
@@ -284,6 +288,12 @@ impl Session {
                     .map_or(std::ptr::null(), |p| p.ptr.as_ptr().cast_const()),
             )
         };
+        let text = text.map_err(|error| {
+            if !out.is_null() {
+                unsafe { nr_engine_destroy(out) };
+            }
+            format!("Invalid engine UTF-8: {error}")
+        })?;
         if status != 0 {
             return Err(format!("Realm creation failed ({status}): {text}"));
         }
@@ -423,13 +433,16 @@ impl Session {
         })
     }
     fn invoke(&self, run: impl FnOnce(*mut c_void, Sink, *mut c_void) -> i32) -> (i32, String) {
-        let mut text = String::new();
+        let mut text: Result<String, std::str::Utf8Error> = Ok(String::new());
         let status = run(
             self.ptr.as_ptr(),
             collect,
             std::ptr::from_mut(&mut text).cast(),
         );
-        (status, text)
+        match text {
+            Ok(text) => (status, text),
+            Err(error) => (255, format!("Invalid engine UTF-8: {error}")),
+        }
     }
     fn call(
         &self,

@@ -87,7 +87,7 @@ pub(super) fn run(
                         .map_err(Error::Failed)?;
                     let old = shared.lock().unwrap().cancel_navigation();
                     if let Some(old) = old {
-                        old.slot.complete(Err(Error::Closed));
+                        old.complete(Err(Error::Closed));
                     }
                     let generation = State::committed(shared, None);
                     Ok(generation.to_string())
@@ -117,20 +117,16 @@ pub(super) fn run(
         let Ok(result) = outcome else {
             State::stop(shared);
             if let Some(waiting) = waiting {
-                waiting
-                    .slot
-                    .complete(Err(Error::Failed("Page owner panicked".to_owned())));
+                waiting.complete(Err(Error::Failed("Page owner panicked".to_owned())));
             }
             break;
         };
         if let Some(waiting) = waiting {
-            waiting
-                .slot
-                .complete(if job.deadline.is_some_and(|end| end <= Instant::now()) {
-                    Err(Error::Timeout)
-                } else {
-                    result
-                });
+            waiting.complete(if job.deadline.is_some_and(|end| end <= Instant::now()) {
+                Err(Error::Timeout)
+            } else {
+                result
+            });
         }
     }
 }

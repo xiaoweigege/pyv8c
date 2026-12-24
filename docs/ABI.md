@@ -53,3 +53,9 @@ Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等
 4. 更新本文件和调用方文档，并记录兼容性策略。当前原则是不保留未明确批准的旧 ABI fallback。
 
 内部 ABI 不是 Python 公共 API。用户不应构造 Runtime 指针、手动调用 nr_* 或保留跨调用的借用指针。
+
+## Engine 文本返回约定
+
+Engine Sink 只在同步回调期间借出有效 UTF-8，字节由引擎持有，不跨 DLL 转移分配器所有权。结果中嵌入的 NUL 由长度保留；JS 孤立 UTF-16 代理由 V8 编码为 U+FFFD。Rust 接收端使用受检验证后复制，非法 UTF-8 报内部协议失败，不在 C ABI 回调中 unwind。C++ 直接将编码结果写入所属 DLL 的 std::string，调用方完成复制后才释放。
+
+同步 owner 调用的单消费者完成通道仅在 Rust Host 内部传递 String 所有权，不改变 Engine C ABI。异步 Operation 仍保存不可变 Slot，多等待者可重复读取；超时或关闭通过相同票据移除待交付者，迟到结果只释放。

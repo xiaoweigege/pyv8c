@@ -6,6 +6,7 @@
 #include <string_view>
 
 namespace pyv8c {
+class ScriptCache;
 class Engine final {
  public:
   explicit Engine(std::shared_ptr<v8::Platform> platform);
@@ -44,7 +45,8 @@ struct Result {
 
 // Compile and run in the current Context. The entry boundary owns the
 // checkpoint; nested invocations must leave the outer JS stack intact.
-Result RunScript(v8::Local<v8::Context>, std::string_view source, std::string_view filename, bool stringify);
+Result RunScript(v8::Local<v8::Context>, std::string_view source, std::string_view filename,
+                 bool stringify, ScriptCache* cache = nullptr);
 
 class Realm final {
  public:
@@ -68,6 +70,7 @@ class Realm final {
   Result Run(std::string_view source, std::string_view filename, bool stringify);
   Agent& agent_;
   v8::Global<v8::Context> context_;
+  std::unique_ptr<ScriptCache> scripts_;
   std::uint32_t id_;
   decltype(Installation::retire) retire_;
 };

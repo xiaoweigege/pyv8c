@@ -109,6 +109,88 @@ def check_sync():
             raise AssertionError("NUL source must be rejected before V8 execution")
 
 
+def check_evaluate_contracts():
+    with Browser() as browser:
+        page, other = browser.new_page(), browser.new_page()
+        source = "globalThis.effects = (globalThis.effects || 0) + 1; Promise.resolve().then(() => effects++); effects"
+        for i in range(4):
+            assert page.evaluate(source) == str(1 + i * 2)
+        assert page.evaluate("effects") == "8"
+        assert other.evaluate("typeof effects") == "undefined"
+        lexical = "let cachedLexical = 42; cachedLexical"
+        assert page.evaluate(lexical) == "42"
+        try:
+            page.evaluate(lexical)
+        except NativeError as error:
+            assert "already been declared" in str(error), error
+        else:
+            raise AssertionError("Script reuse skipped lexical instantiation")
+        assert other.evaluate(lexical) == "42"
+        for name in ("first.js", "second.js", "first.js"):
+            stack = page.evaluate(
+                "try { throw new Error('origin'); } catch (e) { e.stack; }", filename=name
+            )
+            assert name in stack, stack
+        for _ in range(2):
+            assert page.evaluate(r"'a\0b'") == "a\0b"
+            assert page.evaluate(r"'\ud800'") == "\ufffd"
+            assert page.evaluate(r"'\u6c49\ud83d\ude00'") == "\u6c49\U0001f600"
+            assert page.evaluate("'x'.repeat(1048576)") == "x" * 1048576
+        # Exercise entry eviction and one-shot sources above the source limit.
+        for i in range(80):
+            assert page.evaluate(f"{i};/*{'x' * 4000}*/") == str(i)
+        assert page.evaluate("1;/*" + "x" * 70000 + "*/") == "1"
+        assert page.evaluate("effects") == "8"
+        page.replace_document()
+        assert page.evaluate(lexical) == "42"
+        assert page.evaluate("typeof effects") == "undefined"
+
+    # A queued synchronous timeout must not terminate another active ticket.
+    # Closing then wakes the synchronous caller before a late callback returns.
+    with Browser() as browser, ThreadPoolExecutor(max_workers=3) as pool:
+        for _ in range(5):
+            profile = browser.new_profile()
+            entered, release = threading.Event(), threading.Event()
+
+            @profile.web_api_overrides.method("Document", "hasFocus")
+            def focus():
+                entered.set()
+                assert release.wait(5)
+                return True
+
+            page = profile.new_page()
+            active = pool.submit(page.evaluate, "document.hasFocus()", timeout=None)
+            closing = None
+            try:
+                assert entered.wait(3)
+                expired = pool.submit(page.evaluate, "globalThis.lateRan = true", timeout=0.02)
+                try:
+                    expired.result(timeout=2)
+                except TimeoutError:
+                    assert expired.done(), "Caller remained blocked after its budget"
+                else:
+                    raise AssertionError("Queued script ignored its deadline")
+                release.set()
+                assert active.result(timeout=3) == "true"
+                assert page.evaluate("typeof lateRan") == "undefined"
+                entered.clear()
+                release.clear()
+                active = pool.submit(page.evaluate, "document.hasFocus()", timeout=None)
+                assert entered.wait(3)
+                closing = pool.submit(page.close)
+                try:
+                    active.result(timeout=3)
+                except NativeError:
+                    pass
+                else:
+                    raise AssertionError("Close reported success for interrupted evaluation")
+            finally:
+                release.set()
+                if closing is not None:
+                    closing.result(timeout=4)
+            profile.close()
+
+
 def check_override_contracts():
     with Browser() as browser:
         profile = browser.new_profile()
@@ -1055,6 +1137,7 @@ if __name__ == "__main__":
         assert sys._is_gil_enabled() == (sys.argv[1] == "315")
         assert hasattr(_pyv8c, "Network") == (sys.argv[2] == "navigation")
     check_sync()
+    check_evaluate_contracts()
     check_override_contracts()
     check_close()
     check_data_objects()

@@ -92,8 +92,26 @@ enum Work {
     Replace,
 }
 struct Waiting {
-    slot: Arc<Slot<String>>,
+    reply: ReplyTarget,
     _watch: Option<Watch>,
+}
+enum ReplyTarget {
+    Shared(Arc<Slot<String>>),
+    // Private synchronous calls have exactly one consumer. Moving the result
+    // avoids cloning a possibly large String and allocating subscriber state.
+    Exclusive(mpsc::SyncSender<Reply>),
+}
+impl Waiting {
+    fn complete(self, result: Reply) {
+        match self.reply {
+            ReplyTarget::Shared(slot) => slot.complete(result),
+            ReplyTarget::Exclusive(sender) => {
+                // This Waiting is consumed once, so the one-entry channel can
+                // never be full. A timed-out caller may already have left.
+                let _ = sender.send(result);
+            }
+        }
+    }
 }
 #[cfg(feature = "navigation")]
 struct RequestTicket {
@@ -145,6 +163,11 @@ pub(crate) struct State {
     workers: HashMap<u64, WorkerOwner>,
 }
 impl State {
+    fn send_job(&self, job: Job) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|send| send.send(Message::Job(job)).is_ok())
+    }
     fn channel() -> (Shared, mpsc::Receiver<Message>, Wake) {
         let (sender, receive) = mpsc::channel();
         let pending = Arc::new(sender);
@@ -244,7 +267,7 @@ impl State {
         let waiting = state.jobs.remove(&load.id);
         drop(state);
         if let Some(waiting) = waiting {
-            waiting.slot.complete(if Instant::now() >= load.deadline {
+            waiting.complete(if Instant::now() >= load.deadline {
                 Err(Error::Timeout)
             } else {
                 Ok(load.url)
@@ -270,14 +293,14 @@ impl State {
             let pending = state.cancel_navigation();
             drop(state);
             if let Some(waiting) = pending {
-                waiting.slot.complete(Err(error));
+                waiting.complete(Err(error));
             }
             return;
         }
         if let Some(pending) = state.jobs.remove(&id) {
             state.interrupt(id);
             drop(state);
-            pending.slot.complete(Err(error));
+            pending.complete(Err(error));
         }
     }
     fn stop(shared: &Shared) {
@@ -309,7 +332,7 @@ impl State {
             resource.cancel();
         }
         for waiting in jobs.into_values() {
-            waiting.slot.complete(Err(Error::Closed));
+            waiting.complete(Err(Error::Closed));
         }
     }
 }
@@ -492,12 +515,34 @@ impl Owner {
         })
     }
     fn call(&self, work: Work, deadline: Option<Instant>) -> Reply {
-        let operation = self.enqueue(work, deadline, false)?;
-        let result = operation
-            .result_ref(deadline.map(|end| end.saturating_duration_since(Instant::now())))
-            .cloned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut state = self.state.lock().unwrap();
+        let id = state.ticket()?;
+        state.jobs.insert(
+            id,
+            Waiting {
+                reply: ReplyTarget::Exclusive(sender),
+                _watch: None,
+            },
+        );
+        let sent = state.send_job(Job { id, work, deadline });
+        drop(state);
+        if !sent {
+            State::abort(&self.state, id, Error::Closed);
+            return Err(Error::Closed);
+        }
+        let result = match deadline {
+            Some(end) => receiver
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                    mpsc::RecvTimeoutError::Disconnected => Error::Closed,
+                }),
+            None => receiver.recv().map_err(|_| Error::Closed),
+        }
+        .and_then(|result| result);
         if matches!(result, Err(Error::Timeout)) {
-            operation.abort(Error::Timeout);
+            State::abort(&self.state, id, Error::Timeout);
         }
         result
     }
@@ -514,10 +559,7 @@ impl Owner {
             work,
             deadline,
         };
-        let sent = state
-            .pending
-            .as_ref()
-            .is_some_and(|send| send.send(Message::Job(job)).is_ok());
+        let sent = state.send_job(job);
         drop(state);
         if !sent {
             op.cancel();
@@ -538,7 +580,7 @@ impl Owner {
         state.jobs.insert(
             id,
             Waiting {
-                slot: slot.clone(),
+                reply: ReplyTarget::Shared(slot.clone()),
                 _watch: timer,
             },
         );
