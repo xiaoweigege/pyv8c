@@ -128,7 +128,7 @@ def test_tls_profile_catalog_is_loaded_per_browser(tmp_path):
                         "tls": {
                             "grease": False,
                             "curves": ["P-256"],
-                            "cipher_suites": {"tls12": [iana]},
+                            "cipher_suites": {"tls12": [iana, "AES128-SHA"]},
                             "trust_anchors": ["aa", "0011"],
                         },
                     }
@@ -142,24 +142,16 @@ def test_tls_profile_catalog_is_loaded_per_browser(tmp_path):
         caps = custom.transport_capabilities
         assert caps["tls12_iana_names"][iana] == canonical
         allowed = set(caps["cipher_suites"]["tls12"])
-        backend = set(caps["backend_cipher_suites"]["tls12"])
-        assert canonical in allowed and allowed < backend
-        restricted = caps["tls12_restrictions"]
-        assert restricted.keys() == backend - allowed
-        for name, reasons in restricted.items():
-            assert reasons and set(reasons) <= {
-                "requires_aead",
-                "requires_ecdhe",
-                "requires_rsa_or_ecdsa_auth",
-            }
-            with pytest.raises(NativeError, match="blocked by TLS policy") as error:
-                custom.new_profile(transport={"tls": {"cipher_suites": {"tls12": [iana, name]}}})
-            assert "cipher_suites.tls12[1]" in str(error.value)
-            assert f"{name} ({', '.join(reasons)})" in str(error.value)
+        assert canonical in allowed and "AES128-SHA" in allowed
+        for name in caps["cipher_suites"]["tls12"]:
+            selected_suite = custom.new_profile(
+                transport={"tls": {"cipher_suites": {"tls12": [name]}}}
+            )
+            assert selected_suite.transport["tls"]["cipher_suites"]["tls12"] == [name]
         selected = {"tls_profile": "local_test"}
         snapshot = custom.new_profile(transport=selected).transport["tls"]
         assert snapshot["curves"] == ["P-256"]
-        assert snapshot["cipher_suites"]["tls12"] == [canonical]
+        assert snapshot["cipher_suites"]["tls12"] == [canonical, "AES128-SHA"]
         assert snapshot["trust_anchors"] == ["aa", "0011"]
         order = list(reversed(caps["cipher_suites"]["tls12"]))
         override = {**selected, "tls": {"cipher_suites": {"tls12": order}}}

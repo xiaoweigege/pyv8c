@@ -224,17 +224,9 @@ impl TransportConfig {
         use std::collections::BTreeMap;
         let groups = names(GROUPS).collect::<Vec<_>>();
         let mut inventory = Vec::new();
-        let mut allowed = Vec::new();
         let mut aliases = BTreeMap::new();
-        let mut restricted = BTreeMap::new();
         for cipher in capabilities::tls12_ciphers()? {
             inventory.push(cipher.name);
-            let reasons = policy::restrictions(cipher);
-            if !reasons.is_empty() {
-                restricted.insert(cipher.name, reasons);
-                continue;
-            }
-            allowed.push(cipher.name);
             if let Some(iana) = cipher.iana {
                 aliases.insert(iana, cipher.name);
             }
@@ -254,9 +246,7 @@ impl TransportConfig {
                 "psk_skip_session_ticket", "renegotiation", "delegated_credentials", "trust_anchors",
                 "server_padding", "grease_sigalgs", "grease"
             ],
-            "backend_cipher_suites": {"tls12": inventory, "tls13": tls13},
-            "cipher_suites": {"tls12": allowed, "tls13": tls13},
-            "tls12_restrictions": restricted,
+            "cipher_suites": {"tls12": inventory, "tls13": tls13},
             "tls12_iana_names": aliases,
             "curves": groups,
             "key_shares": groups,
@@ -275,12 +265,10 @@ impl TransportConfig {
                 "alps_protocols": "requires TLS 1.3 and a matching ALPN offer",
                 "record_size_limit": "RFC 8449 range is 64..=16385",
                 "trust_anchors": "ordered hex IDs are certificate selection hints, not trusted roots; [] sends an empty list and null omits it",
-                "backend_cipher_suites": "BoringSSL pre-1.3 inventory and wreq TLS 1.3 options; use cipher_suites for permitted selections",
-                "tls12_restrictions": "Unmet requirements for each excluded TLS 1.2 suite, keyed by BoringSSL name",
                 "server_padding": "experimental TLS 1.3 EncryptedExtensions request; peer may ignore it",
                 "sigalgs": "ML-DSA requires TLS 1.3; RSA PKCS#1 handshake signatures require TLS 1.2",
                 "key_shares": "must be an ordered subsequence of curves and require TLS 1.3",
-                "cipher_suites": "TLS 1.2 and TLS 1.3 lists are independent; an empty list restores backend defaults for that version"
+                "cipher_suites": "BoringSSL pre-1.3 inventory and wreq TLS 1.3 options without additional cipher policy; lists are independent and an empty list restores backend defaults for that version; actual offer and negotiation depend on backend and peer"
             }
         }))
     }

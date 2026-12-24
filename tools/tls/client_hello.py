@@ -104,7 +104,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, ssl.SSLError):
+            # Chrome may close the context after observing response headers.
+            pass
 
     def log_message(self, *args):
         pass
@@ -114,12 +118,42 @@ class HelloServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, cert, key, timeout=3):
+    def __init__(self, cert, key, timeout=3, tls12_cipher=None, dh_params=None, tls13_cipher=None):
         self.handshake_timeout = timeout
+        self.handshakes = []
+        self.offers = []
+        self.handshake_lock = threading.Lock()
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert, key)
+        if dh_params is not None:
+            self.context.load_dh_params(dh_params)
+        if tls12_cipher is not None:
+            self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.context.maximum_version = ssl.TLSVersion.TLSv1_2
+            try:
+                self.context.set_ciphers(f"{tls12_cipher}:@SECLEVEL=0")
+                self.server_cipher_supported = True
+            except ssl.SSLError:
+                self.context.set_ciphers("ALL:@SECLEVEL=0")
+                self.server_cipher_supported = False
+        else:
+            self.server_cipher_supported = None
+        if tls13_cipher is not None:
+            self.context.minimum_version = ssl.TLSVersion.TLSv1_3
+            self.context.maximum_version = ssl.TLSVersion.TLSv1_3
+            self.context.set_ciphersuites(tls13_cipher)
+            self.server_cipher_supported = True
+        self.cipher_ids = {c["name"]: c["id"] & 0xFFFF for c in self.context.get_ciphers()}
         self.context.set_alpn_protocols(["http/1.1"])
-        self.context._msg_callback = _capture
+
+        def capture(sock, direction, version, content_type, msg_type, data):
+            had_hello = hasattr(sock, "hello")
+            _capture(sock, direction, version, content_type, msg_type, data)
+            if not had_hello and hasattr(sock, "hello"):
+                with self.handshake_lock:
+                    self.offers.append(sock.hello)
+
+        self.context._msg_callback = capture
         super().__init__(("127.0.0.1", 0), _Handler)
         self.url = f"https://127.0.0.1:{self.server_port}/"
         self.thread = threading.Thread(target=self.serve_forever, args=(0.05,))
@@ -129,8 +163,25 @@ class HelloServer(ThreadingMixIn, HTTPServer):
             request.settimeout(self.handshake_timeout)
             try:
                 stream = self.context.wrap_socket(request, server_side=True)
-            except ConnectionError, ssl.SSLError, TimeoutError:
+            except (ConnectionError, ssl.SSLError, TimeoutError) as error:
+                with self.handshake_lock:
+                    self.handshakes.append(
+                        {
+                            "client_hello": getattr(request, "hello", None),
+                            "error": str(error),
+                            "complete": False,
+                        }
+                    )
                 return  # Includes expected certificate or protocol rejection.
+            with self.handshake_lock:
+                self.handshakes.append(
+                    {
+                        "client_hello": getattr(stream, "hello", None),
+                        "version": stream.version(),
+                        "cipher": stream.cipher()[0],
+                        "complete": True,
+                    }
+                )
             super().process_request_thread(stream, client_address)
 
     def __enter__(self):

@@ -44,9 +44,9 @@ JSON 文件中的 `null` 和 `false` 分别对应 Python 的 `None` 和 `False`�
 
 `browser.transport` 和 `profile.transport` 返回有效设置的副本。恢复默认的字段会省略，快照不区分预设值与显式值。需要继承时直接调用 `browser.new_profile()`，不要把快照重新传入。`browser.transport_capabilities` 列出当前安装包允许的字段和可选值。`extension_order` 只列出可排序的名称；可用的证书压缩算法要读 `certificate_compression`，不要根据扩展名称推断功能已经启用。
 
-选择密码套件时读 `browser.transport_capabilities["cipher_suites"]`。同一份能力表中的 `backend_cipher_suites` 列出后端识别范围，`tls12_restrictions` 按套件名给出受限原因。`tls.trust_anchors` 仅声明 ID，验证证书使用 `ca_pem` 指定的根库或内置根库。外部预设可用 `trust_anchors_scope` 声明 ID 是否跟随根库。详见[配置示例和覆盖规则](NETWORK-TLS-PRESETS.md#选择套件和信任锚)。
+选择密码套件时读 `browser.transport_capabilities["cipher_suites"]`。TLS 1.2 可配置范围与本机 BoringSSL 清单一致，不再应用额外的套件筛选；清单识别、ClientHello 发送和真实服务器协商是不同结果。`tls.trust_anchors` 仅声明 ID，验证证书使用 `ca_pem` 指定的根库或内置根库。外部预设可用 `trust_anchors_scope` 声明 ID 是否跟随根库。详见[配置示例和覆盖规则](NETWORK-TLS-PRESETS.md#选择套件和信任锚)。
 
-未知字段、JSON 重复键、类型错误、重复列表项或冲突的协议设置会在创建时抛出 `pyv8c.NativeError`，错误信息包含相应字段路径。创建失败不会改变已有 Profile 的设置。通过配置校验不保证对端支持该策略，证书或协商错误在实际请求时报告。
+未知字段、JSON 重复键、类型错误、重复列表项或冲突的协议设置会在创建时抛出 `pyv8c.NativeError`，错误信息包含相应字段路径。创建失败不会改变已有 Profile 的设置。通过配置校验不保证对端支持指定套件，证书或协商错误在实际请求时报告。
 
 ## 共享范围
 

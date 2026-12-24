@@ -1,9 +1,6 @@
 //! Public names mapped to options of the pinned wreq backend.
 use anyhow::{Context, Result};
-use btls::{
-    nid::Nid,
-    ssl::{SslContext, SslMethod},
-};
+use btls::ssl::{SslContext, SslMethod};
 use std::sync::LazyLock;
 use wreq::tls::{
     AlpnProtocol, AlpsProtocol, EchGrease, EchGreaseAead, ExtensionType, KeyShare, Tls13Cipher,
@@ -31,12 +28,9 @@ pub(super) const ECH_POLICIES: &[(&str, EchGrease)] = &[
 pub(super) struct Tls12Cipher {
     pub name: &'static str,
     pub iana: Option<&'static str>,
-    pub aead: bool,
-    pub kx: Option<Nid>,
-    pub auth: Option<Nid>,
 }
 
-// Inspect a disposable context only. No connection or client uses this rule.
+// Inspect a disposable context to expose the exact names accepted by the pinned backend.
 fn inventory() -> Result<Vec<Tls12Cipher>> {
     let mut ctx = SslContext::builder(SslMethod::tls())?;
     ctx.set_strict_cipher_list("ALL")?;
@@ -46,9 +40,6 @@ fn inventory() -> Result<Vec<Tls12Cipher>> {
         .map(|c| Tls12Cipher {
             name: c.name(),
             iana: c.standard_name(),
-            aead: c.cipher_is_aead(),
-            kx: c.cipher_kx_nid(),
-            auth: c.cipher_auth_nid(),
         })
         .collect();
     suites.sort_unstable_by_key(|c| c.name);

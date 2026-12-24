@@ -1,28 +1,13 @@
-//! Public policy: only supported AEAD/ECDHE suites, independent of the selected preset.
+//! Validate protocol constraints and normalize names against the pinned backend.
 use super::{
     Settings, TlsVersion,
     capabilities::{
-        ALPN_PROTOCOLS, ALPS_PROTOCOLS, ECH_POLICIES, EXTENSIONS, GROUPS, TLS13_CIPHERS,
-        Tls12Cipher, names, tls12_ciphers,
+        ALPN_PROTOCOLS, ALPS_PROTOCOLS, ECH_POLICIES, EXTENSIONS, GROUPS, TLS13_CIPHERS, names,
+        tls12_ciphers,
     },
 };
 use anyhow::{Context, Result, ensure};
-use btls::nid::Nid;
 use std::collections::HashSet;
-
-pub(super) fn restrictions(cipher: &Tls12Cipher) -> Vec<&'static str> {
-    let mut reasons = Vec::new();
-    if !cipher.aead {
-        reasons.push("requires_aead");
-    }
-    if cipher.kx != Some(Nid::KX_ECDHE) {
-        reasons.push("requires_ecdhe");
-    }
-    if !matches!(cipher.auth, Some(Nid::AUTH_RSA | Nid::AUTH_ECDSA)) {
-        reasons.push("requires_rsa_or_ecdsa_auth");
-    }
-    reasons
-}
 
 fn normalize_tls12(values: &mut [String]) -> Result<()> {
     let mut seen = HashSet::new();
@@ -32,12 +17,6 @@ fn normalize_tls12(values: &mut [String]) -> Result<()> {
             .iter()
             .find(|c| value == c.name || c.iana == Some(value.as_str()))
             .with_context(|| format!("unsupported {field} entry: {value}"))?;
-        let reasons = restrictions(suite);
-        ensure!(
-            reasons.is_empty(),
-            "{field} blocked by TLS policy: {value} ({})",
-            reasons.join(", ")
-        );
         ensure!(seen.insert(suite.name), "duplicate {field} entry: {value}");
         if value != suite.name {
             *value = suite.name.to_owned();

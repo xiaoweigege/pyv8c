@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
 
@@ -89,9 +89,7 @@ class Origin(BaseHTTPRequestHandler):
             self.response(308, b"", Location="/loop")
             return
         if path == "/jar":
-            self.response(
-                302, b"", Location="read", Set_Cookie="session=local; Path=/; HttpOnly"
-            )
+            self.response(302, b"", Location="read", Set_Cookie="session=local; Path=/; HttpOnly")
             return
         if path == "/read":
             self.response(200, self.headers.get("Cookie", "").encode())
@@ -144,17 +142,14 @@ class Origin(BaseHTTPRequestHandler):
         metadata = dict(
             headers=dict((k.lower(), v) for k, v in self.headers.items()),
             connection=self.identity,
-            tls=self.connection.version()
-            if isinstance(self.connection, ssl.SSLSocket)
-            else None,
+            tls=self.connection.version() if isinstance(self.connection, ssl.SSLSocket) else None,
         )
         if path in ("/ws", "/managed", "/peer-close", "/ignore-close", "/break"):
             STATE.record(kind="ws_open", path=path, **metadata)
             accept = base64.b64encode(
                 hashlib.sha1(
                     (
-                        self.headers["Sec-WebSocket-Key"]
-                        + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                        self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
                     ).encode()
                 ).digest()
             ).decode()
@@ -163,9 +158,7 @@ class Origin(BaseHTTPRequestHandler):
             self.send_header("Connection", "Upgrade")
             self.send_header("Sec-WebSocket-Accept", accept)
             self.send_header("Sec-WebSocket-Protocol", "probe")
-            self.send_header(
-                "Set-Cookie", "handshake=received; Path=/read; HttpOnly; Secure"
-            )
+            self.send_header("Set-Cookie", "handshake=received; Path=/read; HttpOnly; Secure")
             self.end_headers()
             self.wfile.flush()
             self.close_connection = True
@@ -277,9 +270,7 @@ class Proxy(socketserver.StreamRequestHandler):
                 upstream.sendall(
                     f"{method} {path} {version}\r\n".encode()
                     + b"".join(
-                        h
-                        for h in headers
-                        if not h.lower().startswith(b"proxy-authorization:")
+                        h for h in headers if not h.lower().startswith(b"proxy-authorization:")
                     )
                     + b"\r\n"
                 )
@@ -292,9 +283,7 @@ class Proxy(socketserver.StreamRequestHandler):
                     data = source.recv(65536)
                     if not data:
                         return
-                    (
-                        upstream if source is self.connection else self.connection
-                    ).sendall(data)
+                    (upstream if source is self.connection else self.connection).sendall(data)
 
 
 class ProxyServer(socketserver.ThreadingTCPServer):
@@ -302,8 +291,14 @@ class ProxyServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def certificate(directory, *, localhost=False):
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def certificate(directory, *, localhost=False, key_type="rsa"):
+    directory.mkdir(exist_ok=True, parents=True)
+    if key_type == "rsa":
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    elif key_type == "ecdsa":
+        key = ec.generate_private_key(ec.SECP256R1())
+    else:
+        raise ValueError(f"unsupported fixture key type: {key_type}")
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "loopback probe")])
     now = datetime.datetime.now(datetime.timezone.utc)
     names = [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
@@ -391,9 +386,7 @@ def run_probe(args, root, directory):
             encoding="utf-8",
             timeout=60,
         )
-        record.update(
-            returncode=process.returncode, stdout=process.stdout, stderr=process.stderr
-        )
+        record.update(returncode=process.returncode, stdout=process.stdout, stderr=process.stderr)
         if process.returncode:
             raise RuntimeError(process.stderr)
         record["client"] = json.loads(process.stdout)
@@ -423,16 +416,12 @@ def run_probe(args, root, directory):
             events = STATE.events
             opened = [e for e in events if e["kind"] == "ws_open"]
             record["passed"] &= (
-                {e["method"] for e in events if e["kind"] == "proxy"}
-                == {"GET", "CONNECT"}
+                {e["method"] for e in events if e["kind"] == "proxy"} == {"GET", "CONNECT"}
                 and sum(e["kind"] == "ws_close" for e in events) == 4
                 and sum(e["kind"] == "ws_dropped" for e in events) == 5
                 and any(e["kind"] == "stall_disconnected" for e in events)
                 and any(e["kind"] == "close_ignored" for e in events)
-                and any(
-                    e["kind"] == "peer_ack" and e["payload"] == "03e8627965"
-                    for e in events
-                )
+                and any(e["kind"] == "peer_ack" and e["payload"] == "03e8627965" for e in events)
                 and any(e["tls"] for e in opened)
                 and all(
                     e["headers"].get("origin")
@@ -452,9 +441,7 @@ def run_probe(args, root, directory):
             and record["active_origin_connections_after_exit"] == 0
             and record["active_proxy_connections_after_exit"] == 0
         )
-        args.output.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        args.output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     if not record["passed"]:
         raise RuntimeError("Network probe or fixture cleanup failed; see result JSON")
     print(args.output)

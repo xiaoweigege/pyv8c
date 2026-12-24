@@ -63,10 +63,6 @@ class TransportCapabilities(TypedDict):
     tls_versions: list[str]
     tls_profiles: list[str]
     tls_fields: list[str]
-    backend_cipher_suites: CipherSuites
-    tls12_restrictions: dict[
-        str, list[Literal["requires_aead", "requires_ecdhe", "requires_rsa_or_ecdsa_auth"]]
-    ]
     tls12_iana_names: dict[str, str]
     cipher_suites: CipherSuites
     curves: list[str]

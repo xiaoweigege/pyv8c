@@ -8,8 +8,13 @@
         "source": "Chrome for Testing ClientHello capture"
       },
       "tls": {
-        "alpn_protocols": ["h2", "http/1.1"],
-        "alps_protocols": ["h2"],
+        "alpn_protocols": [
+          "h2",
+          "http/1.1"
+        ],
+        "alps_protocols": [
+          "h2"
+        ],
         "alps_use_new_codepoint": true,
         "ocsp_stapling": true,
         "signed_cert_timestamps": true,
@@ -22,7 +27,13 @@
             "ECDHE-ECDSA-AES256-GCM-SHA384",
             "ECDHE-RSA-AES256-GCM-SHA384",
             "ECDHE-ECDSA-CHACHA20-POLY1305",
-            "ECDHE-RSA-CHACHA20-POLY1305"
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "ECDHE-RSA-AES128-SHA",
+            "ECDHE-RSA-AES256-SHA",
+            "AES128-GCM-SHA256",
+            "AES256-GCM-SHA384",
+            "AES128-SHA",
+            "AES256-SHA"
           ],
           "tls13": [
             "TLS_AES_128_GCM_SHA256",
@@ -30,7 +41,12 @@
             "TLS_CHACHA20_POLY1305_SHA256"
           ]
         },
-        "curves": ["X25519MLKEM768", "X25519", "P-256", "P-384"],
+        "curves": [
+          "X25519MLKEM768",
+          "X25519",
+          "P-256",
+          "P-384"
+        ],
         "sigalgs": [
           "ecdsa_secp256r1_sha256",
           "rsa_pss_rsae_sha256",
@@ -41,7 +57,9 @@
           "rsa_pss_rsae_sha512",
           "rsa_pkcs1_sha512"
         ],
-        "certificate_compression": ["brotli"],
+        "certificate_compression": [
+          "brotli"
+        ],
         "permute_extensions": true,
         "grease": true,
         "grease_sigalgs": false
@@ -55,25 +73,47 @@
         "source": "Chrome for Testing ClientHello capture"
       },
       "tls": {
-        "alpn_protocols": ["h2", "http/1.1"],
-        "alps_protocols": ["h2"],
+        "alpn_protocols": [
+          "h2",
+          "http/1.1"
+        ],
+        "alps_protocols": [
+          "h2"
+        ],
         "alps_use_new_codepoint": true,
         "ocsp_stapling": true,
         "signed_cert_timestamps": true,
         "ech_grease": "default",
         "pre_shared_key": true,
         "trust_anchors": [
-          "82df130201",
           "82df130206",
-          "839a648c9b2d0107",
-          "839a648c9b2d0109",
+          "82df130201",
+          "d6790904",
+          "d679090c",
+          "d679090f",
           "839a648c9b2d010a",
-          "839a648c9b2d010c",
-          "839a648c9b2d010d",
-          "839a648c9b2d0112",
-          "839a648c9b2d0113",
+          "82df130212",
           "d6790901",
-          "d6790904"
+          "839a648c9b2d0107",
+          "82df130213",
+          "d6790908",
+          "839a648c9b2d010d",
+          "d6790907",
+          "839a648c9b2d010c",
+          "839a648c9b2d0109",
+          "d679090b",
+          "82df13020e",
+          "839a648c9b2d0112",
+          "d679090a",
+          "839a648c9b2d0113",
+          "839a648c9b2d0108",
+          "d679090d",
+          "82df13020d",
+          "d6790906",
+          "d6790905",
+          "82df130214",
+          "82df13020f",
+          "839a648c9b2d010b"
         ],
         "cipher_suites": {
           "tls12": [
@@ -82,7 +122,13 @@
             "ECDHE-ECDSA-AES256-GCM-SHA384",
             "ECDHE-RSA-AES256-GCM-SHA384",
             "ECDHE-ECDSA-CHACHA20-POLY1305",
-            "ECDHE-RSA-CHACHA20-POLY1305"
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "ECDHE-RSA-AES128-SHA",
+            "ECDHE-RSA-AES256-SHA",
+            "AES128-GCM-SHA256",
+            "AES256-GCM-SHA384",
+            "AES128-SHA",
+            "AES256-SHA"
           ],
           "tls13": [
             "TLS_AES_128_GCM_SHA256",
@@ -90,7 +136,12 @@
             "TLS_CHACHA20_POLY1305_SHA256"
           ]
         },
-        "curves": ["X25519MLKEM768", "X25519", "P-256", "P-384"],
+        "curves": [
+          "X25519MLKEM768",
+          "X25519",
+          "P-256",
+          "P-384"
+        ],
         "sigalgs": [
           "mldsa44",
           "mldsa65",
@@ -104,11 +155,117 @@
           "rsa_pss_rsae_sha512",
           "rsa_pkcs1_sha512"
         ],
-        "certificate_compression": ["brotli"],
+        "certificate_compression": [
+          "brotli"
+        ],
         "permute_extensions": true,
         "grease": true,
         "grease_sigalgs": true
       }
+    },
+    "chrome159": {
+      "metadata": {
+        "browser": "Chrome",
+        "version": "159.0.8154.113",
+        "source": "captured from installed Chrome ClientHello"
+      },
+      "tls": {
+        "cipher_suites": {
+          "tls12": [
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            "ECDHE-RSA-AES256-GCM-SHA384",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            "ECDHE-RSA-AES128-SHA",
+            "ECDHE-RSA-AES256-SHA",
+            "AES128-GCM-SHA256",
+            "AES256-GCM-SHA384",
+            "AES128-SHA",
+            "AES256-SHA"
+          ],
+          "tls13": [
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256"
+          ]
+        },
+        "curves": [
+          "X25519MLKEM768",
+          "X25519",
+          "P-256",
+          "P-384"
+        ],
+        "key_shares": [
+          "X25519MLKEM768",
+          "X25519"
+        ],
+        "sigalgs": [
+          "mldsa44",
+          "mldsa65",
+          "mldsa87",
+          "ecdsa_secp256r1_sha256",
+          "rsa_pss_rsae_sha256",
+          "rsa_pkcs1_sha256",
+          "ecdsa_secp384r1_sha384",
+          "rsa_pss_rsae_sha384",
+          "rsa_pkcs1_sha384",
+          "rsa_pss_rsae_sha512",
+          "rsa_pkcs1_sha512"
+        ],
+        "alpn_protocols": [
+          "h2",
+          "http/1.1"
+        ],
+        "grease": true,
+        "grease_sigalgs": true,
+        "permute_extensions": true,
+        "ocsp_stapling": true,
+        "signed_cert_timestamps": true,
+        "session_ticket": true,
+        "pre_shared_key": true,
+        "alps_protocols": [
+          "h2"
+        ],
+        "alps_use_new_codepoint": true,
+        "certificate_compression": [
+          "brotli"
+        ],
+        "trust_anchors": [
+          "82df130201",
+          "82df130206",
+          "82df13020d",
+          "82df13020e",
+          "82df13020f",
+          "82df130212",
+          "82df130213",
+          "82df130214",
+          "839a648c9b2d0107",
+          "839a648c9b2d0108",
+          "839a648c9b2d0109",
+          "839a648c9b2d010a",
+          "839a648c9b2d010b",
+          "839a648c9b2d010c",
+          "839a648c9b2d010d",
+          "839a648c9b2d0112",
+          "839a648c9b2d0113",
+          "d6790901",
+          "d6790904",
+          "d6790905",
+          "d6790906",
+          "d6790907",
+          "d6790908",
+          "d679090a",
+          "d679090b",
+          "d679090c",
+          "d679090d",
+          "d679090f"
+        ],
+        "ech_grease": "aes_128_gcm",
+        "renegotiation": true
+      },
+      "trust_anchors_scope": "profile_roots"
     }
   }
 }
