@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-print(ROOT)
 sys.path.insert(0, str(ROOT / 'pyv8c'))
 
 print(111)
@@ -17,9 +16,9 @@ print(333)
 # logger.remove()
 # logger.add(sys.stdout, level='INFO')
 
-URL = "https://www.bestbuy.com"
+# URL = "https://www.bestbuy.com"
 # URL = "https://www.koreanair.com"
-# URL = "https://www.radissonhotels.com/zh-cn/"
+URL = "https://www.radissonhotels.com/zh-cn/"
 
 # PROXY = "http://127.0.0.1:7890"
 PROXY = None
