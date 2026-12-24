@@ -171,6 +171,23 @@ property_descriptor(PyObject* key, const PropertyCallbackInfo<Value>& info,
                     Local<Context> context, PyObject* self,
                     HandlerId which, bool enumerable)
 {
+    // The interceptor's query answer carries the property attributes V8 itself
+    // uses: CSSStyleDeclaration and Storage named properties are writable and
+    // enumerable, while legacy collection named properties are neither.
+    bool writable = false;
+    bool configurable = true;
+    HandlerId query = which == HandlerId::NameGet ? HandlerId::NameQuery : HandlerId::IndexQuery;
+    long attributes = 0;
+    if (property_query_value(key, self, query, &attributes)) {
+        writable = !(attributes & v8::ReadOnly);
+        enumerable = !(attributes & v8::DontEnum);
+        configurable = !(attributes & v8::DontDelete);
+    }
+    if (PyErr_Occurred()) {
+        Py_DECREF(key);
+        js_throw_py();
+        return Intercepted::kYes;
+    }
     // A descriptor is not a property read: resolving it through the traced
     // getter reports an extra event for a single read, because the engine asks
     // for the descriptor *and* performs the read (``typeof``, ``in`` and
@@ -184,11 +201,11 @@ property_descriptor(PyObject* key, const PropertyCallbackInfo<Value>& info,
     bool worked;
     if (!descriptor->Set(context, V8String(info.GetIsolate(), "value"), value).To(&worked) ||
         !descriptor->Set(context, V8String(info.GetIsolate(), "writable"),
-                          Boolean::New(info.GetIsolate(), false)).To(&worked) ||
+                          Boolean::New(info.GetIsolate(), writable)).To(&worked) ||
         !descriptor->Set(context, V8String(info.GetIsolate(), "enumerable"),
                           Boolean::New(info.GetIsolate(), enumerable)).To(&worked) ||
         !descriptor->Set(context, V8String(info.GetIsolate(), "configurable"),
-                          Boolean::New(info.GetIsolate(), true)).To(&worked)) {
+                          Boolean::New(info.GetIsolate(), configurable)).To(&worked)) {
         PyErr_SetString(PyExc_RuntimeError, "failed to create property descriptor");
         js_throw_py();
         return Intercepted::kYes;

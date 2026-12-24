@@ -145,9 +145,10 @@ class Document(_ParentNodeMixin, Node):
         window = getattr(getattr(self, '_services', None), 'window', None)
         frame = getattr(window, '_frame_element', None)
         if frame is not None:
+            from .focus import focused_element
             parent = frame.ownerDocument
             return bool(frame.isConnected and parent is not None
-                        and parent.get_activeElement() is frame and parent.fn_hasFocus())
+                        and focused_element(parent) is frame and parent.fn_hasFocus())
         return True
     def fn_elementFromPoint(self, x=MISSING, y=MISSING, *_extra):
         if x is MISSING:
@@ -578,6 +579,9 @@ class Document(_ParentNodeMixin, Node):
         if command is MISSING:
             raise missing_error('Document', 'queryCommandEnabled', 1, 0, constructor=False)
         from .editing import is_editable
+        from .layout import document_has_layout
+        if not document_has_layout(self):
+            return False
         selection = self.fn_getSelection()
         if selection.get_rangeCount() == 0:
             return False

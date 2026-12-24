@@ -51,12 +51,37 @@ def focusable(element):
     return False
 
 
-def active_element(document):
-    """What ``document.activeElement`` reports: the focused element while it is
-    connected, else the body, the root, or ``null``."""
+def focused_element(document):
+    """The element the document focuses, while it is still connected, else ``None``."""
     focused = getattr(document, "_focused_element", None)
     if focused is not None and getattr(focused, "isConnected", False):
         return focused
+    return None
+
+
+def retarget_for(node, tree):
+    """*node* as seen from *tree*: each shadow root hides its contents behind its
+    host, so walking out of the shadow trees that contain *node* leaves the host
+    that belongs to *tree*.  ``None`` when *node* is outside *tree*."""
+    while node is not None and node is not pyv8.Null:
+        root = node.root_node()
+        if root is tree:
+            return node
+        host = getattr(root, "_host", None)
+        if host is None or host is pyv8.Null:
+            return None
+        node = host
+    return None
+
+
+def active_element(document):
+    """What ``document.activeElement`` reports: the focused element, retargeted
+    to its outermost shadow host, else the body, the root, or ``null``."""
+    focused = focused_element(document)
+    if focused is not None:
+        seen = retarget_for(focused, document)
+        if seen is not None:
+            return seen
     for fallback in (document.get_body(), document.get_documentElement()):
         if fallback is not None and fallback is not pyv8.Null:
             return fallback
@@ -138,4 +163,5 @@ def focus_on_mousedown(node):
         _move_focus(frame.ownerDocument, frame)
     return moved
 
-__all__ = ["active_element", "blur", "focus", "focus_on_mousedown", "focusable"]
+__all__ = ["active_element", "blur", "focused_element", "focus", "focus_on_mousedown",
+           "focusable", "retarget_for"]

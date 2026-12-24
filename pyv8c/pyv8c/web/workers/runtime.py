@@ -374,7 +374,7 @@ class WorkerRuntime:
             #: The page's context, so binary data is read as the bytes it holds rather
             #: than element by element.
             plan = TransferPlan(transfer, caller='Worker')
-            data = structured_clone(value, context=pyv8.current_context(), transfer=plan)
+            data = structured_clone(value, context=pyv8.current_context(), caller='Worker', transfer=plan)
             ports = plan.commit(self.services)
             with self._message_lock:
                 if self._stop.is_set():
@@ -402,8 +402,8 @@ class WorkerRuntime:
 
     def post_to_parent(self, value, transfer=()):
         # Cloned first: the list is about to detach whatever buffer it names.
-        plan = TransferPlan(transfer, caller='WorkerGlobalScope')
-        data = structured_clone(value, context=self._context, transfer=plan)
+        plan = TransferPlan(transfer, caller='DedicatedWorkerGlobalScope')
+        data = structured_clone(value, context=self._context, caller='DedicatedWorkerGlobalScope', transfer=plan)
         ports = plan.commit(self.services)
         self.services.task_services.post_task(
             lambda: self.owner._receive_message(data, ports), TaskSource.POSTED_MESSAGE,

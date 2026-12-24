@@ -2,6 +2,7 @@
 
 import math
 import os
+import struct
 from functools import lru_cache
 
 from ...foundation import text as text_engine
@@ -179,10 +180,29 @@ def _face_for(families, environment=None, weight="400", style="normal"):
     return None
 
 
-def _font_size(style):
-    """The effective font size; Blink truncates it to 1/100 px for font caching."""
+def _float32(value):
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _effective_font_size(size):
+    """The size Blink shapes and measures with: truncated to 1/200 px in float32."""
+    scaled = _float32(_float32(size) * 200.0)
+    return _float32(math.floor(scaled) / 200.0)
+
+
+def _computed_font_size(style):
     size = font_size_px(style.get("font-size", "16px"), 16) or 16
-    return math.floor(size * 100.0) / 100.0
+    return _float32(size)
+
+
+def _font_size(style):
+    return _effective_font_size(_computed_font_size(style))
+
+
+def _scaled_font_size(style, scale):
+    """The effective size after an SVG transform scale, truncated after scaling."""
+    scaled = _float32(_computed_font_size(style) * _float32(scale))
+    return _effective_font_size(scaled)
 
 
 def _face_path(record):

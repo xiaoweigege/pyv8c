@@ -1652,9 +1652,9 @@
     "swizzle_assignment",
     "unrestricted_pointer_parameters",
     "buffer_view",
-    "texture_and_sampler_let",
-    "texture_formats_tier1",
     "pointer_composite_access",
+    "texture_formats_tier1",
+    "texture_and_sampler_let",
     "uniform_buffer_standard_layout"
   ],
   "gpu.adapter": {

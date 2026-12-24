@@ -371,6 +371,9 @@ class Selection:
         alter = str(alter).lower()
         direction = str(direction).lower()
         granularity = str(granularity).lower()
+        from .layout import document_has_layout
+        if not document_has_layout(self._document):
+            return
         forward = direction in ('forward', 'right')
         sign = 1 if forward else -1
         if alter == 'move':

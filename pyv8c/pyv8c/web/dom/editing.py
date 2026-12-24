@@ -55,6 +55,9 @@ def _start_element(document):
 
 def query_command_state(document, command):
     command = str(command).strip().lower()
+    from .layout import document_has_layout
+    if not document_has_layout(document):
+        return False
     element, _has_selection = _start_element(document)
     if element is None:
         return False
@@ -108,6 +111,9 @@ def delete_selection(document):
 
 def exec_command(document, command, show_ui=False, value=""):
     name = str(command).strip().lower()
+    from .layout import document_has_layout
+    if not document_has_layout(document):
+        return name == 'selectall'
     selection = document.fn_getSelection()
     if name in ('delete', 'forwarddelete'):
         if selection.get_rangeCount() == 0 or selection.get_isCollapsed():

@@ -47,6 +47,8 @@ async def test_lazy_history_starts_at_the_current_document_url():
         # back/forward stay coherent because no stale about:blank entry is kept
         # (a History materialized *before* a commit is re-pointed by
         # ``Window.sync_history_url``).
-        assert window.history._entries == [("http://lazy.test/current", None)]
+        assert [(url, wire) for url, wire, _ in window.history._entries] == [
+            ("http://lazy.test/current", None)
+        ]
     finally:
         (await browser.close())

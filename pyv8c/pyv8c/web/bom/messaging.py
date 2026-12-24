@@ -68,7 +68,7 @@ class MessagePort(EventTarget):
         #: on the other side, and a port that outlives its realm still delivers plain
         #: values rather than objects of an isolate that is gone.
         plan = TransferPlan(transfer, caller="MessagePort")
-        data = structured_clone(message, context=_posting_realm(self), transfer=plan)
+        data = structured_clone(message, context=_posting_realm(self), caller="MessagePort", transfer=plan)
         twin = self._twin
         # The ports travel into the realm the twin dispatches in, which is why the
         # transfer is read here and not where the twin receives it.

@@ -798,9 +798,9 @@ async def test_what_cannot_be_cloned_says_which_value_it_was(page):
             catch (error) { answers.push(error.message, typeof error.stack); }
         }
         return answers;
-    })()""") == ["#<WeakMap> could not be cloned.", "string",
-                "#<Promise> could not be cloned.", "string",
-                "() => 1 could not be cloned.", "string"]
+    })()""") == ["Failed to execute 'postMessage' on 'MessagePort': #<WeakMap> could not be cloned.", "string",
+                "Failed to execute 'postMessage' on 'MessagePort': #<Promise> could not be cloned.", "string",
+                "Failed to execute 'postMessage' on 'MessagePort': () => 1 could not be cloned.", "string"]
 
 
 async def test_a_posted_file_arrives_as_a_file(page):

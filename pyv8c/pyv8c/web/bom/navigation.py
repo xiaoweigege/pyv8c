@@ -15,6 +15,7 @@ from ...idl import interface
 from ...foundation.arguments import MISSING, dictionary, dom_string, integer, is_nullish, missing_error, usv_string
 from ..page_errors import SecurityError
 from ..dom.collections import DOMStringList
+from ..clone import rebuild_clone, structured_clone, unread
 from ..dom.events import EventTarget, HashChangeEvent, PopStateEvent, _install_handler_slots
 from .utils import document_key
 
@@ -184,12 +185,24 @@ class Location:
 class History:
     def __init__(self, services=None, initial_url=None, **_):
         self._services = services
-        self._entries = [(initial_url if initial_url is not None else getattr(getattr(services, "realm_services", None), "url", "about:blank"), None)]
+        self._entries = [(initial_url if initial_url is not None else getattr(getattr(services, "realm_services", None), "url", "about:blank"), None, pyv8.Null)]
         self._index = 0
     def get_length(self): return len(self._entries)
-    def get_state(self):
-        state = self._entries[self._index][1]
-        return pyv8.Null if state is None else state
+    def _entry_state(self, index):
+        url, wire, cached = self._entries[index]
+        if wire is None:
+            return pyv8.Null
+        if cached is unread:
+            context = pyv8.current_context()
+            cached = context.to_js(rebuild_clone(wire, context))
+            self._entries[index] = (url, wire, cached)
+        return cached
+    def get_state(self): return self._entry_state(self._index)
+    def _serialize_state(self, method, state):
+        """The stored wire for *state*: The spec serializes before it reads the URL."""
+        if state is pyv8.Undefined:
+            return None
+        return structured_clone(state, context=pyv8.current_context(), caller='History', method=method)
     def _url(self, value): return urljoin(self._services.realm_services.url, str(value))
     def _validate_target(self, method, url):
         from ...foundation.urls import same_origin, serialize_origin
@@ -210,8 +223,9 @@ class History:
         if url is pyv8.Undefined:
             url = None
         url = None if is_nullish(url) else usv_string(url)
+        wire = self._serialize_state('pushState', state)
         target = self._validate_target('pushState', url)
-        self._entries = self._entries[:self._index + 1] + [(target, state)]; self._index += 1; self._services.document_services.window.location.href = target
+        self._entries = self._entries[:self._index + 1] + [(target, wire, unread)]; self._index += 1; self._services.document_services.window.location.href = target
     def fn_replaceState(self, state=MISSING, unused=MISSING, url=None, *_extra):
         if state is MISSING:
             raise missing_error('History', 'replaceState', 2, 0, constructor=False)
@@ -221,14 +235,15 @@ class History:
         if url is pyv8.Undefined:
             url = None
         url = None if is_nullish(url) else usv_string(url)
+        wire = self._serialize_state('replaceState', state)
         target = self._validate_target('replaceState', url)
-        self._entries[self._index] = (target, state); self._services.document_services.window.location.href = target
+        self._entries[self._index] = (target, wire, unread); self._services.document_services.window.location.href = target
     def push_same_document(self, url, state=None):
         """Record a same-document entry without resolving the URL again."""
-        self._entries = self._entries[:self._index + 1] + [(str(url), state)]
+        self._entries = self._entries[:self._index + 1] + [(str(url), None, pyv8.Null)]
         self._index += 1
     def replace_same_document(self, url, state=None):
-        self._entries[self._index] = (str(url), state)
+        self._entries[self._index] = (str(url), None, pyv8.Null)
     def fn_back(self, *_extra):
         return self.fn_go(-1)
     def fn_forward(self, *_extra):
@@ -244,9 +259,10 @@ class History:
         previous = str(window.location.href)
         self._index = target
         entry = self._entries[target]
+        state = self._entry_state(target)
         window.location.href = entry[0]
         self._services.realm_services.materialize_interface("PopStateEvent")
-        event = PopStateEvent("popstate", {"state": entry[1]})
+        event = PopStateEvent("popstate", {"state": state})
         event._trusted = True
         window._dispatch_event(event)
         # Crossing entries whose fragments differ is also a fragment navigation,

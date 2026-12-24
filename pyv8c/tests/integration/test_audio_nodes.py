@@ -320,7 +320,14 @@ async def test_a_live_context_reports_chromes_base_latency():
                            context.destination.maxChannelCount];
             context.close();
             return value;
-        })()""") == [48000, 0.01, 0, 2]
+        })()""") == [48000, 256 / 48000, 0, 2]
+        # Chrome sizes the output buffer at 256 frames of 48 kHz, clamped to 128 frames.
+        assert page.evaluate("""(() => [44100, 96000, 8000].map(rate => {
+            const context = new AudioContext({sampleRate: rate});
+            const pair = [context.sampleRate, context.baseLatency];
+            context.close();
+            return pair;
+        }))()""") == [[44100, 236 / 44100], [96000, 512 / 96000], [8000, 128 / 8000]]
     finally:
         (await browser.close())
 

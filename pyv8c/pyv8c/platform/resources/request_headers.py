@@ -330,8 +330,12 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
     # credentials mode includes cookies, and only when the request is cross-site
     # or made inside a third-party (cross-site) frame.
     cross_origin = bool(origin_string(url)) and origin_string(url) != origin
-    storage_access = ("active" if cross_origin and (third_party or site == "cross-site")
-                      and includes_credentials(destination, resolved_mode, credentials) else "")
+    same_origin_target = bool(origin_string(url)) and origin_string(url) == origin
+    creds = "same-origin" if credentials is None else str(credentials)
+    has_credentials = (creds == "include" or (creds == "same-origin" and same_origin_target)
+                       or (credentials is None and includes_credentials(destination, resolved_mode, None)))
+    storage_access = ("active" if (third_party or (cross_origin and site == "cross-site"))
+                      and has_credentials else "")
     values = {
         "Accept": ACCEPT_BY_DESTINATION.get(destination, DEFAULT_ACCEPT),
         "Accept-Encoding": MEDIA_ACCEPT_ENCODING if media else ACCEPT_ENCODING,

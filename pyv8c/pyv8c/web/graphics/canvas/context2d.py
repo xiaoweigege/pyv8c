@@ -755,12 +755,13 @@ class CanvasRenderingContext2D:
         if dh < 0: dy, dh = dy + dh, -dh
         if not (sw and sh and dw and dh):
             return
-        legacy_cpu = (bool(self._creation.get("willReadFrequently", False))
-                      and cpu_backed_image_source(source))
+        will_read_frequently = bool(self._creation.get("willReadFrequently", False))
+        legacy_cpu = will_read_frequently and cpu_backed_image_source(source)
+        gpu_surface = not will_read_frequently and not isinstance(self._surface, Float16Surface)
         self._surface.draw_image(image, (sx, sy, sx + sw, sy + sh),
                                  (dx, dy, dx + dw, dy + dh), self._transform, self._composite,
                                  self._image_smoothing, self._shadow_state(),
-                                 self._global_alpha, legacy_cpu)
+                                 self._global_alpha, legacy_cpu, gpu_surface)
 
     def fn_getContextAttributes(self, *_):
         """The settings ``getContext`` was given, under the dictionary's own defaults."""
@@ -867,17 +868,21 @@ class CanvasRenderingContext2D:
         for index, (advance, (offset_x, offset_y), extent) in enumerate(
                 zip(run.advances, run.offsets, run.extents)):
             face = face_for(index)
+            left, top, right, bottom = extent
             if face is not None and index < len(glyphs) and glyphs[index]:
                 bitmap = text_engine.bitmap_glyph_extent(
                     face[0], face[1], size, glyphs[index], advance)
                 if bitmap is not None:
-                    extent = bitmap
-            bearing_x, bearing_y, width, height = extent
-            if width and height:
-                left = _float32(bearing_x)
-                top = _float32(-bearing_y)
-                right = _float32(bearing_x + width)
-                bottom = _float32(-(bearing_y + height))
+                    bearing_x, bearing_y, width, height = bitmap
+                    left = _float32(bearing_x)
+                    top = _float32(-bearing_y)
+                    right = _float32(bearing_x + width)
+                    bottom = _float32(-(bearing_y + height))
+            left = _float32(left)
+            top = _float32(top)
+            right = _float32(right)
+            bottom = _float32(bottom)
+            if right != left and bottom != top:
                 left, top, width, height = _glyph_rect(left, top, right, bottom)
                 x = _float32(left + _float32(pen_raw / 65536.0))
                 x = _float32(x + _float32(offset_x))

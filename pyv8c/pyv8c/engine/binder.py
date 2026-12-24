@@ -678,6 +678,12 @@ class Binder:
                 options["array_methods"] = interface.iteration_mask
             else:
                 options["iteration_methods"] = interface.iteration_mask
+                #: Blink installs the prototype's members in the IDL document's order, with the
+                #: iteration views among them and the constructor after them all.
+                options["prototype_member_order"] = tuple(dict.fromkeys(
+                    member.name for location, member in entries
+                    if location == "prototype" and member.kind in ("operation", "attribute") and member.name
+                ))
                 callback = self.wrappers.find_callback(cls, "__v8_iteration_source__")
                 if callback is None:
                     def callback(*_args, _name=name, _stubs=self.stubs):

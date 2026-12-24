@@ -145,3 +145,18 @@ async def test_same_origin_pages_share_data_but_other_origins_and_profiles_do_no
             await isolated.profile.close()
     finally:
         await other.close()
+
+
+async def test_legacy_quota_api_reports_the_same_origin_storage_as_estimate(page):
+    result = await run(page, '''
+      const root=await navigator.storage.getDirectory(), file=await root.getFileHandle('q.bin',{create:true});
+      const stream=await file.createWritable(); await stream.write('a'.repeat(1000)); await stream.close();
+      const query=(m)=>new Promise(res=>m.queryUsageAndQuota((usage,quota)=>res([usage,quota])));
+      const temp=await query(navigator.webkitTemporaryStorage), pers=await query(navigator.webkitPersistentStorage),
+            est=await navigator.storage.estimate();
+      const requested=await new Promise(res=>navigator.webkitTemporaryStorage.requestQuota(1e15,res));
+      result=[temp,pers,est.usage,est.quota,est.usageDetails,requested];
+    ''')
+    temp, pers, usage, quota, details, requested = result
+    assert temp == pers == [usage, quota] == [usage, requested]
+    assert details["fileSystem"] > 1000 and usage == details["fileSystem"]

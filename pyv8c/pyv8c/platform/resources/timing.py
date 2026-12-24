@@ -91,6 +91,22 @@ def _unexposed(phases, facts):
     )
 
 
+#: Chrome reports a fixed header allowance for a document inside a cross-origin iframe.
+_IFRAME_HEADER_BYTES = 300
+
+
+def cross_origin_frame_facts(facts):
+    """What a cross-origin iframe's navigation entry reports about its response.
+
+    The embedder must not learn the document's protocol, coding or compressed
+    sizes: Chrome reports an empty protocol and coding, the decoded size for
+    both body sizes, and that size plus a fixed header allowance as the transfer.
+    """
+    decoded = int(facts.get("decodedBodySize", 0) or 0)
+    return {**facts, "nextHopProtocol": "", "contentEncoding": "",
+            "encodedBodySize": decoded, "transferSize": decoded + _IFRAME_HEADER_BYTES}
+
+
 def record_resource_timing(performance, *, initiator, url, start, end, response,
                            render_blocking=False):
     """Hand a realm one ``resource`` record: the URL, the initiator and the span."""

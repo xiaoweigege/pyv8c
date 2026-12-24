@@ -9,7 +9,7 @@ from ..css.cascade import _cascade, _document_style, computed_style, document_ru
 from ..css.values import affine_length
 from .character_data import Text
 from .element import Element
-from .flat_tree import flat_children
+from .flat_tree import flat_children, in_flat_tree
 from .font_measurement import _cached_face_path, _environment_for, _face_chain, _families
 from .utils import _viewport_width
 
@@ -82,6 +82,8 @@ def document_has_layout(document):
     except AttributeError:
         return True
     while frame is not None:
+        if not in_flat_tree(frame):
+            return False
         parent_document = frame.ownerDocument if frame.isConnected else None
         node = frame
         while isinstance(node, Element):

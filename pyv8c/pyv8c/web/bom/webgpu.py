@@ -31,11 +31,12 @@ from .utils import promise_receiver_error, settled
 
 #: The WGSL extensions Chrome reports, which the feature list is measured from.
 _WGSL_LANGUAGE_FEATURES = (
-    "buffer_view", "immediate_address_space", "linear_indexing",
-    "packed_4x8_integer_dot_product", "pointer_composite_access",
-    "readonly_and_readwrite_storage_textures", "subgroup_id", "subgroup_uniformity",
-    "swizzle_assignment", "texture_and_sampler_let", "texture_formats_tier1",
-    "uniform_buffer_standard_layout", "unrestricted_pointer_parameters",
+    "packed_4x8_integer_dot_product", "subgroup_uniformity",
+    "immediate_address_space", "linear_indexing", "subgroup_id",
+    "readonly_and_readwrite_storage_textures", "swizzle_assignment",
+    "unrestricted_pointer_parameters", "buffer_view", "pointer_composite_access",
+    "texture_formats_tier1", "texture_and_sampler_let",
+    "uniform_buffer_standard_layout",
 )
 
 #: What chrome-win64 154's adapter reports; captured from a real context.

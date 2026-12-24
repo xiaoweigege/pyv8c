@@ -38,7 +38,7 @@ URL = 'https://www.canlii.org/'
 # URL = 'https://www.shutterstock.com/zh/?dd_referrer='
 # URL = 'https://www.yelp.com/?dd_referrer='
 # URL = 'https://www.hellyhansen.com/'
-# URL = 'https://www.norauto.fr/' # redirect 之后会 403 可能需要继续处理？
+URL = 'https://www.norauto.fr/' # redirect 之后会 403 可能需要继续处理？
 # URL = 'https://www.fnac.com/'
 # URL = 'https://free3d.com'
 # URL = 'https://widget.thefork.com/' # 有检测 tls 指纹, 开抓包会直接封禁

@@ -154,9 +154,7 @@ def _event_clock(services):
 
 def _stamped(services, created):
     """*created* (a ``perf_counter`` reading) as a reading of the realm's clock."""
-    clock = _event_clock(services)
-    elapsed = (time.perf_counter() - created) * 1000.0
-    return round((clock.now_ms() - elapsed) / clock.RESOLUTION_MS) * clock.RESOLUTION_MS
+    return _event_clock(services).at(created)
 
 
 @interface('Event', None)
@@ -290,6 +288,9 @@ class MouseEvent(UIEvent):
         self.y = number(init.get("y", self.clientY))
         self.offsetX = number(init.get("offsetX", self.clientX))
         self.offsetY = number(init.get("offsetY", self.clientY))
+        #: The pointer's unfloored position, which layer coordinates round from.
+        self._raw_client_x = number(init.get("_rawClientX", self.clientX))
+        self._raw_client_y = number(init.get("_rawClientY", self.clientY))
         self.movementX = number(init.get("movementX", 0))
         self.movementY = number(init.get("movementY", 0))
         self.ctrlKey = boolean(init.get("ctrlKey", False))
@@ -337,7 +338,8 @@ class MouseEvent(UIEvent):
                 style = computed_style(node)
                 if style.get('position', 'static') != 'static':
                     box = layout(node)
-                    return math.floor(self.clientX - box.left), math.floor(self.clientY - box.top)
+                    return (math.floor(self._raw_client_x - box.left),
+                            math.floor(self._raw_client_y - box.top))
             parent = getattr(node, 'parentNode', None)
             node = parent if parent is not None else getattr(node, '_host', None)
         return int(self._document_x), int(self._document_y)

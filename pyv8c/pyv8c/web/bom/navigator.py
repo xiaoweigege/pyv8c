@@ -305,12 +305,17 @@ class DeprecatedStorageQuota:
             return None
         return callback_value(value)
 
+    def _usage_and_quota(self):
+        usage, quota, _ = _origin_storage(self._services, self._config)
+        return usage, quota
+
     def fn_queryUsageAndQuota(self, success=MISSING, error=None, *_extra):
         if success is MISSING:
             raise missing_error('DeprecatedStorageQuota', 'queryUsageAndQuota', 1, 0, constructor=False)
         success = callback_value(success)
         self._optional_callback(error)
-        post_or_call(self._services, success, self._config.usage, self._config.quota)
+        usage, quota = self._usage_and_quota()
+        post_or_call(self._services, success, usage, quota)
 
     def fn_requestQuota(self, requested=MISSING, success=None, error=None, *_extra):
         if requested is MISSING:
@@ -318,7 +323,8 @@ class DeprecatedStorageQuota:
         requested = integer(requested, bits=64)
         success = self._optional_callback(success)
         self._optional_callback(error)
-        post_or_call(self._services, success, min(requested, self._config.quota))
+        _, quota = self._usage_and_quota()
+        post_or_call(self._services, success, min(requested, quota))
 
 
 #: The three members every ``getHighEntropyValues`` result carries.
@@ -938,6 +944,14 @@ class Bluetooth(EventTarget):
             "NotFoundError", "User cancelled the requestDevice() chooser."))
 
 
+def _origin_storage(services, temporary):
+    """Chrome's per-origin storage numbers: the temporary quota plus the origin's
+    file system usage, which estimate() and the legacy quota API both report."""
+    from .opfs import bucket_usage
+    file_system = bucket_usage(services) if services is not None else 0
+    return temporary.usage + file_system, temporary.quota + file_system, file_system
+
+
 @interface('StorageManager', None)
 class StorageManager:
     def __init__(self, services=None, environment=None, **_):
@@ -945,13 +959,10 @@ class StorageManager:
         self._environment = BrowserEnvironment.from_dict(environment)
 
     def fn_estimate(self, *_extra):
-        temporary = self._environment.storage.temporary
-        from .opfs import bucket_usage
-        file_system = bucket_usage(self._services) if self._services is not None else 0
-        usage = temporary.usage + file_system
-        # Chrome adds origin filesystem usage to both the reported usage and quota.
+        usage, quota, file_system = _origin_storage(
+            self._services, self._environment.storage.temporary)
         details = {"fileSystem": file_system} if file_system else {}
-        return _settled(self._services, value={"quota": temporary.quota + file_system,
+        return _settled(self._services, value={"quota": quota,
                                                "usage": usage,
                                                "usageDetails": details})
 
@@ -999,8 +1010,11 @@ def _navigator_values(navigator):
         "geolocation": lambda: Geolocation(services=services, environment=environment),
         "webkitTemporaryStorage": lambda: DeprecatedStorageQuota(
             environment.storage.temporary, services=services),
+        # Chrome's legacy persistent view reports the shared origin storage numbers;
+        # the persistent fields only exist for environments that configure them.
         "webkitPersistentStorage": lambda: DeprecatedStorageQuota(
-            environment.storage.persistent, services=services),
+            environment.storage.persistent if environment.storage.persistent.quota
+            else environment.storage.temporary, services=services),
         "plugins": plugins,
         "mimeTypes": mime_types,
         "mediaDevices": lambda: MediaDevices(services=services),

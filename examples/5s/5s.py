@@ -38,7 +38,8 @@ _ENGINE_SEQ = itertools.count(1)
 URL = 'https://steamdb.info/login/'
 # URL = 'https://stackoverflow.com/questions/59187905/proper-procedure-to-restart-reload-apache-php-fpm-combo'
 # -country-in
-DEFAULT_PROXY = 'http://127.0.0.1:7890'
+DEFAULT_PROXY = 'http://127.0.0.1:9000'
+# DEFAULT_PROXY = 'http://127.0.0.1:7890'
 
 CHECKBOX = 'input[type="checkbox"]'
 
@@ -116,13 +117,7 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=120, park=None):
         scope = asyncio.timeout_at(deadline)
         try:
             async with scope:
-                page = (await browser.new_profile_async(
-                    # environment={
-                    #     "timezone": "America/Los_Angeles",
-                    #     "languages": ["en-US", "en"],
-                    #     "language": 'en-US',
-                    # }
-                )).new_page()
+                page = (await browser.new_profile_async()).new_page()
                 stage = '加载文档'
                 logger.info('正在{}', stage)
                 await page.goto(URL, wait_until='domcontentloaded', timeout=min(30, timeout))

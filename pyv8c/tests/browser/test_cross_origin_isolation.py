@@ -67,3 +67,8 @@ async def test_memory_info_is_a_snapshot_and_immediate_reads_share_cache(isolate
       return [a!==b,first===a.usedJSHeapSize,first===b.usedJSHeapSize,
               a.usedJSHeapSize<=a.totalJSHeapSize,a.totalJSHeapSize<a.jsHeapSizeLimit];
     })()''') == [True]*5
+
+async def test_memory_info_reports_raw_isolate_heap_limit(isolated_page):
+    page,_=isolated_page
+    limit=page.v8_context.heap_statistics()['limit']
+    assert page.evaluate('performance.memory.jsHeapSizeLimit') == limit

@@ -275,7 +275,7 @@ class _RealmCapabilityBase(_TaskSource):
         cache = getattr(self, '_memory_cache', None)
         if cache is None:
             cache = self._memory_cache = HeapMemoryCache()
-        return cache.snapshot(self.heap_statistics, precise=self.cross_origin_isolated)
+        return cache.snapshot(self.heap_statistics)
 
     @property
     def cross_origin_isolated(self):
@@ -333,7 +333,7 @@ class _RealmCapability(_RealmCapabilityBase):
 
     def memory_snapshot(self):
         cache = self._owner._page_realm.page.execution_group.heap_memory
-        return cache.snapshot(self.heap_statistics, precise=self.cross_origin_isolated)
+        return cache.snapshot(self.heap_statistics)
 
     def permission_allowed(self, feature):
         return feature not in self._owner._navigation.denied_permissions

@@ -795,16 +795,14 @@ class ShadowRoot(DocumentFragment):
     def get_clonable(self): return self._clonable
     def get_serializable(self): return self._serializable
     def get_activeElement(self):
-        """The element focused inside this tree, or null: no body fallback for a shadow root."""
+        """The focused element as seen from this tree, or null: no body fallback."""
         document = getattr(getattr(self._services, "document_services", None), "document", None)
         if document is None: return pyv8.Null
-        from .focus import active_element
-        focused = active_element(document)
-        node = focused
-        while node is not None:
-            if node is self: return focused
-            node = getattr(node, "parentNode", None)
-        return pyv8.Null
+        from .focus import focused_element, retarget_for
+        focused = focused_element(document)
+        if focused is None: return pyv8.Null
+        node = retarget_for(focused, self)
+        return pyv8.Null if node is None else node
     def get_host(self): return pyv8.Null if self._host is None else self._host
     def get_styleSheets(self):
         from ..css.stylesheet import StyleSheetList

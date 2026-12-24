@@ -162,6 +162,8 @@ async def test_now_reads_the_clock_python_reads(page):
         readings.append(page.evaluate("performance.now()"))
     readings.append(clock.now_ms())
     assert readings == sorted(readings)
+    # The readings are multiples of 2^-23 ms (Chromium subtracts two double
+    # millisecond times of the monotonic clock), so they sit near the 0.1 grid.
     assert all(abs(value / 0.1 - round(value / 0.1)) < 1e-6 for value in readings)
 
 
@@ -172,7 +174,7 @@ async def test_now_follows_a_reset_and_a_new_resolution(page):
     try:
         fine = page.evaluate("Array.from({length: 200}, () => performance.now())")
         assert any(abs(value / 0.1 - round(value / 0.1)) > 1e-6 for value in fine)
-        assert all(abs(value / 0.005 - round(value / 0.005)) < 1e-6 for value in fine)
+        assert all(abs(value / 0.005 - round(value / 0.005)) < 2e-5 for value in fine)
     finally:
         clock.resolution_ms = 0.1
     before = page.evaluate("performance.now()")

@@ -81,7 +81,8 @@ def serialize_computed_length(name, value):
     text = f'{float(match[1]):.6g}'
     return f'{text}px'
 
-from ..dom.matrix import identity, _float32, _multiply, _rotation, _scaling, _translation, _is_2d, _TWO_D
+from ..dom.matrix import (identity, _float32, _multiply, _rotation, _scaling, _translation,
+                          _sin_cos_degrees, _is_2d, _TWO_D)
 
 
 def _parts(text, separator=','):
@@ -130,41 +131,12 @@ _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub,
            ast.Mult: operator.mul, ast.Div: operator.truediv}
 
 
-def _blink_sin_cos(degrees):
-    """Blink's SinCosDegrees range reduction for CSS sin()/cos()."""
-    if -90_000_000.0 < degrees < 90_000_000.0:
-        multiple = degrees / 45.0
-        octant = int(multiple)
-        if multiple == octant:
-            diagonal = math.sqrt(2.0) / 2.0
-            return ((0.0, 1.0), (diagonal, diagonal), (1.0, 0.0),
-                    (diagonal, -diagonal), (0.0, -1.0),
-                    (-diagonal, -diagonal), (-1.0, 0.0),
-                    (-diagonal, diagonal))[octant & 7]
-        if degrees < 0:
-            octant -= 1
-        degrees -= octant * 45.0
-        if octant & 1:
-            degrees = 45.0 - degrees
-        radians = degrees * (math.pi / 180.0)
-        sine, cosine = math.sin(radians), math.cos(radians)
-        if (octant + 1) & 2:
-            sine, cosine = cosine, sine
-        if octant & 4:
-            sine = -sine
-        if (octant + 2) & 4:
-            cosine = -cosine
-        return sine, cosine
-    radians = math.fmod(degrees, 360.0) * (math.pi / 180.0)
-    return math.sin(radians), math.cos(radians)
-
-
 def _blink_trig(name, radians):
     degrees = radians * (180.0 / math.pi)
     if name == 'sin':
-        return _blink_sin_cos(degrees)[0]
+        return _sin_cos_degrees(degrees)[0]
     if name == 'cos':
-        return _blink_sin_cos(degrees)[1]
+        return _sin_cos_degrees(degrees)[1]
     if -90_000_000.0 < degrees < 90_000_000.0:
         multiple = degrees / 45.0
         if multiple == int(multiple):

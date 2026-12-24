@@ -32,7 +32,7 @@ from ...foundation.arguments import (
     sequence,
 )
 from ...foundation.arguments import IdlArgumentError
-from ..page_errors import PageTypeError, dom_exception
+from ..page_errors import DOMException, DataCloneError, PageTypeError, dom_exception
 from ...foundation.error_policy import is_declared
 from ...foundation.logging import logger
 from ...foundation.realm import post_or_call
@@ -1309,11 +1309,14 @@ class IDBObjectStore:
             if store.auto_increment:
                 _maybe_update_generator(store, resolved)
             return _store_clone(value), resolved
+        # Blink clones the value before it looks for the key, so an uncloneable
+        # value reports DataCloneError first.
+        cloned = _store_clone(value)
         if not store.auto_increment:
             raise _data_error(
                 "The object store uses out-of-line keys and no key generator."
             )
-        return _store_clone(value), self._generate_key()
+        return cloned, self._generate_key()
 
     def _entries(self, query, count=None, direction=None):
         query, count, option_direction = _unpack_query(query, count)
@@ -1403,7 +1406,14 @@ class IDBObjectStore:
 
     def _write(self, value, key, no_overwrite):
         _require_writable(self)
-        cloned, resolved = self._resolve_key(value, key)
+        try:
+            cloned, resolved = self._resolve_key(value, key)
+        except DOMException as error:
+            if error.get_name() != 'DataCloneError':
+                raise
+            method = 'add' if no_overwrite else 'put'
+            raise DataCloneError(
+                f"Failed to execute '{method}' on 'IDBObjectStore': {error.get_message()}") from None
         index_value = materialize(_handed(cloned)) if self._store.indexes else None
 
         def run():
@@ -1528,7 +1538,13 @@ class IDBObjectStore:
 
     def _cursor_update(self, cursor, value):
         primary_key = cursor._primary_key
-        cloned = _store_clone(value)
+        try:
+            cloned = _store_clone(value)
+        except DOMException as error:
+            if error.get_name() != 'DataCloneError':
+                raise
+            raise DataCloneError(
+                f"Failed to execute 'update' on 'IDBCursor': {error.get_message()}") from None
         index_value = materialize(_handed(cloned)) if self._store.indexes else None
         store = self._store
         if store.key_path is not None:

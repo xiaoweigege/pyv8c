@@ -339,6 +339,14 @@ py_class_new(PyObject *cls, context_c * py_ctx, bool shared)
         Py_DECREF(members);
     }
         
+    if (config.constants_value != NULL &&
+        !bindings::InstallConstantValues(
+            isolate, world, templ, sig, config.constants_value))
+    {
+        Py_DECREF((PyObject*)self);
+        return NULL;
+    }
+
     if (config.methods != NULL)
     {
         PyObject* members = config.global_this && py_ctx->ordered_global
@@ -354,14 +362,6 @@ py_class_new(PyObject *cls, context_c * py_ctx, bool shared)
             return NULL;
         }
         Py_DECREF(members);
-    }
-
-    if (config.constants_value != NULL &&
-        !bindings::InstallConstantValues(
-            isolate, world, templ, sig, config.constants_value))
-    {
-        Py_DECREF((PyObject*)self);
-        return NULL;
     }
 
     // After the declared methods, so an iteration source replaces their views.

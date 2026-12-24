@@ -8,7 +8,8 @@ from pyv8c import pyv8
 
 from ...idl import interface
 from ...foundation.arguments import (
-    MISSING, boolean, byte_string, dom_string, integer, is_nullish, missing_error, usv_string,
+    MISSING, boolean, byte_string, dom_string, integer, is_header_name, is_header_value,
+    is_nullish, missing_error, usv_string,
 )
 from ...foundation.error_policy import control_exceptions
 from ...foundation.host_errors import RequestTimeout
@@ -19,6 +20,27 @@ from ..dom.events import Event, EventTarget
 from ..fileapi.blob import Blob
 from .events import ProgressEvent
 from .headers import Headers, readable_response_header_names, response_is_cors
+
+_OPEN = "Failed to execute 'open' on 'XMLHttpRequest': "
+_SET_REQUEST_HEADER = "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': "
+_GET_RESPONSE_HEADER = "Failed to execute 'getResponseHeader' on 'XMLHttpRequest': "
+
+
+def _page_string(value, convert, prefix):
+    """Convert a WebIDL string argument, naming the member when the conversion throws."""
+    try:
+        return convert(value)
+    except pyv8.JSException as error:
+        original = getattr(error, "original", None)
+        reason = str(original._get("message")) if isinstance(original, pyv8.JSObject) else ""
+        if reason not in ("Cannot convert a Symbol value to a string",
+                          "Cannot convert object to primitive value"):
+            raise
+        raise PageTypeError(prefix + reason) from None
+
+
+def _byte_string(value, prefix):
+    return _page_string(value, partial(byte_string, prefix=prefix), prefix)
 
 
 @interface('XMLHttpRequestEventTarget', 'EventTarget')
@@ -65,7 +87,10 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
     def get_responseURL(self): return self.response_url
     def get_responseText(self):
         if self.response_type not in ('', 'text'):
-            raise InvalidStateError('responseText is only available for text responses')
+            raise InvalidStateError(
+                "Failed to read the 'responseText' property from 'XMLHttpRequest': "
+                "The value is only accessible if the object's 'responseType' is '' or 'text' "
+                f"(was '{self.response_type}').")
         return self.responseText
 
     def get_response(self):
@@ -94,18 +119,25 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
     def get_responseType(self): return self.response_type
 
     def set_responseType(self, value):
-        if self.readyState in (self.LOADING, self.DONE):
-            raise InvalidStateError("XMLHttpRequest is in the LOADING or DONE state")
-        name = dom_string(value)
+        prefix = "Failed to set the 'responseType' property on 'XMLHttpRequest': "
+        name = _page_string(value, dom_string, prefix)
         if name not in self._RESPONSE_TYPES:
-            raise PageTypeError(
-                f"'{name}' is not a valid value for enumeration XMLHttpRequestResponseType")
+            return
+        if self.readyState in (self.LOADING, self.DONE):
+            raise InvalidStateError(
+                prefix + "The response type cannot be set if the object's state is LOADING or DONE.")
         if not self._async:
-            raise InvalidAccessError("responseType cannot be set for synchronous Window requests")
+            raise InvalidAccessError(
+                prefix + "The response type cannot be changed for synchronous requests made from a document.")
         self.response_type = name
 
     def get_responseXML(self):
         """No response here is a document, so there is no XML value to answer."""
+        if self.response_type not in ('', 'document'):
+            raise InvalidStateError(
+                "Failed to read the 'responseXML' property from 'XMLHttpRequest': "
+                "The value is only accessible if the object's 'responseType' is '' or 'document' "
+                f"(was '{self.response_type}').")
         return pyv8.Null
 
     def get_withCredentials(self): return bool(self.withCredentials)
@@ -114,7 +146,9 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
     def set_timeout(self, value):
         """``unsigned long``, and ignored once the request is running."""
         if not self._async and not self._supports_sync_timeout():
-            raise InvalidAccessError("timeout cannot be set for synchronous Window requests")
+            raise InvalidAccessError(
+                "Failed to set the 'timeout' property on 'XMLHttpRequest': "
+                "Timeouts cannot be set for synchronous requests made from a document.")
         if self.readyState not in (self.UNSENT, self.OPENED):
             return
         self.timeout = integer(value, bits=32, signed=False)
@@ -150,8 +184,8 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
             raise missing_error('XMLHttpRequest', 'open', 2, 0, constructor=False)
         if url is MISSING:
             raise missing_error('XMLHttpRequest', 'open', 2, 1, constructor=False)
-        method = byte_string(method)
-        url = usv_string(url)
+        method = _byte_string(method, _OPEN)
+        url = _page_string(url, usv_string, _OPEN)
         if async_value is pyv8.Undefined:
             async_value = True
         async_value = boolean(async_value)
@@ -181,8 +215,11 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
             resources = getattr(self._services, 'resource_services', None)
             if not callable(getattr(resources, 'load_resource', None)):
                 raise NotSupportedError("synchronous XMLHttpRequest is unavailable in this realm")
-            if self.response_type or (self.timeout and not self._supports_sync_timeout()):
-                raise InvalidAccessError("synchronous Window requests require default timeout and responseType")
+            if self.response_type:
+                raise InvalidAccessError(
+                    _OPEN + "Synchronous requests from a document must not set a response type.")
+            if self.timeout and not self._supports_sync_timeout():
+                raise InvalidAccessError(_OPEN + "Synchronous requests must not set a timeout.")
         # A new request starts from nothing: whatever the last one left is gone.
         self._invalidate_request()
         self._request_headers = Headers()
@@ -197,17 +234,24 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
             raise missing_error('XMLHttpRequest', 'setRequestHeader', 2, 0, constructor=False)
         if value is MISSING:
             raise missing_error('XMLHttpRequest', 'setRequestHeader', 2, 1, constructor=False)
-        key = byte_string(key)
-        value = byte_string(value)
+        key = _byte_string(key, _SET_REQUEST_HEADER)
+        value = _byte_string(value, _SET_REQUEST_HEADER)
         if self.readyState != self.OPENED or self._send_flag:
-            raise InvalidStateError("XMLHttpRequest is not in the OPENED state")
+            raise InvalidStateError(_SET_REQUEST_HEADER + "The object's state must be OPENED.")
+        if not is_header_name(key):
+            raise dom_exception(
+                "SyntaxError", f"{_SET_REQUEST_HEADER}'{key}' is not a valid HTTP header field name.")
+        value = value.strip(" \t\r\n")
+        if not is_header_value(value):
+            raise dom_exception(
+                "SyntaxError", f"{_SET_REQUEST_HEADER}'{value}' is not a valid HTTP header field value.")
         self._request_headers.fn_append(key, value)
 
     def fn_getResponseHeader(self, name=MISSING, *_extra):
         if name is MISSING:
             raise missing_error('XMLHttpRequest', 'getResponseHeader', 1, 0, constructor=False)
-        name = dom_string(name)
-        if not self._response:
+        name = _byte_string(name, _GET_RESPONSE_HEADER)
+        if not self._response or not is_header_name(name):
             return pyv8.Null
         value = self._response.headers.fn_get(name)
         allowed = self._readable_response_header_names()
@@ -250,7 +294,8 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         if is_nullish(body):
             body = None
         if self.readyState != self.OPENED or self._send_flag:
-            raise InvalidStateError("XMLHttpRequest is not in the OPENED state")
+            raise InvalidStateError(
+                "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.")
         from ..fileapi.blob import _array_buffer_bytes
         binary = _array_buffer_bytes(body)
         if binary is not None:
@@ -269,6 +314,10 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         self._send_flag = True
         if not self._async:
             return self._send_sync(request)
+        self._dispatch_event(ProgressEvent("loadstart", {
+            "isTrusted": True, "lengthComputable": False, "loaded": 0, "total": 0}))
+        if not self._current_request(generation) or not self._send_flag:
+            return
         if self._services:
             handle = self._services.resource_services.load_resource_async(
                 self._url, request, partial(self._finish, generation))
@@ -305,11 +354,12 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         if self.readyState == self.UNSENT:
             # abort() inside the synchronous DONE handler resets the response.
             raise NetworkError("Synchronous XMLHttpRequest was aborted")
-        body = response.body
-        loaded = len(body) if isinstance(body, (bytes, bytearray)) else len(str(body).encode('utf-8'))
+        loaded = self._body_size(response.body)
+        computable = loaded > 0
         for name in ('load', 'loadend'):
             self._dispatch_event(ProgressEvent(name, {
-                'isTrusted': True, 'lengthComputable': True, 'loaded': loaded, 'total': loaded}))
+                'isTrusted': True, 'lengthComputable': computable,
+                'loaded': loaded, 'total': loaded}))
 
     def _finish(self, generation, response, error):
         if not self._current_request(generation) or not self._send_flag:
@@ -339,10 +389,18 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         if not self._current_request(generation):
             self._finish_reentered_response(response)
             return
-        self._state(self.LOADING)
-        if not self._current_request(generation):
-            self._finish_reentered_response(response)
-            return
+        loaded = self._body_size(response.body)
+        if loaded:
+            self._state(self.LOADING)
+            if not self._current_request(generation):
+                self._finish_reentered_response(response)
+                return
+            self._dispatch_event(ProgressEvent("progress", {
+                "isTrusted": True, "lengthComputable": True,
+                "loaded": loaded, "total": loaded}))
+            if not self._current_request(generation):
+                self._finish_reentered_response(response)
+                return
         self._send_flag = False
         self._state(self.DONE)
         if self.readyState == self.UNSENT:
@@ -357,13 +415,23 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         if self._current_request(self._generation) and self.readyState == self.DONE:
             self._dispatch_load_events(response)
 
+    @staticmethod
+    def _body_size(body):
+        """The byte length Chrome reports as loaded/total for a response body."""
+        if is_nullish(body):
+            return 0
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            return len(body)
+        return len(str(body).encode("utf-8"))
+
     def _dispatch_load_events(self, response):
-        body = response.body
-        loaded = len(body) if isinstance(body, (bytes, bytearray)) else len(str(body))
-        self._dispatch_event(ProgressEvent("load", {
-            "isTrusted": True, "lengthComputable": True, "loaded": loaded, "total": loaded}))
-        self._dispatch_event(ProgressEvent("loadend", {
-            "isTrusted": True, "lengthComputable": True, "loaded": loaded, "total": loaded}))
+        loaded = self._body_size(response.body)
+        # Chrome reports a body-less response as not computable, 0/0.
+        computable = loaded > 0
+        for name in ("load", "loadend"):
+            self._dispatch_event(ProgressEvent(name, {
+                "isTrusted": True, "lengthComputable": computable,
+                "loaded": loaded, "total": loaded}))
 
     def fn_getAllResponseHeaders(self, *_extra):
         """The response's headers as one block, lower-case and sorted as Chrome writes

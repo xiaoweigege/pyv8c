@@ -34,6 +34,99 @@ __all__ = ["FontFace", "FontFaceSet", "FontData", "css_font_fetches", "remote_fo
 #: What a failed load says, worded as Chromium's own error table words it.
 _NOT_FOUND = "A network error occurred."
 
+#: What Chromium's font parser says when binary data is not a font.
+_INVALID_FONT_DATA = "Invalid font data in ArrayBuffer."
+
+_SFNT_FLAVORS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
+
+def _buffer_source_bytes(value):
+    """The bytes when a font source is binary data (a ``BufferSource``), else ``None``."""
+    if not isinstance(value, pyv8.JSObject):
+        return None
+    kind = value._buffer_kind()
+    if kind is None:
+        return None
+    if kind == 'detached':
+        return b""
+    try:
+        return bytes(value)
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return b""
+
+def _sfnt_directory_valid(data, base):
+    """Whether a font table directory at *base* fits the bytes it names."""
+    if base + 12 > len(data) or data[base:base + 4] not in _SFNT_FLAVORS:
+        return False
+    tables = int.from_bytes(data[base + 4:base + 6], "big")
+    if tables == 0 or base + 12 + tables * 16 > len(data):
+        return False
+    for index in range(tables):
+        record = base + 12 + index * 16
+        offset = int.from_bytes(data[record + 8:record + 12], "big")
+        length = int.from_bytes(data[record + 12:record + 16], "big")
+        if offset + length > len(data):
+            return False
+    return True
+
+def _ttc_valid(data):
+    """Whether *data* is a font collection whose every face has a valid directory."""
+    if len(data) < 12 or data[:4] != b"ttcf":
+        return False
+    faces = int.from_bytes(data[8:12], "big")
+    if faces == 0 or 12 + faces * 4 > len(data):
+        return False
+    return all(_sfnt_directory_valid(data, int.from_bytes(data[12 + index * 4:16 + index * 4], "big"))
+               for index in range(faces))
+
+def _woff_valid(data):
+    """Whether *data* is a WOFF 1 font whose table directory fits the file."""
+    if len(data) < 44 or data[:4] != b"wOFF" or data[4:8] not in _SFNT_FLAVORS:
+        return False
+    if int.from_bytes(data[8:12], "big") != len(data):
+        return False
+    tables = int.from_bytes(data[12:14], "big")
+    if tables == 0 or 44 + tables * 20 > len(data):
+        return False
+    for index in range(tables):
+        record = 44 + index * 20
+        offset = int.from_bytes(data[record + 4:record + 8], "big")
+        compressed = int.from_bytes(data[record + 8:record + 12], "big")
+        if offset + compressed > len(data):
+            return False
+    for start, size in ((24, 28), (36, 40)):
+        offset = int.from_bytes(data[start:start + 4], "big")
+        length = int.from_bytes(data[size:size + 4], "big")
+        if offset and offset + length > len(data):
+            return False
+    return True
+
+def _woff2_valid(data):
+    """Whether *data* is a WOFF 2 font whose header and sizes fit the file."""
+    if len(data) < 48 or data[:4] != b"wOF2" or data[4:8] not in _SFNT_FLAVORS + (b"ttcf",):
+        return False
+    if int.from_bytes(data[8:12], "big") != len(data):
+        return False
+    tables = int.from_bytes(data[12:14], "big")
+    compressed = int.from_bytes(data[20:24], "big")
+    if tables == 0 or compressed == 0 or 48 + tables > len(data) or 48 + compressed > len(data):
+        return False
+    for start, size in ((28, 32), (40, 44)):
+        offset = int.from_bytes(data[start:start + 4], "big")
+        length = int.from_bytes(data[size:size + 4], "big")
+        if offset and offset + length > len(data):
+            return False
+    return True
+
+def _font_data_valid(data):
+    """Whether *data* looks like a font container Chromium's parser would accept."""
+    if data[:4] == b"wOFF":
+        return _woff_valid(data)
+    if data[:4] == b"wOF2":
+        return _woff2_valid(data)
+    if data[:4] == b"ttcf":
+        return _ttc_valid(data)
+    return _sfnt_directory_valid(data, 0)
+
 #: A family no face and no platform knows, as opposed to a name the platform resolves.
 _GENERIC_FAMILIES = frozenset((
     "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif",
@@ -294,7 +387,8 @@ class FontFace:
                                 0 if family is MISSING else 1, constructor=True)
         self._services = services if services is not pyv8.Undefined else _realm
         self._family = str(dom_string(family))
-        self._source = str(source)
+        binary = _buffer_source_bytes(source)
+        self._source = "" if binary is not None else str(source)
         options = dictionary(descriptors, name="FontFaceDescriptors") if not is_nullish(descriptors) else None
         self._style = _descriptor(options, "style", "normal")
         self._weight = _descriptor(options, "weight", "normal")
@@ -311,10 +405,16 @@ class FontFace:
         self._feature_settings = _descriptor(options, "featureSettings", "normal")
         self._variation_settings = _descriptor(options, "variationSettings", "normal")
         self._display = _descriptor(options, "display", "auto")
-        #: A source Chromium cannot parse is an error before the face is ever loaded.
-        self._sources = _parse_sources(self._source)
-        self._error = None if self._sources is not None else _source_error(self._source)
-        self._status = "unloaded" if self._sources is not None else "error"
+        #: A source Chromium cannot parse is an error before the face is ever loaded;
+        #: binary font data is parsed where it stands, as Blink's font loader does.
+        if binary is not None:
+            self._sources = None
+            self._error = None if _font_data_valid(binary) else dom_exception("SyntaxError", _INVALID_FONT_DATA)
+            self._status = "loaded" if self._error is None else "error"
+        else:
+            self._sources = _parse_sources(self._source)
+            self._error = None if self._sources is not None else _source_error(self._source)
+            self._status = "unloaded" if self._sources is not None else "error"
         self._loaded = None
         self._resolve = None
         self._reject = None

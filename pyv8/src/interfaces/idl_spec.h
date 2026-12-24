@@ -52,6 +52,7 @@ struct IdlSpec
     PyObject *methods = nullptr;
     PyObject *constants_value = nullptr;
     PyObject *prototype_late_members = nullptr;
+    PyObject *prototype_member_order = nullptr;
     PyObject *call = nullptr;
     PyObject *constructor_adapter = nullptr;
     PyObject *parent_class = nullptr;

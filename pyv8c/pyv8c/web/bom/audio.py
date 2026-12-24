@@ -906,7 +906,11 @@ class AudioContext(BaseAudioContext):
                 sample_rate = _double(wanted, "AudioContextOptions.sampleRate")
         super().__init__(sample_rate=sample_rate, _realm=_realm, **kwargs)
 
-    def get_baseLatency(self): return 0.01
+    def get_baseLatency(self):
+        """Chrome's output buffer: 256 frames at 48 kHz, never below 128 frames."""
+        frames = max(128, math.ceil(256 * self._sample_rate / 48000))
+        return frames / self._sample_rate
+
     def get_outputLatency(self): return 0.0
     def get_onerror(self): return self._get_handler("onerror")
     def set_onerror(self, value): self._set_handler("onerror", value)

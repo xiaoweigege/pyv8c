@@ -56,6 +56,7 @@ static Field IdlSpec_fields[] = {
     {"methods", Kind::Methods, offsetof(IdlSpec, methods), 0, 0},
     {"constants_value", Kind::Constants, offsetof(IdlSpec, constants_value), 0, 0},
     {"prototype_late_members", Kind::Strings, offsetof(IdlSpec, prototype_late_members), 0, 0},
+    {"prototype_member_order", Kind::Strings, offsetof(IdlSpec, prototype_member_order), 0, 0},
     {"call", Kind::Callback, offsetof(IdlSpec, call), 0, 0},
     {"constructor_adapter", Kind::Callback, offsetof(IdlSpec, constructor_adapter), 0, 0},
     {"parent_class", Kind::Type, offsetof(IdlSpec, parent_class), 0, 0},

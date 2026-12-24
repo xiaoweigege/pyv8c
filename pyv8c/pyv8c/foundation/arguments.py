@@ -285,15 +285,23 @@ def event_handler(value):
     return value if callable(value) else pyv8.Null
 
 
+def is_header_name(value):
+    return re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", value) is not None
+
+
+def is_header_value(value):
+    return not any(character in value for character in "\r\n\0")
+
+
 def header_name(value):
     value = byte_string(value)
-    if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", value):
+    if not is_header_name(value):
         raise IdlArgumentError("Invalid header name")
     return value.lower()
 
 
 def header_value(value):
     value = byte_string(value).strip(" \t\r\n")
-    if any(character in value for character in "\r\n\0"):
+    if not is_header_value(value):
         raise IdlArgumentError("Invalid header value")
     return value

@@ -100,24 +100,87 @@ def _is_2d(values):
         and all(values[index] == 1 for index in _ONE_IN_2D)
 
 
+#: Where Blink stops reducing degrees itself before calling sin()/cos().
+_TRIG_LIMIT_DEGREES = 90_000_000.0
+
+
+def _sin_cos_degrees(degrees):
+    """Blink's ``gfx::SinCosDegrees``: octant reduction, then sin()/cos().
+
+    The platform libm decides the last bits, so matching Blink means following
+    its range reduction rather than calling sin()/cos() on the full angle.
+    """
+    if not math.isfinite(degrees):
+        return math.nan, math.nan
+    if -_TRIG_LIMIT_DEGREES < degrees < _TRIG_LIMIT_DEGREES:
+        multiple = degrees / 45.0
+        octant = int(multiple)
+        if octant == multiple:
+            diagonal = math.sqrt(2.0) / 2.0
+            return ((0.0, 1.0), (diagonal, diagonal), (1.0, 0.0), (diagonal, -diagonal),
+                    (0.0, -1.0), (-diagonal, -diagonal), (-1.0, 0.0),
+                    (-diagonal, diagonal))[octant & 7]
+        if degrees < 0:
+            octant -= 1
+        degrees -= octant * 45.0
+        if octant & 1:
+            degrees = 45.0 - degrees
+        radians = degrees * (math.pi / 180.0)
+        sine, cosine = math.sin(radians), math.cos(radians)
+        if (octant + 1) & 2:
+            sine, cosine = cosine, sine
+        if octant & 4:
+            sine = -sine
+        if (octant + 2) & 4:
+            cosine = -cosine
+        return sine, cosine
+    radians = math.fmod(degrees, 360.0) * (math.pi / 180.0)
+    return math.sin(radians), math.cos(radians)
+
+
 def _rotation(x, y, z, angle):
-    """The rotation of *angle* degrees about the (x, y, z) axis, as Rodrigues gives it."""
-    length = math.sqrt(x * x + y * y + z * z)
-    if length == 0:
+    """The rotation matrix Blink builds: ``gfx::Transform::RotateAbout``."""
+    sine, cosine = _sin_cos_degrees(angle)
+    if sine == 0.0 and cosine == 1.0:
         return identity()
-    x, y, z = x / length, y / length, z / length
-    radians = math.radians(angle)
-    cosine, sine = math.cos(radians), math.sin(radians)
-    if angle % 90 == 0:
-        # A quarter turn is exact in Chrome, where the trig carries its own noise.
-        cosine, sine = float(round(cosine)), float(round(sine))
-    one = 1 - cosine
+    square_length = x * x + y * y + z * z
+    if square_length == 0:
+        return identity()
+    if square_length != 1:
+        scale = 1.0 / math.sqrt(square_length)
+        x *= scale
+        y *= scale
+        z *= scale
+    if z == 1.0:
+        return [cosine, sine, 0.0, 0.0,
+                -sine, cosine, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0]
+    if y == 1.0:
+        return [cosine, 0.0, -sine, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                sine, 0.0, cosine, 0.0,
+                0.0, 0.0, 0.0, 1.0]
+    if x == 1.0:
+        return [1.0, 0.0, 0.0, 0.0,
+                0.0, cosine, sine, 0.0,
+                0.0, -sine, cosine, 0.0,
+                0.0, 0.0, 0.0, 1.0]
+    one_minus = 1.0 - cosine
+    xs, ys, zs = x * sine, y * sine, z * sine
+    x_one, y_one, z_one = x * one_minus, y * one_minus, z * one_minus
+    xy_one, yz_one, zx_one = x * y_one, y * z_one, z * x_one
     return [
-        cosine + x * x * one, x * y * one + z * sine, x * z * one - y * sine, 0.0,
-        y * x * one - z * sine, cosine + y * y * one, y * z * one + x * sine, 0.0,
-        z * x * one + y * sine, z * y * one - x * sine, cosine + z * z * one, 0.0,
+        x * x_one + cosine, xy_one + zs, zx_one - ys, 0.0,
+        xy_one - zs, y * y_one + cosine, yz_one + xs, 0.0,
+        zx_one + ys, yz_one - xs, z * z_one + cosine, 0.0,
         0.0, 0.0, 0.0, 1.0,
     ]
+
+
+def _rad_to_deg(radians):
+    """``base::RadToDeg``, which multiplies by a precomputed factor."""
+    return radians * (180.0 / math.pi)
 
 
 def _around(core, origin):
@@ -309,7 +372,7 @@ class DOMMatrixReadOnly:
 
     # -- transforms that answer with a new matrix ------------------------------
     def _copy(self):
-        copy = DOMMatrixReadOnly()
+        copy = DOMMatrix()
         copy._matrix, copy._is_2d = self._values(), self._is_2d
         return copy
 
@@ -345,15 +408,16 @@ class DOMMatrixReadOnly:
         origin = (_number(origin_x), _number(origin_y), _number(origin_z))
         return self._with(_scaling(x, y, z), origin, three_d=z != 1.0)
 
-    def fn_rotate(self, angle=MISSING, *_extra):
-        return self._plain(_rotation(0.0, 0.0, 1.0, _number(angle)))
+    def fn_rotate(self, rot_x=MISSING, rot_y=MISSING, rot_z=MISSING, *_extra):
+        return self._copy()._rotate_axes(*_rotate_arguments(rot_x, rot_y, rot_z))
 
     def fn_rotateAxisAngle(self, x=MISSING, y=MISSING, z=MISSING, angle=MISSING, *_extra):
-        return self._plain(_rotation(_number(x), _number(y), _number(z), _number(angle)))
+        x, y, z = _number(x), _number(y), _number(z)
+        return self._plain(_rotation(x, y, z, _number(angle)), three_d=x != 0 or y != 0)
 
     def fn_rotateFromVector(self, x=MISSING, y=MISSING, *_extra):
         return self._plain(_rotation(0.0, 0.0, 1.0,
-                                     math.degrees(math.atan2(_number(y), _number(x)))))
+                                     _rad_to_deg(math.atan2(_number(y), _number(x)))))
 
     def fn_skewX(self, angle=MISSING, *_extra):
         return self._plain(_skew(_number(angle), 0.0))
@@ -361,9 +425,9 @@ class DOMMatrixReadOnly:
     def fn_skewY(self, angle=MISSING, *_extra):
         return self._plain(_skew(0.0, _number(angle)))
 
-    def _plain(self, core):
+    def _plain(self, core, *, three_d=False):
         values = _multiply(self._matrix, core)
-        return self._copy()._store(values, self._is_2d)
+        return self._copy()._store(values, self._is_2d and not three_d)
 
     def fn_flipX(self, *_extra):
         return self._plain(_scaling(-1.0, 1.0, 1.0))
@@ -403,6 +467,17 @@ def _from_array(array, method):
     values = _array_values(array)
     return DOMMatrix()._store(*_sequence_values(
         values, len(values), prefix=f"Failed to execute '{method}' on 'DOMMatrix':"))
+
+
+def _rotate_arguments(rot_x, rot_y, rot_z):
+    """The rotate() overloads: trailing undefined arguments count as absent."""
+    x = _number(rot_x)
+    if rot_y is MISSING or rot_y is pyv8.Undefined:
+        return 0.0, 0.0, x
+    y = _number(rot_y)
+    if rot_z is MISSING or rot_z is pyv8.Undefined:
+        return x, y, 0.0
+    return x, y, _number(rot_z)
 
 
 def _skew(x_angle, y_angle):
@@ -449,17 +524,27 @@ class DOMMatrix(DOMMatrixReadOnly):
                     three_d=True)
         return self
 
-    def fn_rotateSelf(self, angle=MISSING, *_extra):
-        self._plain_apply(_rotation(0.0, 0.0, 1.0, _number(angle)))
+    def fn_rotateSelf(self, rot_x=MISSING, rot_y=MISSING, rot_z=MISSING, *_extra):
+        return self._rotate_axes(*_rotate_arguments(rot_x, rot_y, rot_z))
+
+    def _rotate_axes(self, rot_x, rot_y, rot_z):
+        # Blink turns about Z, then Y, then X; X/Y turns make the matrix 3D.
+        if rot_z:
+            self._plain_apply(_rotation(0.0, 0.0, 1.0, rot_z))
+        if rot_y:
+            self._plain_apply(_rotation(0.0, 1.0, 0.0, rot_y), three_d=True)
+        if rot_x:
+            self._plain_apply(_rotation(1.0, 0.0, 0.0, rot_x), three_d=True)
         return self
 
     def fn_rotateAxisAngleSelf(self, x=MISSING, y=MISSING, z=MISSING, angle=MISSING, *_extra):
-        self._plain_apply(_rotation(_number(x), _number(y), _number(z), _number(angle)))
+        x, y, z = _number(x), _number(y), _number(z)
+        self._plain_apply(_rotation(x, y, z, _number(angle)), three_d=x != 0 or y != 0)
         return self
 
     def fn_rotateFromVectorSelf(self, x=MISSING, y=MISSING, *_extra):
         self._plain_apply(_rotation(0.0, 0.0, 1.0,
-                                    math.degrees(math.atan2(_number(y), _number(x)))))
+                                    _rad_to_deg(math.atan2(_number(y), _number(x)))))
         return self
 
     def fn_skewXSelf(self, angle=MISSING, *_extra):
@@ -470,8 +555,8 @@ class DOMMatrix(DOMMatrixReadOnly):
         self._plain_apply(_skew(0.0, _number(angle)))
         return self
 
-    def _plain_apply(self, core):
-        self._store(_multiply(self._matrix, core), self._is_2d)
+    def _plain_apply(self, core, *, three_d=False):
+        self._store(_multiply(self._matrix, core), self._is_2d and not three_d)
 
     def fn_multiplySelf(self, other=MISSING, *_extra):
         values, is_2d = init_matrix_values(other)

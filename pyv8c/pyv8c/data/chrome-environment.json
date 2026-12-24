@@ -559,8 +559,8 @@
     "unrestricted_pointer_parameters",
     "buffer_view",
     "pointer_composite_access",
-    "texture_and_sampler_let",
     "texture_formats_tier1",
+    "texture_and_sampler_let",
     "uniform_buffer_standard_layout"
   ],
   "gpu.adapter": {

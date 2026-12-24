@@ -1083,18 +1083,29 @@ impl RasterCanvas {
         shadow: Option<Shadow>,
         alpha: f32,
         legacy_cpu: bool,
+        gpu_surface: bool,
     ) -> PyResult<()> {
         let mut paint = Paint::default();
         paint.set_blend_mode(blend_mode(blend));
         let paint = with_alpha(paint, alpha);
-        if legacy_cpu && smoothing && shadow.is_none() && blend == "source-over" {
+        if smoothing && shadow.is_none() && blend == "source-over" {
             let alpha = paint.alpha();
-            let handled = self.with_surface(|surface| {
-                crate::canvas_image::draw_image(
-                    surface, &image.0, source, destination, transform, alpha,
-                )
-            })?;
-            if handled {
+            let sampled = if gpu_surface {
+                self.with_surface(|surface| {
+                    crate::canvas_image::draw_image_gpu(
+                        surface, &image.0, source, destination, transform, alpha,
+                    )
+                })?
+            } else if legacy_cpu {
+                self.with_surface(|surface| {
+                    crate::canvas_image::draw_image(
+                        surface, &image.0, source, destination, transform, alpha,
+                    )
+                })?
+            } else {
+                false
+            };
+            if sampled {
                 return Ok(());
             }
         }

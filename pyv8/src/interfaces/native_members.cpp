@@ -2,10 +2,12 @@
 #include <v8.h>
 #include <Python.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -397,8 +399,11 @@ void native_digest(const FunctionCallbackInfo<Value>& info)
 // resolution here, so a reset or a resolution change is seen at once by both sides.
 struct ClockCell {
     PyObject_HEAD
-    double origin;      // seconds on ``time.perf_counter``'s clock
-    double resolution;  // milliseconds; 0 until the clock sets it
+    double origin;           // seconds on ``time.perf_counter``'s clock
+    double resolution;       // milliseconds; 0 until the clock sets it
+    long long origin_us;     // the same origin in microseconds
+    long long resolution_us; // TimeClamper's resolution, in microseconds
+    long long secret;        // TimeClamper's per-process secret
 };
 
 PyTypeObject* clock_cell_type = nullptr;
@@ -406,6 +411,9 @@ PyTypeObject* clock_cell_type = nullptr;
 PyMemberDef clock_cell_members[] = {
     {"origin", Py_T_DOUBLE, offsetof(ClockCell, origin), 0, "origin, in perf_counter seconds"},
     {"resolution", Py_T_DOUBLE, offsetof(ClockCell, resolution), 0, "resolution, in milliseconds"},
+    {"origin_us", Py_T_LONGLONG, offsetof(ClockCell, origin_us), 0, "origin, in perf_counter microseconds"},
+    {"resolution_us", Py_T_LONGLONG, offsetof(ClockCell, resolution_us), 0, "resolution, in microseconds"},
+    {"secret", Py_T_LONGLONG, offsetof(ClockCell, secret), 0, "TimeClamper secret"},
     {nullptr, 0, 0, 0, nullptr},
 };
 
@@ -431,7 +439,7 @@ int64_t mul_div(int64_t ticks, int64_t numer, int64_t denom)
 
 // ``time.perf_counter()``: CPython's clock on each platform, converted as CPython
 // converts it, so an origin Python read compares exactly with a reading taken here.
-double perf_counter_seconds()
+int64_t perf_counter_nanoseconds()
 {
 #if defined(__APPLE__)
     static const auto base = [] {
@@ -440,7 +448,7 @@ double perf_counter_seconds()
         const int64_t divisor = std::gcd<int64_t>(info.numer, info.denom);
         return std::pair<int64_t, int64_t>(info.numer / divisor, info.denom / divisor);
     }();
-    const int64_t ns = base.first == 1 && base.second == 1
+    return base.first == 1 && base.second == 1
         ? static_cast<int64_t>(mach_absolute_time())
         : mul_div(static_cast<int64_t>(mach_absolute_time()), base.first, base.second);
 #elif defined(_WIN32)
@@ -452,15 +460,65 @@ double perf_counter_seconds()
     }();
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
-    const int64_t ns = mul_div(counter.QuadPart, base.first, base.second);
+    return mul_div(counter.QuadPart, base.first, base.second);
 #else
     timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    const int64_t ns = static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+    return static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
 #endif
+}
+
+double perf_counter_seconds()
+{
+    const int64_t ns = perf_counter_nanoseconds();
     // _PyTime_AsSecondsDouble
     return ns % 1000000000 == 0 ? static_cast<double>(ns / 1000000000)
                                 : static_cast<double>(ns) / 1e9;
+}
+
+int64_t perf_counter_microseconds()
+{
+    return (perf_counter_nanoseconds() + 500) / 1000;
+}
+
+// Blink's TimeClamper (third_party/blink/renderer/core/timing/time_clamper.cc):
+// an absolute monotonic time is rounded to *resolution* with a threshold drawn
+// from a hash seeded with the renderer's secret.
+uint64_t clamper_mix(uint64_t value)
+{
+    value ^= value >> 33;
+    value *= uint64_t{0xFF51AFD7ED558CCD};
+    value ^= value >> 33;
+    value *= uint64_t{0xC4CEB9FE1A85EC53};
+    value ^= value >> 33;
+    return value;
+}
+
+int64_t clamp_time_microseconds(int64_t microseconds, uint64_t secret, int64_t resolution_us)
+{
+    const bool negative = microseconds < 0;
+    if (negative)
+        microseconds = -std::max(-std::numeric_limits<int64_t>::max(), microseconds);
+    const int64_t lower = microseconds % 10000000000LL;
+    int64_t upper = microseconds - lower;
+    int64_t clamped = lower - lower % resolution_us;
+    const uint64_t hash = clamper_mix(static_cast<uint64_t>(clamped) ^ secret);
+    const uint64_t bits = (hash & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double fraction;
+    std::memcpy(&fraction, &bits, sizeof(fraction));
+    fraction -= 1.0;
+    const double threshold =
+        static_cast<double>(clamped) + static_cast<double>(resolution_us) * fraction;
+    if (static_cast<double>(lower) >= threshold)
+        clamped += resolution_us;
+    upper = std::min(upper, std::numeric_limits<int64_t>::max() - clamped);
+    clamped += upper;
+    return negative ? -clamped : clamped;
+}
+
+double clamped_milliseconds(int64_t microseconds, uint64_t secret, int64_t resolution_us)
+{
+    return static_cast<double>(clamp_time_microseconds(microseconds, secret, resolution_us)) / 1000.0;
 }
 
 Local<Private> clock_cell_key(Isolate* isolate)
@@ -517,11 +575,14 @@ void native_performance_now(const FunctionCallbackInfo<Value>& info)
             if (!key.IsEmpty() && info.This()->GetPrivate(current, key).ToLocal(&kept) &&
                 kept->IsExternal()) {
                 const auto* cell = static_cast<const ClockCell*>(v8_compat::external_value(kept));
-                const double resolution = cell->resolution;
-                if (resolution > 0) {
-                    // Clock.at: round half to even, as Python's round() does.
-                    const double elapsed = (perf_counter_seconds() - cell->origin) * 1000.0;
-                    info.GetReturnValue().Set(std::nearbyint(elapsed / resolution) * resolution);
+                if (cell->resolution_us > 0) {
+                    // Clock.at: clamp both absolute times the way Blink does and
+                    // subtract the two double millisecond readings.
+                    const uint64_t secret = static_cast<uint64_t>(cell->secret);
+                    const double elapsed =
+                        clamped_milliseconds(perf_counter_microseconds(), secret, cell->resolution_us) -
+                        clamped_milliseconds(static_cast<int64_t>(cell->origin_us), secret, cell->resolution_us);
+                    info.GetReturnValue().Set(elapsed > 0 ? elapsed : 0.0);
                     return;
                 }
             }

@@ -204,6 +204,9 @@ class NavigationController:
         if response is not None:
             from .resources.response import response_resource_facts
             facts = response_resource_facts(response)
+            if self.page.parent_page is not None and self.page.origin != self.page.top_page.origin:
+                from .resources.timing import cross_origin_frame_facts
+                facts = cross_origin_frame_facts(facts)
         self.page.services.realm_services.performance.begin_navigation(
             url, redirects=counted,
             # A chain that reports nothing reports no window either, as Chrome does.

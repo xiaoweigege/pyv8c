@@ -66,6 +66,7 @@ def _read_bytes(reader):
 def _write_host(value, writer, transfer=None):
     """A host object the serializer met, written as its own bytes (Blink's ``WriteDOMObject``)."""
     from .bom.filesystem import File
+    from .bom.messaging import MessagePort
     from .fileapi.blob import Blob
 
     item = value._host_value() if isinstance(value, pyv8.JSObject) else value
@@ -89,6 +90,8 @@ def _write_host(value, writer, transfer=None):
         _write_text(writer, item.get_type())
         _write_bytes(writer, bytes(item._data))
         return True
+    if isinstance(item, MessagePort):
+        raise DataCloneError("A MessagePort could not be cloned because it was not transferred.")
     if isinstance(item, DOMException):
         writer.write_tag(_TAG_DOM_EXCEPTION)
         _write_text(writer, item.get_name())
@@ -188,11 +191,12 @@ def _host_copy(value, active):
     raise DataCloneError(f"{type(item).__name__} object could not be cloned.")
 
 
-def structured_clone(value, context=None, *, caller=None, transfer=None):
+def structured_clone(value, context=None, *, caller=None, method="postMessage", transfer=None):
     """The wire a message carries: *value* serialized where it is.
 
     Without a realm there is nothing to serialize in, so the host's own copy is what comes out
-    and the reader is handed that unchanged.
+    and the reader is handed that unchanged.  *method* is the operation a refusal names beside
+    *caller*: ``postMessage`` everywhere but the History state setters.
     """
     if context is None:
         return _host_copy(value, set())
@@ -209,11 +213,14 @@ def structured_clone(value, context=None, *, caller=None, transfer=None):
         result.ports = tuple(view for _port, view in transfer.ports) if transfer else ()
         return result
     except pyv8.JSException as error:
-        raise DataCloneError(_refusal(error)) from None
+        message = _refusal(error)
+        if caller is not None:
+            message = f"Failed to execute '{method}' on '{caller}': {message}"
+        raise DataCloneError(message) from None
     except DOMException as error:
         if caller is None or error.get_name() != "DataCloneError":
             raise
-        raise DataCloneError(f"Failed to execute 'postMessage' on '{caller}': {error.get_message()}") from None
+        raise DataCloneError(f"Failed to execute '{method}' on '{caller}': {error.get_message()}") from None
 
 
 def rebuild_clone(value, context=None):
@@ -276,38 +283,41 @@ class TransferPlan:
     """Validate once before serialization; mutate ownership only on commit."""
     __slots__ = ('items', 'ports', 'context', 'committed')
 
-    def __init__(self, transfer=(), *, caller="Window"):
+    def __init__(self, transfer=(), *, caller="Window", method="postMessage"):
         from .bom.messaging import MessagePort
         self.context = pyv8.current_context()
         self.items = []
         self.ports = []
         self.committed = False
+        prefix = f"Failed to execute '{method}' on '{caller}': "
         listed = [] if is_nullish(transfer) else list(transfer)
         seen = []
         for index, raw in enumerate(listed):
             item = raw._host_value() if isinstance(raw, pyv8.JSObject) else raw
-            if any(raw is previous or (isinstance(raw, pyv8.JSObject)
-                   and isinstance(previous, pyv8.JSObject) and raw == previous)
-                   or item is (previous._host_value() if isinstance(previous, pyv8.JSObject) else previous)
-                   for previous in seen):
-                raise DataCloneError(f"Failed to execute 'postMessage' on '{caller}':"
-                                     " Transfer list contains a duplicate object.")
-            seen.append(raw)
             kind = _binary_kind(raw, self.context)
-            if kind == 'buffer':
-                self.items.append(('buffer', raw))
-            elif isinstance(item, MessagePort) and not item._detached:
-                self.items.append(('port', item))
-                self.ports.append((item, MessagePort()))
-            else:
+            if kind != 'buffer' and not (isinstance(item, MessagePort) and not item._detached):
                 if kind == 'detached':
                     reason = f"ArrayBuffer at index {index} is already detached."
                 elif isinstance(item, MessagePort):
                     reason = f"Port at index {index} is already neutered."
                 else:
                     reason = f"Value at index {index} does not have a transferable type."
-                raise DataCloneError(f"Failed to execute 'postMessage' on '{caller}':"
-                                     f" {reason}")
+                raise DataCloneError(prefix + reason)
+            if any(raw is previous or (isinstance(raw, pyv8.JSObject)
+                   and isinstance(previous, pyv8.JSObject) and raw == previous)
+                   or item is (previous._host_value() if isinstance(previous, pyv8.JSObject) else previous)
+                   for previous in seen):
+                if isinstance(item, MessagePort):
+                    reason = f"Message port at index {index} is a duplicate of an earlier port."
+                else:
+                    reason = f"ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer."
+                raise DataCloneError(prefix + reason)
+            seen.append(raw)
+            if kind == 'buffer':
+                self.items.append(('buffer', raw))
+            else:
+                self.items.append(('port', item))
+                self.ports.append((item, MessagePort()))
 
     def commit(self, services=None):
         if self.committed:
@@ -334,7 +344,7 @@ def clone_value(services, interface, value, options):
     from ..foundation.arguments import MISSING, missing_error
     if value is MISSING:
         raise missing_error(interface, 'structuredClone', 1, 0, constructor=False)
-    plan = TransferPlan(message_transfer(options), caller=interface)
+    plan = TransferPlan(message_transfer(options), caller=interface, method='structuredClone')
     context = pyv8.current_context()
     try:
         data = structured_clone(value, context=context, transfer=plan)

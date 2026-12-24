@@ -363,6 +363,8 @@ class MouseInput:
             "bubbles": bubbles, "cancelable": cancelable, "detail": detail,
             "button": button, "buttons": self._bits,
             "clientX": self._x, "clientY": self._y,
+            #: Unfloored pointer position: layer coordinates derive from it, not from clientX.
+            "_rawClientX": self._x, "_rawClientY": self._y,
             # Screen coordinates include the configured window position.
             "screenX": screen_x, "screenY": screen_y,
             "movementX": self._movement_x if event_type.endswith("move") else 0,

@@ -176,3 +176,62 @@ Turnstile 在挑战流程中会执行一组环境自检探针：同一个 iframe
 - 当前 WIP 的 ripley 站点：正式命令退出码 0，顶层 POST HTTP 200，title 为 `Ripley.com | Tienda online con las mejores ofertas`，约 6.0 秒。
 - 相关浏览器回归与单元测试通过（该组测试 244 项通过，另有 3 项既有失败与本次无关：WebGL `getError` 1281、DOMMatrix 旋转浮点 ULP 期望、本机字体网络错误）。`tools/check_policy.py` 的 3 个门禁失败来自工作区已有未提交改动（`cascade.py` 引 `dom.layout` 等分层/原生 include 布局问题），不是本次修复引入。
 - 这些是 Turnstile 环境探针差异的已定位修复，不表示全部 Web API 或所有站点均无其他差异；外部成功与局部数组一致分开验证。诊断脚本、捕获的 fixture 和轨迹仅用于分析，不入库，正式入口不读取它们。
+
+## 2026-12-24 NodeSeek 案例：`performance.memory` 量化导致 600010
+
+### 主要问题
+
+NodeSeek 的 Turnstile 复选框点击后，widget 一直进入 error-callback（登录接口返回的错误码 `600010`），取不到 Token；同环境真实 Chrome 159 可以通过。
+
+根因是 pyv8c 的 `performance.memory` 语义与 Chrome 不一致：
+
+- `pyv8c/pyv8c/foundation/heap_memory.py` 的 `HeapMemoryCache` 把堆值量化到 100 个桶（最大桶 `3,760,000,000`），并且非跨源隔离页面的缓存间隔写成 1200 秒，导致同一页面的 `usedJSHeapSize` / `totalJSHeapSize` / `jsHeapSizeLimit` 长期静止且上限偏小。
+- Chrome 159 实测（跨源隔离与非隔离页面一致）：返回 V8 原始精确字节值、约 50ms 刷新一次、同一执行线程共享缓存、每次读取仍返回新的 `MemoryInfo` 对象；本机 V8 原始 `jsHeapSizeLimit` 为 `4,395,630,592`，pyv8c 的 V8 原始值本来也是这个数，只是被 `HeapMemoryCache` 截断了。
+- CF 挑战脚本的 241B 环境探针会读取 6 次 `performance.memory`，并把每组 `[used, total, limit]` 用 **`Number.prototype.toString(29)`** 编码后上报。修复前 pyv8c 上报的 `limit` 是量化后的 `3,760,000,000`（base29 `6993p0c`），Chrome 是 `4,395,630,592`（base29 `7b8o19k`），挑战因此失败。
+
+修复：
+
+- `foundation/heap_memory.py` 删除量化桶，固定 50ms 刷新并始终返回原始 `used` / `total` / `limit`（保留 `external` 累加和副本语义）。
+- `platform/services.py` 两处 `memory_snapshot` 去掉不再需要的 `precise` 参数。
+- `examples/5s/5s_tunsite.py` 同时修复验收脚本自身问题：原固定用户名 `pyv8c-invalid-check@example.com` 长 31 字符，超过站点 30 字符上限，服务端先返回 HTTP 422 参数校验错误；缩短为合法长度后，登录接口返回 HTTP 400 业务错误“用户名/邮箱或密码错误”。`_login_probe_passed()` 改为允许 4xx JSON 业务错误通过，同时仍拒绝验证码错误提示、非 JSON、`success` 非 `false`、缺少错误信息和 5xx。
+
+验证：纯 pyv8c Turnstile fixture 连续 4 次取得长度 816 的 Token；真实 NodeSeek 示例使用正式环境直接验收通过（耗时约 16.8 秒，退出码 0）。相关单元/浏览器回归 73 项通过。
+
+### 这次为什么耗时久，最后是怎么定位到的
+
+这次真正的难点不是触发失败，而是如何从混淆脚本和大量随机化遥测中找出 **哪个环境值** 被检测。前期已经对齐了 140 项探针数组、MutationObserver、CSS 选择器等差异，但 `600010` 仍在，说明还有独立差异。最终定位依靠的是“对编码原语挂钩 + 同类 Chrome 语义实验”，而不是硬解加密遥测：
+
+1. **先固定同一份挑战 HTML fixture**：Chrome 与 pyv8c 使用同一脚本、同一随机序列和会话输入，确认差异可稳定复现，并按事件大小/类型聚类比较。大部分差异是随机会话值或排序，不应直接归因。
+2. **一开始按 base36 解码思路检查 241B 事件，走了弯路**：该事件里的编码串长度固定、数值形态相似，但按 base36 无法对应到 Chrome 的堆值，因此被误当成引擎常量 hash。
+3. **改对 `encoding primitive` 挂钩后突破**：在隔离 fixture 的诊断脚本里 hook `Number.prototype.toString`、`BigInt.prototype.toString`、`Array.prototype.join`，记录调用时的基数、原始数值和输出。捕获到 `radix=29` 与 `157000000`、`91700000`、`3760000000` → `6993p0c` 等记录；再拿 Chrome 同探针的 `4,395,630,592` → `7b8o19k` 对照，立刻锁定 `performance.memory` 的三个字段。
+4. **用 Chrome 做最小语义对照**：分别测普通页面和 COI 页面、测量连续读取的刷新间隔（约 50ms）、确认每次访问返回新对象、确认原始 `jsHeapSizeLimit`；同时确认 V8 原生堆统计本来正确，问题只在 `HeapMemoryCache` 的量化与 1200 秒缓存。
+5. **用最小内存补丁先证明、再落库**：不改仓库代码，只在内存中 monkeypatch `HeapMemoryCache.snapshot` 为“50ms + 原始值”，同一 fixture 和真实站点立即拿到 Token；证明这就是必要且充分的根因修复后，再修改 `heap_memory.py` 与 `services.py`，最后用正式代码复测。
+
+### 下次改版可复用的快速定位清单
+
+1. **固定 fixture，先做可复现的 A/B**：同一份挑战 HTML/响应头、同一脚本版本，Chrome 通过、pyv8c 失败；fixture 过期（如 `110600`/`400`）时重新捕获，不拿过期样本下结论。
+2. **先比较事件序列，不急着逆加密**：按大小/事件类型分组，比较公共事件的规范化 multiset，区分固定值、随机值、顺序差异；随机差异先排除。
+3. **遇到固定长度编码串，优先 hook 编码原语**：`Number/BigInt.prototype.toString(radix)`、`Array.prototype.join`、`JSON.stringify`、`TextEncoder`、`btoa`/`atob`、`crypto` 等，记录 `(radix, 输入, 输出)`，从已知输出反查输入。不要先假设 radix 是 36 或 16，直接看实际参数。
+4. **把“事件值”回连到产生它的探针调用**：维护最近调用环（如 `createElement → setAttribute → observe → takeRecords`），在 `Array.prototype.push` 时记录值和调用环，就能把数组索引差异落到具体 Web API，而不是猜索引含义。
+5. **对每个候选差异做 Chrome 单变量实验**：分别在普通/COI/不同视口等条件下验证真实语义；也可以做负向注入实验——把差异注入能通过的 Chrome，若不致败，说明 CF 容忍该差异，不应继续投入。
+6. **先用最小 monkeypatch 验证因果，再改框架**：只改一个函数/常量就能拿到 Token，才说明找到根因；随后按所属层做最小通用修复，复跑离线测试与真实站点。
+7. **保留已知检测点清单**：目前 Turnstile 已确认会检查 `performance.memory`（原始值与 50ms 刷新、base29 编码）、`MutationObserver` 记录与选项推断、Web API 异常必须是 `DOMException`（含正确 `name`/`code`/调用前缀消息）、以及 `Navigator.prototype.webdriver` 等属性的原生 `toString` 形态。下一次改版可先按这份清单核对，再进入差异聚类。
+
+诊断 hook 和 fixture 仅用于分析，正式入口不读取它们；本文所有数值均为本机采集，不包含 Cookie、Token 或账号凭据。
+
+## Turnstile 通用模式（5s_tunsite.py）
+
+`5s_tunsite.py` 默认打开 NodeSeek 登录页 `https://www.nodeseek.com/signIn.html`，也可通过 `--url` 指定任意包含 Turnstile 的页面：
+
+```powershell
+..\.venv\Scripts\python.exe -X utf8 -B examples/5s/5s_tunsite.py --proxy http://127.0.0.1:7890 --timeout 90
+```
+
+流程：
+
+1. 通过 `page.net` 获取目标页面 HTML 并识别 Turnstile sitekey（NodeSeek 默认站点使用其公开 sitekey；其他站点从 HTML 或同源脚本中查找）。
+2. 用 `page.set_content` 构造只加载 Cloudflare Turnstile SDK 的最小页面，不执行站点页面 JS；出现可点的复选框时通过框架鼠标接口点击，不出现则等待自动完成。
+3. 从页面 DOM（含 shadow/子 frame）的 `input[name="cf-turnstile-response"]` 读取当次 Token，不打印 Token 或 Cookie。
+4. 取得 Token 后通过 `page.net.post` 直接向同源 `/api/account/signIn` 发送固定无效凭据与 `x-captcha-token` / `x-captcha-source` 请求头，要求返回业务错误而不是验证码失败；不会使用真实账号。`--no-login` 可只取得 Token，`--expect 文本` 可要求登录错误消息包含指定片段。
+
+`run(url=..., proxy=..., timeout=..., verify_login=..., expect=...)` 返回 `token`、`elapsed`；完成登录验收时还包含 `response`。

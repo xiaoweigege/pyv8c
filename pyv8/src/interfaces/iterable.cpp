@@ -5,6 +5,7 @@
 #include <Python.h>
 
 #include <string>
+#include <vector>
 
 #include "crossing.h"
 #include "callback_boundary.h"
@@ -284,6 +285,80 @@ bool install_sync_iterable(Isolate* isolate, py_class* self, Local<External> js_
     return true;
 }
 
+// Blink installs a pair or set interface's prototype members in the IDL document's order, the
+// iteration views among them, and the constructor after them all.  The template already holds
+// the ordinary members; the views are made here, while the context exists.
+struct OwnDescriptor
+{
+    bool accessor = false;
+    Local<Value> value;
+    Local<Value> getter;
+    Local<Value> setter;
+    bool writable = false;
+    bool enumerable = false;
+    bool configurable = false;
+};
+
+static bool read_own_descriptor(Local<Context> context, Local<Object> object, Local<String> name,
+                                bool* found, OwnDescriptor* out)
+{
+    Isolate* isolate = v8_compat::context_isolate(context);
+    Local<Value> descriptor;
+    if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor)) return false;
+    *found = descriptor->IsObject();
+    if (!*found) return true;
+    Local<Object> desc = descriptor.As<Object>();
+    Local<Value> flag;
+    if (!desc->Get(context, V8String(isolate, "enumerable")).ToLocal(&flag)) return false;
+    out->enumerable = flag->BooleanValue(isolate);
+    if (!desc->Get(context, V8String(isolate, "configurable")).ToLocal(&flag)) return false;
+    out->configurable = flag->BooleanValue(isolate);
+    if (!desc->HasOwnProperty(context, V8String(isolate, "get")).To(&out->accessor)) return false;
+    if (out->accessor) {
+        if (!desc->Get(context, V8String(isolate, "get")).ToLocal(&out->getter) ||
+            !desc->Get(context, V8String(isolate, "set")).ToLocal(&out->setter)) return false;
+        return true;
+    }
+    if (!desc->Get(context, V8String(isolate, "value")).ToLocal(&out->value) ||
+        !desc->Get(context, V8String(isolate, "writable")).ToLocal(&flag)) return false;
+    out->writable = flag->BooleanValue(isolate);
+    return true;
+}
+
+static bool define_own_descriptor(Local<Context> context, Local<Object> object, Local<String> name,
+                                  const OwnDescriptor& descriptor)
+{
+    bool defined = false;
+    if (descriptor.accessor) {
+        PropertyDescriptor property(descriptor.getter, descriptor.setter);
+        property.set_enumerable(descriptor.enumerable);
+        property.set_configurable(descriptor.configurable);
+        if (!object->DefineProperty(context, name, property).To(&defined)) return false;
+    } else {
+        PropertyDescriptor property(descriptor.value, descriptor.writable);
+        property.set_enumerable(descriptor.enumerable);
+        property.set_configurable(descriptor.configurable);
+        if (!object->DefineProperty(context, name, property).To(&defined)) return false;
+    }
+    return defined;
+}
+
+static Local<Function> iterator_view_function(Isolate* isolate, Local<Context> context,
+                                              Local<External> anchor, const char* name,
+                                              FunctionCallback callback, int length)
+{
+    Local<FunctionTemplate> templ = FunctionTemplate::New(
+        isolate, callback, anchor, Local<Signature>(), length, ConstructorBehavior::kThrow);
+    templ->SetClassName(V8String(isolate, name));
+    Local<Function> function;
+    if (!without_gil([&] { return templ->GetFunction(context).ToLocal(&function); }))
+    {
+        js_throw_py();
+        return Local<Function>();
+    }
+    return function;
+}
+
 void install_sync_iterator_prototype(py_class* self, Local<Context> context)
 {
     if (!pair_iterable(self) || self->iterator_templ.IsEmpty())
@@ -303,40 +378,86 @@ void install_sync_iterator_prototype(py_class* self, Local<Context> context)
         context_from_v8(context), (PyObject*)self);
     if (anchor.IsEmpty())
         return;
-    const struct { const char* name; FunctionCallback callback; } views[] = {
-        {"keys", CallbackBoundary<pair_iterator_keys>::call},
-        {"values", CallbackBoundary<pair_iterator_values>::call},
-        {"entries", CallbackBoundary<pair_iterator_entries>::call},
-    };
-    Local<Function> default_method;
     const auto& config = *(IdlSpec*)self->idl_spec;
-    for (const auto& view : views)
-    {
-        const int bit = std::string(view.name) == "keys" ? 4 : (std::string(view.name) == "values" ? 8 : 2);
-        const bool is_default = std::string(view.name) == (config.iteration_kind == kIterationSet ? "values" : "entries");
-        if (!(config.iteration_methods & bit) && !(is_default && (config.iteration_methods & 1))) continue;
-        Local<FunctionTemplate> templ = FunctionTemplate::New(
-            isolate, view.callback, anchor, Local<Signature>(), 0, ConstructorBehavior::kThrow);
-        templ->SetClassName(V8String(isolate, view.name));
-        Local<Function> function;
-        if (!without_gil([&] { return templ->GetFunction(context).ToLocal(&function); }))
-        {
-            js_throw_py();
-            return;
+
+    std::vector<std::string> names;
+    if (config.prototype_member_order != nullptr) {
+        Py_ssize_t count = PyTuple_Size(config.prototype_member_order);
+        for (Py_ssize_t index = 0; index < count; ++index) {
+            const char* name = PyUnicode_AsUTF8_abi3(PyTuple_GetItem(config.prototype_member_order, index));
+            if (name == nullptr) { js_throw_py(); return; }
+            names.emplace_back(name);
         }
-        if ((config.iteration_methods & bit) && !prototype->DefineOwnProperty(context, V8String(isolate, view.name), function,
-                                          static_cast<PropertyAttribute>(None)).FromMaybe(false))
-            return;
-        if (is_default) default_method = function;
+    } else {
+        names = {"entries", "forEach", "keys", "values"};
+        if (config.iteration_kind == kIterationSet) names.insert(names.begin() + 2, "has");
     }
-    if (config.iteration_methods & 16) {
-        auto templ = FunctionTemplate::New(isolate, CallbackBoundary<pair_for_each>::call, anchor,
-                                          Local<Signature>(), 1, ConstructorBehavior::kThrow);
-        templ->SetClassName(V8String(isolate, "forEach"));
-        Local<Function> function;
-        if (!templ->GetFunction(context).ToLocal(&function)) return;
-        if (!prototype->DefineOwnProperty(context, V8String(isolate, "forEach"), function, v8::None).FromMaybe(false)) return;
+
+    struct Pending { Local<String> name; OwnDescriptor descriptor; };
+    std::vector<Pending> pending;
+    const std::string default_name = config.iteration_kind == kIterationSet ? "values" : "entries";
+    Local<Function> default_method;
+    for (const std::string& member : names)
+    {
+        if (member == "entries" || member == "keys" || member == "values")
+        {
+            const int bit = member == "entries" ? 2 : (member == "keys" ? 4 : 8);
+            const bool is_default = member == default_name;
+            if (!(config.iteration_methods & bit) && !(is_default && (config.iteration_methods & 1)))
+                continue;
+            FunctionCallback callback = member == "entries" ? CallbackBoundary<pair_iterator_entries>::call
+                                        : member == "keys"  ? CallbackBoundary<pair_iterator_keys>::call
+                                                            : CallbackBoundary<pair_iterator_values>::call;
+            Local<Function> function = iterator_view_function(isolate, context, anchor, member.c_str(), callback, 0);
+            if (function.IsEmpty()) return;
+            if (is_default) default_method = function;
+            if (!(config.iteration_methods & bit)) continue;
+            OwnDescriptor descriptor;
+            descriptor.value = function;
+            descriptor.writable = true;
+            descriptor.enumerable = true;
+            descriptor.configurable = true;
+            pending.push_back({V8String(isolate, member.c_str()), descriptor});
+            continue;
+        }
+        if (member == "forEach")
+        {
+            if (!(config.iteration_methods & 16)) continue;
+            Local<Function> function = iterator_view_function(
+                isolate, context, anchor, "forEach", CallbackBoundary<pair_for_each>::call, 1);
+            if (function.IsEmpty()) return;
+            OwnDescriptor descriptor;
+            descriptor.value = function;
+            descriptor.writable = true;
+            descriptor.enumerable = true;
+            descriptor.configurable = true;
+            pending.push_back({V8String(isolate, "forEach"), descriptor});
+            continue;
+        }
+        Local<String> key = V8String(isolate, member.c_str());
+        bool found = false;
+        OwnDescriptor descriptor;
+        if (!read_own_descriptor(context, prototype, key, &found, &descriptor)) return;
+        if (!found || !descriptor.configurable) continue;
+        bool removed = false;
+        if (!prototype->Delete(context, key).To(&removed) || !removed) return;
+        pending.push_back({key, descriptor});
     }
+    for (const Pending& member : pending)
+        if (!define_own_descriptor(context, prototype, member.name, member.descriptor)) return;
+
+    // The constructor belongs after every interface member.
+    Local<String> constructor_name = V8String(isolate, "constructor");
+    bool has_constructor = false;
+    OwnDescriptor constructor;
+    if (!read_own_descriptor(context, prototype, constructor_name, &has_constructor, &constructor))
+        return;
+    if (has_constructor && constructor.configurable) {
+        bool removed = false;
+        if (!prototype->Delete(context, constructor_name).To(&removed) || !removed) return;
+        if (!define_own_descriptor(context, prototype, constructor_name, constructor)) return;
+    }
+
     // The default method is entries for pairs and values for sets.
     if ((config.iteration_methods & 1) && !default_method.IsEmpty())
         prototype->DefineOwnProperty(context, Symbol::GetIterator(isolate), default_method,

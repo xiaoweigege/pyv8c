@@ -210,13 +210,28 @@ class _SVGTextLayout:
     scaled_size: float
     synthetic_italic: bool
 
+    @property
+    def inverse_scale(self):
+        return _svg_float(1.0 / self.scale)
+
 
 def _svg_snap_floor(value):
-    return math.floor(value * 64) / 64
+    return math.floor(value * 128) / 128
 
 
 def _svg_snap_ceil(value):
-    return math.ceil(value * 64) / 64
+    return math.ceil(value * 128) / 128
+
+
+def _mapped_text_x(layout, local_x):
+    """Apply the text element's transform, then its inverse, as float32 matrix steps."""
+    scaled = _svg_float(_svg_float(layout.x * layout.scale) + _svg_float(local_x))
+    return _svg_float(scaled * layout.inverse_scale)
+
+
+def _mapped_text_y(layout, ascent_offset):
+    scaled = _svg_float(_svg_float(layout.y * layout.scale) - _svg_float(ascent_offset))
+    return _svg_float(scaled * layout.inverse_scale)
 
 
 def _transform_for_style(element, style):
@@ -251,8 +266,8 @@ def _mapped_bounds(bounds, matrix):
     x, y, width, height = bounds
     xs, ys = [], []
     for px, py in ((x, y), (x + width, y), (x, y + height), (x + width, y + height)):
-        xs.append(matrix[0] * px + matrix[4] * py + matrix[12])
-        ys.append(matrix[1] * px + matrix[5] * py + matrix[13])
+        xs.append(_svg_float(matrix[0] * px + matrix[4] * py + matrix[12]))
+        ys.append(_svg_float(matrix[1] * px + matrix[5] * py + matrix[13]))
     return min(xs), min(ys), max(xs), max(ys)
 
 
@@ -269,9 +284,8 @@ class SVGTextContentElement(SVGGraphicsElement):
         text = self.get_textContent()
         if style.get('white-space', 'normal') not in ('pre', 'pre-wrap', 'break-spaces'):
             text = re.sub(r'[\t\n\r ]+', ' ', text).strip(' ')
-        size = font_measurement._font_size(style)
         scale = _text_scale(self, style)
-        scaled_size = size * scale if scale != 1.0 else size
+        scaled_size = font_measurement._scaled_font_size(style, scale)
         environment = environment_of(self._services)
         run, record = font_measurement._shaped(
             text, style, environment, svg_units=True, size=scaled_size)
@@ -332,11 +346,11 @@ class SVGTextContentElement(SVGGraphicsElement):
         if not layout.text or layout.run is None:
             return None
         left, right = self._ink_x_bounds(layout)
-        scale = layout.scale
-        return (layout.x + left / scale,
-                layout.y - layout.ascent / scale,
-                (right - left) / scale,
-                (layout.ascent + layout.descent) / scale)
+        inverse = layout.inverse_scale
+        return (_mapped_text_x(layout, left),
+                _mapped_text_y(layout, layout.ascent),
+                _svg_float(_svg_float(right - left) * inverse),
+                _svg_float(_svg_float(layout.ascent + layout.descent) * inverse))
 
     def fn_getNumberOfChars(self, *_extra):
         return len(self._text_layout().text)
@@ -365,24 +379,22 @@ class SVGTextContentElement(SVGGraphicsElement):
     def fn_getExtentOfChar(self, charnum=MISSING, *_extra):
         index, layout = self._character(charnum, 'getExtentOfChar')
         start, end = self._char_bounds(layout, index)
-        scale = layout.scale
+        inverse = layout.inverse_scale
         return SVGRect(
-            _svg_float(layout.x + _svg_float(start / scale)),
-            _svg_float(layout.y - _svg_float(layout.ascent / scale)),
-            _svg_float(_svg_float(end - start) / scale),
-            _svg_float(_svg_float(layout.ascent + layout.descent) / scale))
+            _mapped_text_x(layout, start),
+            _mapped_text_y(layout, layout.ascent),
+            _svg_float(_svg_float(end - start) * inverse),
+            _svg_float(_svg_float(layout.ascent + layout.descent) * inverse))
 
     def fn_getStartPositionOfChar(self, charnum=MISSING, *_extra):
         index, layout = self._character(charnum, 'getStartPositionOfChar')
         start, _end = self._char_bounds(layout, index)
-        return SVGPoint(_svg_float(layout.x + _svg_float(start / layout.scale)),
-                        _svg_float(layout.y))
+        return SVGPoint(_mapped_text_x(layout, start), _svg_float(layout.y))
 
     def fn_getEndPositionOfChar(self, charnum=MISSING, *_extra):
         index, layout = self._character(charnum, 'getEndPositionOfChar')
         _start, end = self._char_bounds(layout, index)
-        return SVGPoint(_svg_float(layout.x + _svg_float(end / layout.scale)),
-                        _svg_float(layout.y))
+        return SVGPoint(_mapped_text_x(layout, end), _svg_float(layout.y))
 
     def fn_getSubStringLength(self, charnum=MISSING, nchars=MISSING, *_extra):
         if charnum is MISSING or nchars is MISSING:
@@ -396,7 +408,7 @@ class SVGTextContentElement(SVGGraphicsElement):
         start, _ = self._char_bounds(layout, index)
         prefix = layout.run.prefix
         end = _svg_snap_ceil(prefix[end_index]) if end_index < len(prefix) else 0.0
-        return _svg_float(_svg_float(end - start) / layout.scale)
+        return _svg_float(_svg_float(end - start) * layout.inverse_scale)
 
 
 @interface('SVGTextPositioningElement', 'SVGTextContentElement')

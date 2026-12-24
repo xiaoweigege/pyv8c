@@ -237,7 +237,9 @@ def _shape_locked(text, key, path, index, size, features, layout_units, font, fa
             advance = float(round(advance))
         advances.append(advance)
         offsets.append((position.x_offset * scale, position.y_offset * scale))
-        extents.append(_extent(font, int(info.codepoint), scale))
+        extents.append(_extent(font, int(info.codepoint), scale,
+                               upem=None if (layout_units or svg_units) else face.upem,
+                               size=None if (layout_units or svg_units) else size))
     # Layout reads extents from run.faces. This fast path is still one face;
     # leaving faces empty makes a profile family with no local file report none.
     run = ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
@@ -362,8 +364,8 @@ def _has_every_glyph(face_key, text) -> bool:
     return all(_has_glyph(face_key, char) for char in text)
 
 
-def _extent(font, glyph, scale):
-    """One glyph's ink box in pixels, as ``(x, y, width, height)`` from the origin."""
+def _extent(font, glyph, scale, *, upem=None, size=None):
+    """One glyph's ink box as ``(left, top, right, bottom)`` pixels from the baseline."""
     try:
         with _HB:
             box = font.get_glyph_extents(glyph)
@@ -371,8 +373,18 @@ def _extent(font, glyph, scale):
         return (0.0, 0.0, 0.0, 0.0)
     if box is None:
         return (0.0, 0.0, 0.0, 0.0)
-    return (box.x_bearing * scale, box.y_bearing * scale,
-            box.width * scale, box.height * scale)
+    if upem and size is not None:
+        # Skia scales each normalized edge to pixels in float32; canvas ink
+        # bounds read the box in that same precision.
+        def scaled(units):
+            normalized = struct.unpack('f', struct.pack('f', float(units) / float(upem)))[0]
+            return struct.unpack('f', struct.pack('f', normalized * float(size)))[0]
+        return (scaled(box.x_bearing), -scaled(box.y_bearing),
+                scaled(box.x_bearing + box.width),
+                -scaled(box.y_bearing + box.height))
+    return (box.x_bearing * scale, -box.y_bearing * scale,
+            (box.x_bearing + box.width) * scale,
+            -(box.y_bearing + box.height) * scale)
 
 
 class _OutlinePen:
