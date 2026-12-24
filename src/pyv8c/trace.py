@@ -1,7 +1,6 @@
 """Web API trace selection and streaming analysis of JSONL logs."""
 
 import json
-import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from os import PathLike
@@ -65,7 +64,7 @@ class TraceReport:
 
 
 class TraceReader:
-    """Reads validated Trace events from a JSONL Browser log without buffering the file."""
+    """Reads Trace events from a JSONL Browser log without buffering the file."""
 
     def __init__(self, path: str | PathLike[str]):
         self.path = path
@@ -74,16 +73,14 @@ class TraceReader:
         with open(self.path, "rb") as stream:
             for line_number, line in enumerate(stream, 1):
                 try:
-                    marker = line.rfind(b',"crc":')
-                    if marker < 0 or not line.endswith(b"}\n"):
-                        raise ValueError("missing CRC trailer")
-                    row = json.loads(line)
-                    if zlib.crc32(line[:marker]) & 0xFFFFFFFF != row.get("crc"):
-                        raise ValueError("CRC mismatch")
-                    event = row["event"]
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError("expected JSON log object")
                     if event.get("name") != "web_api.trace":
                         continue
                     fields = event["fields"]
+                    if not isinstance(fields, dict):
+                        raise ValueError("expected Trace fields object")
                     if all(fields.get(key) == value for key, value in filters.items()):
                         yield fields
                 except (ValueError, KeyError, TypeError) as error:

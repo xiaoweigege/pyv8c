@@ -1,95 +1,322 @@
-//! Version defaults only. Explicit values, including resets, take precedence.
-use super::{Settings, TlsVersion, capabilities, policy};
-use anyhow::{Context, Result};
-use serde_json::Value;
+//! Strict, immutable TLS profile data loaded once for each Browser.
+use super::{Overlay, Settings, policy};
+use anyhow::{Context, Result, ensure};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+};
 
-pub(super) struct Preset {
-    preferred_tls13_signatures: &'static [&'static str],
-    grease_sigalgs: bool,
+const MAX_BYTES: usize = 1 << 20;
+const MAX_PROFILES: usize = 256;
+
+#[derive(Clone, Default)]
+pub(super) struct Catalog {
+    profiles: BTreeMap<String, Value>,
 }
 
-pub(super) const PROFILES: &[(&str, Preset)] = &[
-    (
-        "chrome145",
-        Preset {
-            preferred_tls13_signatures: &[],
-            grease_sigalgs: false,
-        },
-    ),
-    (
-        "chrome154",
-        Preset {
-            preferred_tls13_signatures: &policy::ML_DSA,
-            grease_sigalgs: true,
-        },
-    ),
-];
+impl Catalog {
+    pub(super) fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            text.len() <= MAX_BYTES,
+            "transport TLS profile file exceeds 1 MiB"
+        );
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        let UniqueValue(root) = UniqueValue::deserialize(&mut deserializer)
+            .context("invalid transport TLS profile JSON")?;
+        deserializer
+            .end()
+            .context("invalid trailing data in transport TLS profile file")?;
 
-// Select the ECDHE/AEAD group, not every suite allowed by policy.
-const CHROME_TLS12: [&str; 6] = capabilities::ECDHE_AEAD;
-const CHROME_TLS13: [&str; 3] = [
-    "TLS_AES_128_GCM_SHA256",
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_CHACHA20_POLY1305_SHA256",
-];
-const CHROME_CURVES: [&str; 4] = ["X25519MLKEM768", "X25519", "P-256", "P-384"];
-const CHROME_SIGALGS: [&str; 8] = [
-    "ecdsa_secp256r1_sha256",
-    "rsa_pss_rsae_sha256",
-    "rsa_pkcs1_sha256",
-    "ecdsa_secp384r1_sha384",
-    "rsa_pss_rsae_sha384",
-    "rsa_pkcs1_sha384",
-    "rsa_pss_rsae_sha512",
-    "rsa_pkcs1_sha512",
-];
+        let root = object(&root, "tls_profiles")?;
+        exact_keys(root, &["schema_version", "profiles"], "tls_profiles")?;
+        ensure!(
+            root.get("schema_version").and_then(Value::as_u64) == Some(1),
+            "tls_profiles.schema_version must be 1"
+        );
+        let profiles = object(
+            root.get("profiles")
+                .context("missing tls_profiles.profiles")?,
+            "tls_profiles.profiles",
+        )?;
+        ensure!(
+            !profiles.is_empty(),
+            "tls_profiles.profiles cannot be empty"
+        );
+        ensure!(
+            profiles.len() <= MAX_PROFILES,
+            "tls_profiles.profiles exceeds 256 entries"
+        );
 
-// Only supply missing leaves. An explicit [] or null selects the backend default.
-pub(super) fn apply(settings: &mut Settings, explicit: &Value) -> Result<()> {
-    let Some(profile) = settings.tls_profile.as_deref() else {
-        return Ok(());
-    };
-    let (_, preset) = PROFILES
-        .iter()
-        .find(|(name, _)| *name == profile)
-        .with_context(|| format!("unsupported transport.tls_profile: {profile}"))?;
-    let input = &explicit["tls"];
-    let ciphers = &input["cipher_suites"];
-    let tls = &mut settings.tls;
-    let supports_tls13 = tls.max_version != Some(TlsVersion::V12);
-    if ciphers.get("tls12").is_none() && tls.min_version != Some(TlsVersion::V13) {
-        tls.cipher_suites.tls12 = CHROME_TLS12.map(str::to_owned).into();
+        let mut output = BTreeMap::new();
+        for (name, profile) in profiles {
+            ensure!(
+                valid_name(name),
+                "invalid tls_profiles.profiles.{name} profile name"
+            );
+            let path = format!("tls_profiles.profiles.{name}");
+            let profile = object(profile, &path)?;
+            exact_keys(profile, &["metadata", "tls"], &path)?;
+            validate_metadata(
+                profile
+                    .get("metadata")
+                    .context(format!("missing {path}.metadata"))?,
+                &format!("{path}.metadata"),
+            )?;
+            let tls = object(
+                profile.get("tls").context(format!("missing {path}.tls"))?,
+                &format!("{path}.tls"),
+            )?;
+            ensure!(!tls.is_empty(), "{path}.tls cannot be empty");
+
+            // Reuse transport input validation so file profiles and API patches
+            // have exactly the same leaf types, field names, and policy rules.
+            let text = Value::Object(tls.clone()).to_string();
+            let mut normalized = Value::Object(Map::new());
+            let mut input = serde_json::Deserializer::from_str(&text);
+            Overlay {
+                target: &mut normalized,
+                path: "transport.tls",
+            }
+            .deserialize(&mut input)
+            .with_context(|| format!("invalid {path}.tls settings"))?;
+            input.end().context("invalid trailing TLS profile data")?;
+            let mut value = Map::new();
+            value.insert("tls".to_owned(), normalized.clone());
+            let checked: Settings = serde_json::from_value(Value::Object(value))
+                .with_context(|| format!("invalid {path}.tls settings"))?;
+            policy::validate(&checked).with_context(|| format!("invalid {path}.tls settings"))?;
+            output.insert(name.clone(), normalized);
+        }
+        Ok(Self { profiles: output })
     }
-    if ciphers.get("tls13").is_none() && supports_tls13 {
-        tls.cipher_suites.tls13 = CHROME_TLS13.map(str::to_owned).into();
+
+    pub(super) fn names(&self) -> Vec<&str> {
+        self.profiles.keys().map(String::as_str).collect()
     }
-    if input.get("curves").is_none() {
-        tls.curves = CHROME_CURVES.map(str::to_owned).into();
+
+    /// Resolve a sparse transport patch. Profile leaves supply defaults; explicit
+    /// values win recursively, including empty arrays, null resets, and false.
+    pub(super) fn resolve(&self, explicit: &Value) -> Result<Value> {
+        let mut defaults = Map::new();
+        if let Some(name) = explicit.get("tls_profile").and_then(Value::as_str) {
+            let profile = self
+                .profiles
+                .get(name)
+                .with_context(|| format!("unsupported transport.tls_profile: {name}"))?;
+            defaults.insert("tls".to_owned(), profile.clone());
+        }
+        let mut resolved = Value::Object(defaults);
+        merge(&mut resolved, explicit);
+        if explicit
+            .get("tls")
+            .and_then(|tls| tls.get("extension_order"))
+            .is_some()
+            && explicit
+                .get("tls")
+                .and_then(|tls| tls.get("permute_extensions"))
+                .is_none()
+            && let Some(tls) = resolved.get_mut("tls").and_then(Value::as_object_mut)
+        {
+            tls.remove("permute_extensions");
+        }
+        if explicit
+            .get("tls")
+            .and_then(|tls| tls.get("grease"))
+            .and_then(Value::as_bool)
+            == Some(false)
+            && explicit
+                .get("tls")
+                .and_then(|tls| tls.get("grease_sigalgs"))
+                .is_none()
+            && let Some(tls) = resolved.get_mut("tls").and_then(Value::as_object_mut)
+        {
+            tls.remove("grease_sigalgs");
+        }
+
+        // A TLS 1.2 cap removes only incompatible values inherited from a
+        // selected profile. Explicitly supplied values remain visible to the
+        // policy validator, which reports the conflicting input.
+        let tls12_only = explicit
+            .get("tls")
+            .and_then(|tls| tls.get("max_version"))
+            .and_then(Value::as_str)
+            == Some("1.2");
+        if tls12_only {
+            let tls = resolved.get_mut("tls").and_then(Value::as_object_mut);
+            if let Some(tls) = tls {
+                if explicit
+                    .get("tls")
+                    .and_then(|tls| tls.get("sigalgs"))
+                    .is_none()
+                    && let Some(sigalgs) = tls.get_mut("sigalgs").and_then(Value::as_array_mut)
+                {
+                    sigalgs.retain(|name| {
+                        !name
+                            .as_str()
+                            .is_some_and(|name| super::policy::ML_DSA.contains(&name))
+                    });
+                }
+                if explicit
+                    .get("tls")
+                    .and_then(|tls| tls.get("certificate_compression"))
+                    .is_none()
+                {
+                    tls.remove("certificate_compression");
+                }
+                if explicit
+                    .get("tls")
+                    .and_then(|tls| tls.get("cipher_suites"))
+                    .and_then(|suites| suites.get("tls13"))
+                    .is_none()
+                    && let Some(suites) =
+                        tls.get_mut("cipher_suites").and_then(Value::as_object_mut)
+                {
+                    suites.remove("tls13");
+                }
+            }
+        }
+        Ok(resolved)
     }
-    if input.get("sigalgs").is_none() {
-        let preferred = if supports_tls13 {
-            preset.preferred_tls13_signatures
-        } else {
-            &[]
-        };
-        tls.sigalgs = preferred
-            .iter()
-            .chain(&CHROME_SIGALGS)
-            .copied()
-            .map(str::to_owned)
-            .collect();
-    }
-    if supports_tls13 && input.get("certificate_compression").is_none() {
-        tls.certificate_compression.push("brotli".to_owned());
-    }
-    if input.get("permute_extensions").is_none() && input.get("extension_order").is_none() {
-        tls.permute_extensions = Some(true);
-    }
-    if input.get("grease").is_none() {
-        tls.grease = Some(true);
-    }
-    if input.get("grease_sigalgs").is_none() && tls.grease == Some(true) {
-        tls.grease_sigalgs = Some(preset.grease_sigalgs);
+}
+
+fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .with_context(|| format!("{path} must be an object"))
+}
+
+fn exact_keys(object: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<()> {
+    for key in object.keys() {
+        ensure!(
+            allowed.contains(&key.as_str()),
+            "unknown field {path}.{key}"
+        );
     }
     Ok(())
+}
+
+fn validate_metadata(value: &Value, path: &str) -> Result<()> {
+    let metadata = object(value, path)?;
+    exact_keys(metadata, &["browser", "version", "source"], path)?;
+    for key in ["browser", "version"] {
+        ensure!(
+            metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "{path}.{key} must be a non-empty string"
+        );
+    }
+    if let Some(source) = metadata.get("source") {
+        ensure!(
+            source.as_str().is_some_and(|s| !s.is_empty()),
+            "{path}.source must be a non-empty string"
+        );
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn merge(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target), Value::Object(patch)) => {
+            for (key, value) in patch {
+                if let Some(existing) = target.get_mut(key) {
+                    merge(existing, value);
+                } else {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        (target, patch) => *target = patch.clone(),
+    }
+}
+
+/// serde_json::Value accepts duplicate object keys. Profile input is user data,
+/// so walk it through this deserializer first and reject ambiguity at every level.
+struct UniqueValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct UniqueVisitor;
+
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value with unique object keys")
+            }
+
+            fn visit_unit<E: DeError>(self) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+
+            fn visit_bool<E: DeError>(self, value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: DeError>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_u64<E: DeError>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_f64<E: DeError>(self, value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_str<E: DeError>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::from(value)))
+            }
+
+            fn visit_string<E: DeError>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element::<UniqueValue>()? {
+                    values.push(value.0);
+                }
+                Ok(UniqueValue(Value::Array(values)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut values = Map::new();
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom(format!("duplicate JSON key {key}")));
+                    }
+                    values.insert(key, map.next_value::<UniqueValue>()?.0);
+                }
+                Ok(UniqueValue(Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
 }

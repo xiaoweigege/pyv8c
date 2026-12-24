@@ -2,6 +2,8 @@
 
 默认使用 `Browser()` 即可联网。要设置代理或超时，给 `Browser(transport=...)` 传入字典，或传入 UTF-8 JSON 文件的路径。`browser.new_profile(transport=...)` 只需填写要覆盖的字段。同步和异步 API 使用相同的配置。
 
+TLS 预设来自随 wheel 安装的 `tls_profiles.json`。可用 `Browser(tls_profiles_path="profiles.json")` 指定另一份文件；相对路径按当前工作目录解析。文件在 Browser 创建时读取、严格校验并冻结。同一 Browser 的 Profile 共用该目录，不同 Browser 可加载不同版本。`tls_profile` 的名称完全由该文件定义，`transport_capabilities["tls_profiles"]` 返回当前 Browser 的名称列表。
+
 ```python
 from pyv8c import Browser
 

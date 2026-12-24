@@ -168,13 +168,14 @@ impl<'de> serde::de::DeserializeSeed<'de> for Overlay<'_> {
 struct Frozen {
     explicit: Value,
     effective: Settings,
+    profiles: presets::Catalog,
 }
 
 #[derive(Clone, Default)]
 pub struct TransportConfig(Arc<Frozen>);
 
 impl TransportConfig {
-    pub fn capabilities() -> Value {
+    pub fn capabilities(&self) -> Value {
         use capabilities::{EXTENSIONS, GROUPS, PROXY_SCHEMES, TLS13_CIPHERS, names};
         use serde_json::json;
         let groups = names(GROUPS).collect::<Vec<_>>();
@@ -182,7 +183,7 @@ impl TransportConfig {
             "proxy_schemes": PROXY_SCHEMES,
             "timeout_fields": ["connect_timeout_ms", "read_timeout_ms"],
             "tls_versions": ["1.2", "1.3"],
-            "tls_profiles": names(presets::PROFILES).collect::<Vec<_>>(),
+            "tls_profiles": self.0.profiles.names(),
             "tls_fields": [
                 "min_version", "max_version", "ca_pem", "cipher_suites", "curves", "sigalgs",
                 "key_shares", "extension_order", "permute_extensions", "certificate_compression",
@@ -205,6 +206,15 @@ impl TransportConfig {
         })
     }
 
+    pub fn with_profiles(json: &str) -> Result<Self> {
+        let profiles = presets::Catalog::parse(json)?;
+        Ok(Self(Arc::new(Frozen {
+            explicit: Value::Object(Default::default()),
+            effective: Settings::default(),
+            profiles,
+        })))
+    }
+
     pub fn with_patch(&self, patch: &str) -> Result<Self> {
         let mut explicit = self.0.explicit.clone();
         let mut input = serde_json::Deserializer::from_str(patch);
@@ -216,8 +226,8 @@ impl TransportConfig {
         if explicit == self.0.explicit {
             return Ok(self.clone());
         }
-        let mut effective = Settings::deserialize(&explicit)?;
-        presets::apply(&mut effective, &explicit)?;
+        let resolved = self.0.profiles.resolve(&explicit)?;
+        let mut effective = Settings::deserialize(resolved)?;
         policy::validate(&effective)?;
         let previous = &self.0.effective;
         effective.route = if effective.proxy == previous.proxy {
@@ -238,6 +248,7 @@ impl TransportConfig {
         Ok(Self(Arc::new(Frozen {
             explicit,
             effective,
+            profiles: self.0.profiles.clone(),
         })))
     }
 
@@ -251,6 +262,10 @@ impl TransportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog() -> TransportConfig {
+        TransportConfig::with_profiles(include_str!("../../../pyv8c/tls_profiles.json")).unwrap()
+    }
 
     #[test]
     fn custom_clienthello_options_build_a_wreq_client() {
@@ -270,7 +285,7 @@ mod tests {
 
     #[test]
     fn chrome_profiles_fill_defaults_and_keep_explicit_overrides() {
-        let profile = TransportConfig::default()
+        let profile = catalog()
             .with_patch(r#"{"tls_profile":"chrome145"}"#)
             .unwrap();
         let value: Value = serde_json::from_str(&profile.json().unwrap()).unwrap();
@@ -278,7 +293,7 @@ mod tests {
         assert_eq!(value["tls"]["curves"][0], "X25519MLKEM768");
         assert_eq!(value["tls"]["grease"], true);
 
-        let overridden = TransportConfig::default()
+        let overridden = catalog()
             .with_patch(r#"{"tls_profile":"chrome154","tls":{"curves":["P-256"],"grease":false}}"#)
             .unwrap();
         let value: Value = serde_json::from_str(&overridden.json().unwrap()).unwrap();
@@ -289,7 +304,7 @@ mod tests {
 
     #[test]
     fn presets_do_not_overwrite_resets_or_leak_into_explicit_input() -> Result<()> {
-        let browser = TransportConfig::default().with_patch(
+        let browser = catalog().with_patch(
             r#"{"tls_profile":"chrome145","tls":{"grease":false,"curves":["P-256"]}}"#,
         )?;
         let unchanged = browser.with_patch(r#"{"tls":{"cipher_suites":{}}}"#)?;
@@ -312,11 +327,11 @@ mod tests {
 
     #[test]
     fn protocol_limits_filter_only_preset_suites() -> Result<()> {
-        let tls13 = TransportConfig::default()
+        let tls13 = catalog()
             .with_patch(r#"{"tls":{"cipher_suites":{"tls13":["TLS_AES_128_GCM_SHA256"]}}}"#)?;
         let _client = tls13.client()?;
         let patch = r#"{"tls_profile":"chrome154","tls":{"max_version":"1.2"}}"#;
-        let tls12 = TransportConfig::default().with_patch(patch)?;
+        let tls12 = catalog().with_patch(patch)?;
         let value: Value = serde_json::from_str(&tls12.json()?)?;
         assert!(value["tls"]["cipher_suites"]["tls13"].is_null());
         assert!(value["tls"]["certificate_compression"].is_null());

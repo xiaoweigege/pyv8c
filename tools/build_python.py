@@ -120,6 +120,7 @@ def main() -> None:
     inputs = {
         "idl/idl.zip": root / "idls" / f"{version}.zip",
         "envs/default.json": root / "envs" / f"{version}.json",
+        "tls_profiles.json": src / "pyv8c" / "tls_profiles.json",
         "pyv8c_engine.dll": sdk / "pyv8c_engine.dll",
         "icudtl.dat": sdk / "icudtl.dat",
     }

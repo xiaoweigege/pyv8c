@@ -43,7 +43,7 @@ def verify_page(browser, origin, version):
         return expected
 
 
-def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled):
+def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled, profiles_path=None):
     from pyv8c import Browser, NativeError
 
     origin = f"https://127.0.0.1:{port}"
@@ -240,6 +240,23 @@ def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled):
                 assert bool(reserved.intersection(result["cipher"])) is general, result
                 assert bool(reserved.intersection(result["sigalgs"])) is signatures, result
                 client_hello["general_only" if general else "signatures_only"] = result
+            custom = None
+            if profiles_path is not None:
+                with Browser(
+                    tls_profiles_path=profiles_path,
+                    transport={"tls": {"ca_pem": ca}},
+                ) as custom_browser:
+                    with custom_browser.new_profile(
+                        transport={"tls_profile": "local_fixture"}
+                    ) as profile:
+                        response = profile.new_page().request(hello.url, timeout=4)
+                        assert response.status == 200
+                        custom = json.loads(response.body)
+                assert custom["cipher"] == [0x1301, 0x1303], custom
+                assert custom["curves"] == [23, 29], custom
+                assert custom["sigalgs"] == [0x0804, 0x0403], custom
+                assert custom["key_shares"] == [23], custom
+                assert custom["version"] == "TLSv1.3", custom
     with Browser() as browser:
         rejected(browser.new_page(), origin)
     return {
@@ -256,6 +273,7 @@ def probe(ca, cert_path, key_path, port, limited, proxy, secure, stalled):
         "page": seen,
         "pending": cancelled,
         "client_hello": client_hello,
+        "custom_profile_client_hello": custom,
         "passed": True,
     }
 
@@ -271,6 +289,43 @@ def main():
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory() as work:
         cert, key = certificate(Path(work))
+        profiles = Path(work) / "tls_profiles.json"
+        profiles.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "profiles": {
+                        "local_fixture": {
+                            "metadata": {"browser": "Fixture", "version": "1"},
+                            "tls": {
+                                "min_version": "1.3",
+                                "max_version": "1.3",
+                                "cipher_suites": {
+                                    "tls12": ["ECDHE-RSA-AES128-GCM-SHA256"],
+                                    "tls13": [
+                                        "TLS_AES_128_GCM_SHA256",
+                                        "TLS_CHACHA20_POLY1305_SHA256",
+                                    ],
+                                },
+                                "curves": ["P-256", "X25519"],
+                                "sigalgs": [
+                                    "rsa_pss_rsae_sha256",
+                                    "ecdsa_secp256r1_sha256",
+                                ],
+                                "key_shares": ["P-256"],
+                                "extension_order": [
+                                    "supported_groups",
+                                    "signature_algorithms",
+                                    "application_layer_protocol_negotiation",
+                                ],
+                                "grease": False,
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         with subprocess.Popen(
             ["node", script.with_name("transport.cjs"), cert, key],
             stdin=subprocess.PIPE,
@@ -286,6 +341,7 @@ def main():
                             "ca": cert.read_text(),
                             "cert_path": str(cert),
                             "key_path": str(key),
+                            "profiles_path": str(profiles),
                             **ports,
                         }
                     ),

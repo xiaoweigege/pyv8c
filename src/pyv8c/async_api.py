@@ -162,6 +162,7 @@ class Browser(_Closable[sync_api.Browser]):
         self,
         *,
         idl_path: str | PathLike[str] | None = None,
+        tls_profiles_path: str | PathLike[str] | None = None,
         environment: sync_api.Input = None,
         transport: TransportInput = None,
         trace: bool | TraceConfig = False,
@@ -170,6 +171,7 @@ class Browser(_Closable[sync_api.Browser]):
         super().__init__(
             sync_api.Browser(
                 idl_path=idl_path,
+                tls_profiles_path=tls_profiles_path,
                 environment=environment,
                 transport=transport,
                 trace=trace,

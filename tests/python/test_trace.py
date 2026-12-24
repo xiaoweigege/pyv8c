@@ -151,7 +151,7 @@ def test_trace_toggle_survives_navigation_and_keeps_generation():
         assert [e["script"] for e in events if e["member"] == "title"] == ["first.js", "last.js"]
 
 
-def test_trace_writer_recovers_after_host_process_exit(tmp_path):
+def test_trace_writer_drains_published_records_after_host_process_exit(tmp_path):
     path = tmp_path / "trace.jsonl"
     code = (
         "from pyv8c import Browser,LogConfig; "

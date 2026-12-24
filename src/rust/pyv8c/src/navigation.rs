@@ -48,15 +48,24 @@ pub struct Transport(TransportConfig);
 
 #[pymethods]
 impl Transport {
-    #[staticmethod]
-    fn capabilities() -> String {
-        TransportConfig::capabilities().to_string()
+    fn capabilities(&self) -> String {
+        self.0.capabilities().to_string()
     }
 
     #[new]
-    #[pyo3(signature=(patch=None,base=None))]
-    fn new(patch: Option<&str>, base: Option<&Self>) -> PyResult<Self> {
-        let config = base.map(|base| base.0.clone()).unwrap_or_default();
+    #[pyo3(signature=(patch=None,base=None,profiles=None))]
+    fn new(patch: Option<&str>, base: Option<&Self>, profiles: Option<&str>) -> PyResult<Self> {
+        let config = match (base, profiles) {
+            (Some(base), None) => base.0.clone(),
+            (Some(_), Some(_)) => {
+                return Err(NativeError::new_err(
+                    "TLS profiles are fixed by the Browser and cannot be replaced on a Profile",
+                ));
+            }
+            (None, Some(profiles)) => TransportConfig::with_profiles(profiles)
+                .map_err(|e| NativeError::new_err(format!("invalid TLS profiles: {e}")))?,
+            (None, None) => TransportConfig::default(),
+        };
         match patch {
             None => Ok(Self(config)),
             Some(patch) => config

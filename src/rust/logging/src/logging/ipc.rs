@@ -35,10 +35,9 @@ const HEADER: usize = size_of::<u32>();
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_BYTES: usize = 512;
-const STAGES: [&str; 8] = [
+const STAGES: [&str; 7] = [
     "",
     "open",
-    "recovery",
     "write",
     "sync",
     "writer_exit",
@@ -105,7 +104,7 @@ impl Shared {
         }
         self.system_error
             .store(error.system_error.unwrap_or_default(), Ordering::Relaxed);
-        let stage = STAGES.iter().position(|&s| s == error.stage).unwrap_or(3);
+        let stage = STAGES.iter().position(|&s| s == error.stage).unwrap_or(2);
         self.failure.store(stage as u32, Ordering::Release);
     }
 
@@ -741,7 +740,7 @@ pub fn writer_main(
         let mut journal = path
             .map(|p| Journal::open(p, format))
             .transpose()
-            .map_err(|error| Error::io("recovery", error))?;
+            .map_err(|error| Error::io("open", error))?;
         let mirror = journal.is_some();
         let mut display = if console {
             match Console::start(mirror) {

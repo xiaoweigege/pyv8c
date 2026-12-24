@@ -24,6 +24,7 @@ include = [
   { path = "src/pyv8c/*.dll", format = "wheel" },
   { path = "src/pyv8c/idl/idl.zip", format = "wheel" },
   { path = "src/pyv8c/envs/default.json", format = "wheel" },
+  { path = "src/pyv8c/tls_profiles.json", format = "wheel" },
   { path = "src/pyv8c/icudtl.dat", format = "wheel" },
   { path = "src/pyv8c/pyv8c-log-writer.exe", format = "wheel" },
 ]

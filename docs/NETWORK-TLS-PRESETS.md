@@ -1,5 +1,21 @@
 # TLS 预设与 HTTPS 验证
 
+TLS 预设数据保存在包内的 `tls_profiles.json`，不是 Rust 代码中的 Chrome 参数常量。可以用 `Browser(tls_profiles_path=...)` 在 Browser 创建时加载自定义目录；参见[网络配置](NETWORK.md)。文件采用 `schema_version: 1`，每个 profile 包含 `metadata` 和 `tls`。Rust 会拒绝重复 JSON 键、未知字段、无效算法和冲突设置。
+
+```json
+{
+  "schema_version": 1,
+  "profiles": {
+    "chrome154": {
+      "metadata": {"browser": "Chrome", "version": "154.0.8030.0"},
+      "tls": {"sigalgs": ["mldsa44", "ecdsa_secp256r1_sha256"], "grease": true}
+    }
+  }
+}
+```
+
+自定义文件只需写想提供的 TLS 预设。未写的字段沿用 wreq 后端默认值；`transport.tls` 中显式填写的字段再覆盖该预设。
+
 `tls_profile` 选择一组可覆盖的 TLS 默认值。省略时使用 wreq 的默认设置。预设不会随 IDL、User-Agent 或运行环境自动切换，也不代表完整的 Chrome 网络栈。
 
 | 预设 | TLS 1.3 签名偏好 | 签名算法 GREASE | Brotli 证书压缩 |
@@ -7,7 +23,7 @@
 | `chrome145` | 原有的 ECDSA、RSA 列表 | 关闭 | 开启 |
 | `chrome154` | 优先 ML-DSA-44、65、87，保留上述列表 | 开启 | 开启 |
 
-两种预设都启用一般 GREASE 和扩展随机排列，TLS 1.2 套件限于六种 ECDHE/AEAD 组合。只允许 TLS 1.2 时，预设自动省略 TLS 1.3 套件、ML-DSA 和证书压缩。预设不改变证书信任、代理、超时、请求头或 HTTP 版本。详见 [Rust 预设表](../src/rust/core/src/transport/presets.rs)。
+两种内置预设都启用一般 GREASE 和扩展随机排列，TLS 1.2 套件限于六种 ECDHE/AEAD 组合。只允许 TLS 1.2 时，预设自动省略 TLS 1.3 套件、ML-DSA 和证书压缩。预设不改变证书信任、代理、超时、请求头或 HTTP 版本。内置值可查看 [`tls_profiles.json`](../src/pyv8c/tls_profiles.json)；算法名称和字段 allowlist 仍由当前 wreq 后端能力限制。
 
 ## 使用和取消预设
 

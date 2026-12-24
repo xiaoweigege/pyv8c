@@ -67,7 +67,7 @@ with Browser(
 
 ## 离线读取
 
-机器分析使用 JSONL。`TraceReader` 每次顺序读取文件，验证日志 CRC，不将整份文件载入内存：
+机器分析使用 JSONL。`TraceReader` 逐行读取普通 JSON 日志，筛选 `name="web_api.trace"` 的记录并返回 `fields`，无需将整份文件载入内存。无法解析的记录会报告对应行号。
 
 ```python
 from pyv8c import TraceReader

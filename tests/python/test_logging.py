@@ -2,6 +2,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -45,8 +46,36 @@ def test_relative_log_output_is_resolved_at_configuration_time(tmp_path, monkeyp
     with Browser(log=config) as browser:
         browser.logs.info("session started")
     assert "session started" in (tmp_path / "session.txt").read_text(encoding="utf-8")
-    assert (tmp_path / "session.txt.idx").is_file()
+    assert not (tmp_path / "session.txt.idx").exists()
     assert not list(elsewhere.iterdir())
+
+
+@pytest.mark.parametrize("format", ["loguru", "jsonl"])
+def test_writer_drains_published_batch_after_host_termination(tmp_path, format):
+    path = tmp_path / "terminated.log"
+    script = """
+import ctypes, sys
+from pyv8c import Browser, LogConfig
+browser = Browser(log=LogConfig(output=sys.argv[1], format=sys.argv[2]))
+for i in range(512):
+    receipt = browser.logs.write("before-exit", message=f"record-{i:04}", fields={"i": i})
+assert receipt.publish_sequence == 512
+ctypes.windll.kernel32.TerminateProcess(ctypes.windll.kernel32.GetCurrentProcess(), 0)
+"""
+    subprocess.run([sys.executable, "-I", "-c", script, str(path), format], check=True, timeout=20)
+    deadline = time.monotonic() + 10
+    while True:
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if len(lines) == 512 and text.endswith("\n"):
+            break
+        assert time.monotonic() < deadline, f"writer only wrote {len(lines)} records"
+        time.sleep(0.01)
+    if format == "jsonl":
+        assert [json.loads(line)["fields"]["i"] for line in lines] == list(range(512))
+    else:
+        assert all(f"record-{i:04} i={i}" in line for i, line in enumerate(lines))
+    assert not path.with_name(path.name + ".idx").exists()
 
 
 def test_logging_jsonl_and_async_publication(tmp_path, monkeypatch):
@@ -74,7 +103,7 @@ def test_logging_jsonl_and_async_publication(tmp_path, monkeypatch):
 
     asyncio.run(run())
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    first, started, success, error, critical = [row["event"] for row in rows]
+    first, started, success, error, critical = rows
     assert first["name"] == "test.async" and first["fields"] == {"ok": 1}
     assert started["name"] == "app.started" and started["message"] == "开始加载"
     assert started["level"] == "INFO" and started["function"] == "run"
@@ -121,7 +150,7 @@ assert logs.stats().console_dropped == 0
     text = result.stderr.decode("utf-8")
     assert not result.stdout and "\x1b[33;1mWARNING " in text and "\x1b[31;1mERROR   " in text
     assert text.count("控制台") == text.count("双输出") == 1
-    assert json.loads(path.read_bytes())["event"]["message"] == "双输出"
+    assert json.loads(path.read_bytes())["message"] == "双输出"
     assert list(tmp_path.iterdir()) == [path]
 
 
@@ -134,7 +163,7 @@ from pyv8c import Browser, LogConfig
 with Browser(log=LogConfig(console=True, output=sys.argv[1], format="jsonl")) as browser:
     logs = browser.logs
     for i in range(1024):
-        logs.write("blocked", message="x"*1024)
+        logs.write("blocked", message="x"*1024, fields={"i": i})
     assert logs.flush(timeout=5) == 1024
     assert logs.stats().durable == 1024
 assert logs.stats().console_dropped > 0
@@ -148,6 +177,6 @@ assert logs.stats().console_dropped > 0
         finally:
             if child.poll() is None:
                 child.kill()
-    assert [json.loads(line)["seq"] for line in path.read_bytes().splitlines()] == list(
-        range(1, 1025)
-    )
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [row["fields"]["i"] for row in rows] == list(range(1024))
+    assert all(row["message"] == "x" * 1024 for row in rows)

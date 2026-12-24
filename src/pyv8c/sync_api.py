@@ -92,12 +92,14 @@ def _input(value: Input | TransportInput) -> str | None:
 
 
 def _transport(
-    value: TransportInput, base: _pyv8c.Transport | None = None
+    value: TransportInput,
+    base: _pyv8c.Transport | None = None,
+    profiles: str | None = None,
 ) -> _pyv8c.Transport | None:
     if value is None and base is not None:
         return base
     if hasattr(_pyv8c, "Transport"):
-        return _pyv8c.Transport(_input(value), base)
+        return _pyv8c.Transport(_input(value), base, profiles)
     if value is not None:
         raise _pyv8c.NativeError("Network support was not built into this wheel")
     return None
@@ -108,6 +110,7 @@ class Browser:
         self,
         *,
         idl_path: str | PathLike[str] | None = None,
+        tls_profiles_path: str | PathLike[str] | None = None,
         environment: Input = None,
         transport: TransportInput = None,
         trace: bool | TraceConfig = False,
@@ -116,7 +119,12 @@ class Browser:
     ):
         _pyv8c.guard()
         self._trace = _resolve(trace)
-        self._transport = _transport(transport)
+        tls_profiles = (
+            Path(__file__).with_name("tls_profiles.json")
+            if tls_profiles_path is None
+            else Path(tls_profiles_path)
+        ).read_text(encoding="utf-8")
+        self._transport = _transport(transport, profiles=tls_profiles)
         default = Path(__file__).parent / "idl" / "idl.zip"
         raw = (default if idl_path is None else Path(idl_path)).read_bytes()
         self._idl = _pyv8c.FrozenIdl(raw)

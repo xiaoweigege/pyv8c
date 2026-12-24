@@ -2,8 +2,6 @@ use super::Event;
 use chrono::{Local, TimeZone, Utc};
 use std::io::{self, Write};
 
-pub(super) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
-
 #[derive(Default)]
 pub(in crate::logging) struct Clock {
     seconds: Option<u64>,
@@ -100,43 +98,10 @@ fn write_module(out: &mut Vec<u8>, module: &str) {
     out.extend_from_slice(remaining.as_bytes());
 }
 
-pub(super) fn jsonl(
-    out: &mut Vec<u8>,
-    sequence: u64,
-    event: &Event,
-    event_json: &mut Vec<u8>,
-) -> io::Result<()> {
-    let start = out.len();
-    event_json.clear();
-    serde_json::to_writer(&mut *event_json, event)?;
-    out.extend_from_slice(br#"{"v":1,"seq":"#);
-    out.extend_from_slice(sequence.to_string().as_bytes());
-    out.extend_from_slice(br#","event":"#);
-    out.extend_from_slice(event_json);
-    let crc = crc32fast::hash(&out[start..]);
-    out.extend_from_slice(br#","crc":"#);
-    out.extend_from_slice(crc.to_string().as_bytes());
-    out.extend_from_slice(&[b'}', 10]);
+pub(super) fn jsonl(out: &mut Vec<u8>, event: &Event) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, event)?;
+    out.push(b'\n');
     Ok(())
-}
-
-pub(super) fn index_record(
-    out: &mut Vec<u8>,
-    sequence: u64,
-    event: &Event,
-    offset: u64,
-    text: &[u8],
-) {
-    let start = out.len();
-    out.extend_from_slice(&sequence.to_le_bytes());
-    out.extend_from_slice(&event.run.to_le_bytes());
-    out.extend_from_slice(&(event.producer as u64).to_le_bytes());
-    out.extend_from_slice(&event.local.to_le_bytes());
-    out.extend_from_slice(&offset.to_le_bytes());
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crc32fast::hash(text).to_le_bytes());
-    debug_assert_eq!(out.len() - start, 48);
-    out.extend_from_slice(&crc32fast::hash(&out[start..]).to_le_bytes());
 }
 
 fn write_trace(
@@ -249,34 +214,16 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_checksum_and_event_payload_are_replayable() {
+    fn jsonl_is_one_plain_json_record_per_line() {
         let event = sample();
         let mut row = Vec::new();
-        jsonl(&mut row, 9, &event, &mut Vec::new()).unwrap();
+        jsonl(&mut row, &event).unwrap();
         assert!(row.ends_with(&[b'}', 10]));
-        let marker = row
-            .windows(7)
-            .rposition(|window| window == br#","crc":"#)
-            .unwrap();
-        let crc_text = std::str::from_utf8(&row[marker + 7..row.len() - 2]).unwrap();
-        assert_eq!(
-            crc_text.parse::<u32>().unwrap(),
-            crc32fast::hash(&row[..marker])
-        );
         let decoded: serde_json::Value = serde_json::from_slice(&row).unwrap();
-        assert_eq!(decoded["event"]["message"], "开始加载");
-        assert_eq!(decoded["event"]["fields"]["count"], 3);
-    }
-
-    #[test]
-    fn index_record_is_fixed_width_and_checksummed() {
-        let mut bytes = Vec::new();
-        index_record(&mut bytes, 9, &sample(), 42, b"body");
-        assert_eq!(bytes.len(), 52);
-        assert_eq!(
-            u32::from_le_bytes(bytes[48..52].try_into().unwrap()),
-            crc32fast::hash(&bytes[..48])
-        );
+        assert_eq!(decoded["message"], "开始加载");
+        assert_eq!(decoded["fields"]["count"], 3);
+        assert!(decoded.get("crc").is_none());
+        assert!(decoded.get("seq").is_none());
     }
 
     #[test]

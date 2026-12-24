@@ -311,8 +311,6 @@ class Logs(_Logger[LogReceipt]):
         if not isinstance(config, LogConfig):
             raise TypeError("log must be a LogConfig or None")
         self._paths = [] if config.output is None else [Path(config.output)]
-        if config.output is not None and config.format == "loguru":
-            self._paths.append(Path(str(config.output) + ".idx"))
         if executor is None:
             self._opening = Future()
             self._publisher = self._open(config)

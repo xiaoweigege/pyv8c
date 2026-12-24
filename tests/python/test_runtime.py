@@ -53,6 +53,37 @@ def test_transport_snapshots_and_profile_isolation(tmp_path):
             browser.new_profile(transport={"tls": {"verify": False}})
         assert second.transport["read_timeout_ms"] == 500
 
+
+def test_tls_profile_catalog_is_loaded_per_browser(tmp_path):
+    profiles = tmp_path / "tls_profiles.json"
+    profiles.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "profiles": {
+                    "local_test": {
+                        "metadata": {"browser": "Fixture", "version": "1"},
+                        "tls": {"grease": False, "curves": ["P-256"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with Browser(tls_profiles_path=profiles) as custom:
+        assert custom.transport_capabilities["tls_profiles"] == ["local_test"]
+        assert custom.new_profile(transport={"tls_profile": "local_test"}).transport["tls"][
+            "curves"
+        ] == ["P-256"]
+        with pytest.raises(NativeError, match="unsupported transport.tls_profile"):
+            custom.new_profile(transport={"tls_profile": "chrome154"})
+    with Browser() as default:
+        assert set(default.transport_capabilities["tls_profiles"]) == {"chrome145", "chrome154"}
+
+    profiles.write_text('{"schema_version":1,"schema_version":1,"profiles":{}}', encoding="utf-8")
+    with pytest.raises(NativeError, match="invalid TLS profiles"):
+        Browser(tls_profiles_path=profiles)
+
     async def concurrent_profiles():
         options = {"proxy": "http://127.0.0.1:1"}
         async with AsyncBrowser(transport=options) as browser:

@@ -30,7 +30,7 @@ class TLSOptions(TypedDict, total=False):
 class Transport(TypedDict, total=False):
     """Common transport settings plus optional advanced TLS controls."""
 
-    tls_profile: Literal["chrome145", "chrome154"] | None
+    tls_profile: str | None
     tls: TLSOptions
     connect_timeout_ms: int | None
     read_timeout_ms: int | None
@@ -44,7 +44,7 @@ class TransportCapabilities(TypedDict):
     proxy_schemes: list[str]
     timeout_fields: list[str]
     tls_versions: list[str]
-    tls_profiles: list[Literal["chrome145", "chrome154"]]
+    tls_profiles: list[str]
     tls_fields: list[str]
     cipher_suites: CipherSuites
     curves: list[str]

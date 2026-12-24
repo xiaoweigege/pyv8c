@@ -943,8 +943,8 @@ def check_logging():
             assert browser.logs is not None
             browser.logs.write("app.json", fields={"ok": True})
         records = [json.loads(line) for line in json_path.read_text(encoding="utf-8").splitlines()]
-        assert len(records) == 1 and records[0]["event"]["name"] == "app.json"
-        assert records[0]["event"]["fields"] == {"ok": True}
+        assert len(records) == 1 and records[0]["name"] == "app.json"
+        assert records[0]["fields"] == {"ok": True}
 
         crash_path = root / "crash" / "published.log"
         script = """import ctypes, json, os
@@ -979,6 +979,7 @@ ctypes.windll.kernel32.TerminateProcess(ctypes.windll.kernel32.GetCurrentProcess
             time.sleep(0.05)
         lines = crash_path.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1 and "app.before_crash" in lines[0]
+        assert not Path(str(crash_path) + ".idx").exists()
 
 
 async def check_async():

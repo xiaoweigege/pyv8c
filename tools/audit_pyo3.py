@@ -45,6 +45,7 @@ def wheel_manifest(path: Path):
             "pyv8c_engine.dll",
             "idl/idl.zip",
             "envs/default.json",
+            "tls_profiles.json",
             "icudtl.dat",
         }
         if not required <= package.keys():
@@ -161,6 +162,7 @@ def main():
     default_files = {
         "idl/idl.zip": repo / "idls" / f"{default_version}.zip",
         "envs/default.json": repo / "envs" / f"{default_version}.json",
+        "tls_profiles.json": source_root / "pyv8c" / "tls_profiles.json",
     }
     for member, path in default_files.items():
         if digest(path) != package_hashes[member]:
