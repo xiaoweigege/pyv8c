@@ -9,7 +9,7 @@
 | 控制台和文件 | `LogConfig(output=path, console=True)` |
 | 彩色控制台和 JSONL 文件 | `LogConfig(output=path, format="jsonl", console=True)` |
 
-`output` 支持绝对路径和相对路径。相对路径会在创建配置时按当前工作目录解析并固定，之后切换工作目录不会改变日志位置。`console` 默认为 `False`，构造 `LogConfig` 时至少选一个目标。文件默认为 Loguru 风格的 UTF-8 纯文本；不会创建配套索引文件。JSONL 文件每行是一条独立 JSON 日志记录。`format` 只控制文件，文件名后缀不会切换格式。避免多个 Browser 同时写同一个文件或与 Trace 共用路径。
+`output` 支持绝对路径和相对路径。相对路径会在创建配置时按当前工作目录解析并固定，之后切换工作目录不会改变日志位置。`console` 默认为 `False`，构造 `LogConfig` 时至少选一个目标。文件默认为 Loguru 风格的 UTF-8 纯文本；不会创建配套索引文件。JSONL 文件每行是一条独立 JSON 日志记录。`format` 只控制文件，文件名后缀不会切换格式。为不同 Browser 使用不同文件；同一 Browser 的应用日志和 Trace 共用此输出配置。
 
 JSONL 的 `name`、`message`、`level`、`module`、`function`、`line`、`ts_us` 和 `fields` 直接位于记录顶层。`run`、`producer`、`local` 表示发布来源和当前运行内的顺序，用于关联记录。重新打开日志时直接追加，不读取原文件，也不重建跨运行序号。
 
@@ -18,7 +18,7 @@ JSONL 的 `name`、`message`、`level`、`module`、`function`、`line`、`ts_us
 ```python
 from pyv8c import Browser, LogConfig
 
-with Browser(log=LogConfig(console=True, output="session.txt", level="DEBUG")) as browser:
+with Browser(log=LogConfig(console=True, output="pyv8c.log", level="DEBUG")) as browser:
     page = browser.new_page()
     language = page.evaluate("navigator.language")
     logs = browser.logs

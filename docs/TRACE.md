@@ -1,6 +1,6 @@
 # Web API Trace
 
-Trace 记录 IDL 绑定调用和可选的深度属性探针。Trace 仅负责选择与采集；Browser 日志系统负责传输、文件、终端和关闭。记录直接从 V8 owner 交给 Browser 级 Rust writer，不需要 Python 轮询或手动批次读取。
+Trace 记录 IDL 绑定调用和可选的深度属性探针。Trace 仅负责选择与采集；Browser 日志系统负责传输、文件、终端和关闭。记录自动交给 Browser 日志系统，不需要轮询或手动读取批次。
 
 ## 使用
 
@@ -21,7 +21,7 @@ from pyv8c import Browser, LogConfig
 
 with Browser(
     trace=True,
-    log=LogConfig(output="session.jsonl", format="jsonl"),
+    log=LogConfig(output="trace.jsonl", format="jsonl"),
 ) as browser:
     page = browser.new_page()
     page.evaluate("navigator.language", filename="startup.js")
@@ -36,7 +36,7 @@ Trace 与应用日志共用同一个 Browser writer。`browser.logs.flush()` 是
 from pyv8c import Browser, LogConfig, TraceConfig
 
 with Browser(
-    log=LogConfig(output="session.log", console=True),
+    log=LogConfig(output="trace.log", console=True),
     trace=TraceConfig(
         mode="deep",
         interfaces=["Document", "Navigator", "DOMRect"],
@@ -72,7 +72,7 @@ with Browser(
 ```python
 from pyv8c import TraceReader
 
-reader = TraceReader("session.jsonl")
+reader = TraceReader("trace.jsonl")
 for event in reader.events(interface="Navigator"):
     print(event["phase"], event["member"], event["value"], event["script"])
 
@@ -93,5 +93,3 @@ Loguru 文本用于终端人工查看。需要字段级分析时使用 JSONL。�
 保证范围为“宿主单独异常退出后，writer 仍运行且文件系统可写”的已发布记录。尚未完整发布的当前事件、writer 同时被终止、磁盘故障和断电不在该保证内。
 
 Trace 写进标准错误或日志文件时仍可能暴露脚本 URL 和非敏感返回值；筛选接口和脚本，妥善保护输出文件。Trace 默认关闭，未启用时不增加采集。
-
-V8 adapter 位于 [trace.cpp](../src/cpp/bridge/trace.cpp)，Rust 收集与过滤位于 [trace](../src/rust/bindings/src/trace/mod.rs)，writer 格式位于 [format.rs](../src/rust/logging/src/logging/journal/format.rs)。`TraceReader` 位于 [trace.py](../src/pyv8c/trace.py)。

@@ -1,6 +1,6 @@
 # 开发规范
 
-> 先读 [AGENTS.md](../AGENTS.md)。新增普通成员若需要改 C++ 或 ABI，先说明缺少哪种通用 V8 能力、由谁拥有状态、何时释放。不能把方法名改成专用枚举绕过边界。
+> 先读 [AGENTS.md](../../AGENTS.md)。新增普通成员若需要改 C++ 或 ABI，先说明缺少哪种通用 V8 能力、由谁拥有状态、何时释放。不能把方法名改成专用枚举绕过边界。
 
 本文件用于约束新增功能，使实现继续符合[当前架构](ARCHITECTURE.md)。如果需求似乎必须打破以下边界，先更新架构方案并说明所有权变化，再开始改功能代码。
 
@@ -11,7 +11,7 @@
 3. **优先走通用绑定计划。** 在 Rust bindings/Web capability 中声明成员、参数与结果，由 linker 关联 IDL。已有类型组合的普通方法不新增 C++ method switch、固定 ABI 字段或 Python 转发。
 4. **只在 V8 确实需要时加 adapter。** 对 JS 对象身份、回调、Promise resolver、特殊属性拦截、跨 Realm wrapper 等 V8 能力，C++ 只做转换与执行；Rust 仍决定业务状态、route、校验、调度和生命周期。
 5. **把未实现状态写清楚。** 正确安装形状不代表接口可用。缺少实现时使用[统一占位策略](IDL.md#未实现成员)，不增加成员级空方法。不要把非法构造、参数错误、显式覆盖异常或领域返回的 NotSupportedError 转成占位值。
-6. **补最小行为回归并更新覆盖说明。** 覆盖正常输入及相关 receiver、异常、身份、关闭/导航替换场景。更新 WEB-API-BRIDGE-COVERAGE.md，写明哪些还未实现。
+6. **补最小行为回归并更新覆盖说明。** 覆盖正常输入及相关 receiver、异常、身份、关闭/导航替换场景。更新 ../FEATURES.md，写明哪些还未实现。
 
 ## 所有权、并发与错误
 
@@ -40,7 +40,7 @@ Windows x64 使用 MSVC、Ninja、CMake、LLVM/Clang、Git、Perl 和 rustup。�
 
 只有准备依赖需要联网。脚本优先检查离线缓存，缺失时通过临时浅仓库获取 btls-sys 指定的 BoringSSL 提交。正式构建从 Cargo 的 Git 检出导出独立副本，让 btls-sys 在副本内打补丁和编译。Clippy、Rust 测试与 wheel 共用 `python-target/boringssl` 下的库和头文件。不要自行设置 `BORING_BSSL_*`，也不要并行向同一构建目录写入。
 
-升级网络依赖时，按上游锁文件一起核对 core 的 wreq、根清单中的 btls 三个包、http2 和 netty 的完整 Git 修订。核对 btls-sys 中 `deps/boringssl` 的 gitlink，按需更新 `tools/fetch_rust.py` 的 `REVISION`。检查 Cargo.lock 的变更范围及实际启用的 feature，然后运行下方完整验收、[本地 HTTPS 回环](NETWORK-TLS-PRESETS.md#本地-https-互操作验证)和整页对照。生产依赖图以根工作区为准，`tools/tls` 只包含正式 wheel 的本机回环验证、Chrome profile 生成脚本和测试夹具，不进入生产依赖图。
+升级网络依赖时，按上游锁文件一起核对 core 的 wreq、根清单中的 btls 三个包、http2 和 netty 的完整 Git 修订。核对 btls-sys 中 `deps/boringssl` 的 gitlink，按需更新 `tools/fetch_rust.py` 的 `REVISION`。检查 Cargo.lock 的变更范围及实际启用的 feature，然后运行下方完整验收、[本地 HTTPS 回环](NETWORK-TESTING.md)和整页对照。生产依赖图以根工作区为准，`tools/tls` 只包含正式 wheel 的本机回环验证、Chrome profile 生成脚本和测试夹具，不进入生产依赖图。
 
 ## 验收流程
 

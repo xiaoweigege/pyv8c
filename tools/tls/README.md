@@ -49,4 +49,4 @@ python tools/tls/verify_mldsa.py --python build/runtime-ninja/verify-315/Scripts
 python tools/tls/verify_certificate.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/certificate-315.json
 ```
 
-版本要求、参数和验收边界见[网络 TLS 预设文档](../../docs/NETWORK-TLS-PRESETS.md#本地-https-互操作验证)。
+版本要求、参数和验收边界见[网络与 TLS 验证文档](../../docs/development/NETWORK-TESTING.md#本地-https-互操作验证)。

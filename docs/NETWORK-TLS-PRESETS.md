@@ -1,4 +1,4 @@
-# TLS 预设与 HTTPS 验证
+# TLS 配置与预设
 
 TLS 预设数据保存在包内的 `tls_profiles.json`，不是 Rust 代码中的 Chrome 参数常量。可以用 `Browser(tls_profiles_path=...)` 在 Browser 创建时加载自定义目录；参见[网络配置](NETWORK.md)。文件采用 `schema_version: 1`，每个 profile 包含 `metadata` 和 `tls`。Rust 会拒绝重复 JSON 键、未知字段、无效算法和冲突设置。
 
@@ -74,29 +74,17 @@ Browser 或 Profile 直接指定的 `tls.trust_anchors` 优先于上述规则。
 
 需要为本机安装的 Chrome 新版本生成 profile 时，使用 [generate_profile.py](../tools/tls/generate_profile.py)。该工具通过本地回环服务捕获实际 ClientHello 并映射成目录格式；它不下载浏览器，也不从旧 profile 推测新参数。默认输出到标准输出，可用 `--output build/tls-profiles/chrome159.json` 保存独立目录。先用 pyv8c 加载并校验生成结果，再使用 `compare_profiles.py` 与同一台 Chrome 对照；确认后才用 `--update-catalog src/pyv8c/tls_profiles.json` 写入内置目录。完整用法见 [tools/tls/README.md](../tools/tls/README.md#从本机-chrome-生成-profile)。
 
-| 预设 | TLS 1.3 签名偏好 | 签名算法 GREASE | Brotli 证书压缩 |
-| --- | --- | --- | --- |
-| `chrome145` | 原有的 ECDSA、RSA 列表 | 关闭 | 开启 |
-| `chrome154` | 优先 ML-DSA-44、65、87，保留上述列表 | 开启 | 开启 |
+| 预设 | 采样版本 | TLS 1.2 / 1.3 套件数 | 签名算法 GREASE | 信任锚 ID 数 |
+| --- | --- | --- | --- | --- |
+| `chrome145` | 145.0.7632.162 | 12 / 3 | 关闭 | 0 |
+| `chrome154` | 154.0.8030.0 | 12 / 3 | 开启 | 28 |
+| `chrome159` | 159.0.8154.113 | 12 / 3 | 开启 | 28 |
 
-两种[内置预设](../src/pyv8c/tls_profiles.json)均声明 ALPN `h2, http/1.1`、ALPS `h2`（17613）、OCSP、SCT 和 ECH GREASE，启用会话缓存、一般 GREASE 和扩展随机排列。只指定 `alpn_protocols: ["http/1.1"]` 或 `[]` 时，Rust 会清除与之冲突的预设 ALPS；显式指定的 ALPS 仍需满足 ALPN 约束。
+三份[内置预设](../src/pyv8c/tls_profiles.json)均声明 ALPN `h2, http/1.1`、ALPS `h2`（17613）、OCSP、SCT 和 ECH GREASE，启用会话缓存、一般 GREASE、扩展随机排列与 Brotli 证书压缩。154 和 159 的签名偏好优先列出 ML-DSA-44、65、87。预设取值以 JSON 为准。
 
-`chrome154` 的信任锚 ID 取 Chrome 154 声明与当前 `webpki-root-certs 1.0.12` 的交集。根据 Chromium 154 的 `net/data/ssl/chrome_root_store/root_store.textproto` 把 ID 映射到证书 SHA-256，然后与打包根证书的 DER 摘要核对。更新根库时需要重新核对。该预设在 JSON 中选择 `profile_roots`，更换 CA 时会省略预设 ID。
+154 和 159 的信任锚采用 `profile_roots` 作用域；更换 CA 后省略预设 ID。信任锚是证书选择提示，不能视为额外受信根。只指定 `alpn_protocols: ["http/1.1"]` 或 `[]` 时，会清除与之冲突的预设 ALPS；显式指定的 ALPS 仍需满足 ALPN 约束。
 
-### 本机 Chrome 对照
-
-使用 [compare_profiles.py](../tools/tls/compare_profiles.py) 串行启动 Windows Chrome for Testing 145.0.7632.162 和 154.0.8030.0。每版、每种 Python 模式分别对 `localhost` 和 `127.0.0.1` 各测 5 轮。两端使用同一临时证书、相同服务代码和独立监听端口。pyv8c 先采集默认信任库拒绝临时证书前发出的 ClientHello，再用临时 CA 完成握手和重连。服务端只接受 HTTP/1.1，每次响应后关闭 TCP；HTTP/2 互操作由独立回环用例验证。
-
-| 默认首次握手 | Chrome 145 | Chrome 154 |
-| --- | --- | --- |
-| 缺少或多出的扩展编号（归一化 GREASE） | 无 | 无 |
-| 非 GREASE 套件数（Chrome / pyv8c） | 15 / 15 | 15 / 15 |
-| 信任锚 ID 数（Chrome / pyv8c） | 0 / 0 | 28 / 28 |
-| 归一化 GREASE 和随机扩展排列后的字段差异 | 无 | 无 |
-
-两份预设按 JSON 中的列表发送各自声明的套件。Chrome 145 和 154 的实测 TLS 1.2 列表均包含 12 项，其中有 CBC 和静态 RSA 套件；两份预设都按抓取顺序发送这些套件。145 不发送信任锚扩展，154 发送实测的 28 个 ID。使用同一临时 CA 和回环服务、对 GREASE 值和随机扩展排列作归一化后，两份预设在 `localhost` 与 `127.0.0.1` 的 ClientHello 字段对照均为零差异；每种地址下 5 轮新握手和恢复握手均成功。GREASE 数值及扩展排列每次连接都会变化，因而原始字节和未归一化列表顺序不保证相同。
-
-在临时 CA 场景下，Chrome 154 仍发送自身的信任锚 ID，pyv8c 会按上面的规则省略该扩展。两个预设在 3.15 和 3.15t 上分别各有 10/10 次重连成功恢复 TLS 1.3 会话。运行命令见[回环验证说明](../tools/tls/README.md#运行)。
+本地 ClientHello 对照会归一化 GREASE 值、扩展随机顺序及信任锚排列；字段相同不能推断随机载荷、完整 TLS 行为或 HTTP 网络栈相同。[开发验证说明](development/NETWORK-TESTING.md)说明采样与真实握手的边界。
 
 ## 使用和取消预设
 
@@ -131,7 +119,7 @@ with Browser(transport={"tls": {"cipher_suites": {"tls13": ["TLS_AES_128_GCM_SHA
     print(browser.transport_capabilities["cipher_suites"])
 ```
 
-所有高级字段均放在 `transport["tls"]` 下。算法名、组名和支持的扩展名以当前 wheel 的 `browser.transport_capabilities` 为准。新增字段直接映射当前锁定的 wreq；它们不会启用 wreq-util 的 HTTP/2 参数或默认请求头。
+所有高级字段均放在 `transport["tls"]` 下。算法名、组名和支持的扩展名以当前 wheel 的 `browser.transport_capabilities` 为准。这些字段映射当前锁定的 wreq；它们不会启用 wreq-util 的 HTTP/2 参数或默认请求头。
 
 | 字段 | 规则 |
 | --- | --- |
@@ -163,30 +151,3 @@ Profile 将 `max_version` 限制为 `"1.2"` 时，Rust 自动移除仅由预设�
 `wreq-python` 的配置名与锁定版 Rust API 并非一一对应。当前不提供 AES 硬件覆盖、`preserve_tls13_cipher_list`、HTTP/3、任意扩展字节或 HTTP/2 SETTINGS 配置。TLS 1.3 套件使用 `cipher_suites.tls13`；证书压缩只接入了 Brotli。
 
 当前 wreq 用同一份 `sigalgs` 配置签名及验签偏好，不能为两者单独设置不同列表。这里验证的是服务端证书链与握手签名，不包括客户端证书认证。压缩证书的解压输出最多 100 KiB，且必须与声明长度一致。普通和压缩证书使用同一套证书链与主机名校验。
-
-## 本地 HTTPS 互操作验证
-
-在仓库根目录运行[回环验证脚本](../tools/tls/verify_transport.py)和[套件范围验证脚本](../tools/tls/verify_cipher_suites.py)。驱动 Python 需安装 `cryptography`，`node` 需在 PATH 中；`--python` 指向已经安装待测 wheel 的解释器。以下示例使用两个独立环境，按本机路径替换。
-
-```powershell
-python tools/tls/verify_transport.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/transport-315.json
-python tools/tls/verify_transport.py --python build/runtime-ninja/verify-315t/Scripts/python.exe --output build/transport-315t.json
-python tools/tls/verify_cipher_suites.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/cipher-suites-315.json
-python tools/tls/verify_cipher_suites.py --python build/runtime-ninja/verify-315t/Scripts/python.exe --output build/cipher-suites-315t.json
-```
-
-脚本使用临时证书和本机回环服务，检查 TLS 1.2/1.3、单独指定 TLS 1.3 套件、HTTP/2、gzip、代理隧道、连接复用与隔离，以及协议不兼容、证书不受信、主机名不符时的失败。它还检查响应停顿与持续读取的区别、操作超时和取消关闭后的连接释放。套件范围脚本逐项写入后端识别的 TLS 1.2/1.3 列表，通过抓取 ClientHello 确认是否实际发送，并尝试使用匹配的本地服务端套件完成握手。报告将 ClientHello 可见性、握手成功和服务端/套件不兼容分开记录；当前 wreq 没有 PSK 密钥回调，因此 PSK 套件会被后端在 ClientHello 之前停用并单独计数。
-
-当前 Windows 构建的清单为 29 个 TLS 1.2 套件和 3 个 TLS 1.3 套件。逐项回环结果（CPython 3.15 与 3.15t 相同）是 27 个套件完成真实握手，5 个 PSK 套件在没有 PSK 客户端回调时由 BoringSSL 在 ClientHello 前停用；没有套件被 pyv8c 的配置校验拒绝。
-
-结果中 `protocols` 与 `tls13_independent` 是服务端实际协商结果。`client_hello.extended` 记录自定义预设及覆盖值。服务端每次响应后关闭 TCP，`first`、`resumed`、`isolated` 通过服务端的 `session_reused` 区分首次握手、同一 Profile 恢复、新 Profile 独立握手。`protocols` 子项检查强制 ALPN 后实际使用的 HTTP 版本。ALPS、ECH GREASE、OCSP/SCT 请求、委托凭据、信任锚、记录大小与填充验证的是 ClientHello 声明，不表示服务端协商或履行了这些请求。
-
-另有两项专项验证，以下命令使用同一个已安装 wheel 的环境；切换 `verify-315t` 可复测自由线程模式。
-
-```powershell
-python tools/tls/verify_mldsa.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/mldsa-315.json
-python tools/tls/verify_certificate.py --python build/runtime-ninja/verify-315/Scripts/python.exe --output build/certificate-315.json
-```
-
-- [签名与证书链](../tools/tls/verify_mldsa.py)：需要 OpenSSL 3.5+ 命令行（可用 `--openssl` 指定）和带相应 SSL 支持的 Python 3.15。临时 CA 签发独立叶证书，服务端记录 `CertificateVerify` 所选算法，另测不受信、主机名不匹配和无共同签名算法。
-- [证书压缩](../tools/tls/verify_certificate.py)：需要 MSVC、PowerShell、Node.js 和驱动环境的 `cryptography`。使用本地构建的 BoringSSL 缓存，可用 `--boringssl` 指定含 `include/` 和 `lib/` 的目录。临时服务端验证普通证书、压缩证书和错误消息，不进入生产 SDK。

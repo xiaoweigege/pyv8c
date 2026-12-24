@@ -6,13 +6,13 @@ pyv8c 有公开 SDK ABI 和仅供 Engine 内部使用的桥接 ABI。ABI 是跨 
 
 | 用途 | 声明 | 规则 |
 | --- | --- | --- |
-| Python/Rust Host SDK | [host_abi.h](../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
-| 资源提交视图 | [resource_abi.h](../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
-| Engine 内部 C ABI | [host.h](../src/abi/host.h) | 内部版本 `0x4e52000e`。`nr_engine_profile_create` 和 `nr_engine_profile_destroy` 在引擎 DLL 内配对分配与释放不透明句柄。`nr_engine_create` 只在调用期间借用该句柄，页面会话在 Rust 内取得共享引用。每个 Engine 创建参数包含执行体 ID、入口 URL 及 owner 唤醒回调；页面使用 ID 0。源码和 URL 在调用中借用；唤醒及日志回调上下文由 Host 持有至 `nr_engine_destroy` 返回，日志 sink 只把普通 UTF-8 数据发布进 Browser 共享日志环，不调用 JS/Python。`nr_engine_eval` 可选择是否将结果转成字符串。Trace 配置带模式，首次文档提交前生效；Web API Trace 记录在 owner 上编码后借用日志 sink 交给 Browser writer，sink 返回是否已发布，不能把 V8 Handle 或计划内指针传出调用。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_task_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务，`UINT64_MAX - 1` 表示 owner 需提取资源命令，`UINT64_MAX - 2` 为一次性顶层加载完成通知，`UINT64_MAX - 3` 要求 owner 有序退出。`nr_engine_task_run` 在 owner 上最多执行一个到期任务。 |
-| IDL Binding Plan | [bridge.h](../src/abi/bridge.h) | 内部计划版本 15。`Interface` 大小为 60 字节，包含具名拦截器的 `NonMasking` 安装策略。参数标志区分有限单精度、有限双精度、无限制数值和宽松字典转换。Window 和 DedicatedWorker 选择独立的全局接口表，Realm 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及按操作区分的索引/具名属性策略，Service、Data、Effect 槽按起点和数量引用同一份只读参数表，回调输入类型在链接阶段确定。最少实参数、单例缓存位置和 Promise 返回契约分别存放。 |
-| Trace 快照 | [trace.h](../src/abi/trace.h) | TraceInput、可选 TraceProperty 和键值切片只在同步记录时借用。Rust 按页持有值快照。报告和批次文本由 Rust 在本次控制调用内生成，Host 的同步 sink 复制后即释放临时缓冲。可选接口探针掩码由 Rust 记录器持有，建页后只读，关闭时释放。 |
-| 数据对象 | [data.h](../src/abi/data.h) | `Route::Data` 的 `Slot.first/count` 引用参数树顶层连续区间，`required` 是最低参数数。`DataArg` 描述输入片段，`DataReply` 描述返回值和需要释放的原生存储。 |
-| V8 effects | [effects.h](../src/abi/effects.h) | Rust 决定事件路径、监听器顺序、回调检查点、观察记录 ID 批次和任务选择，C++ 执行 V8 操作。 |
+| Python/Rust Host SDK | [host_abi.h](../../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
+| 资源提交视图 | [resource_abi.h](../../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
+| Engine 内部 C ABI | [host.h](../../src/abi/host.h) | 内部版本 `0x4e52000e`。`nr_engine_profile_create` 和 `nr_engine_profile_destroy` 在引擎 DLL 内配对分配与释放不透明句柄。`nr_engine_create` 只在调用期间借用该句柄，页面会话在 Rust 内取得共享引用。每个 Engine 创建参数包含执行体 ID、入口 URL 及 owner 唤醒回调；页面使用 ID 0。源码和 URL 在调用中借用；唤醒及日志回调上下文由 Host 持有至 `nr_engine_destroy` 返回，日志 sink 只把普通 UTF-8 数据发布进 Browser 共享日志环，不调用 JS/Python。`nr_engine_eval` 可选择是否将结果转成字符串。Trace 配置带模式，首次文档提交前生效；Web API Trace 记录在 owner 上编码后借用日志 sink 交给 Browser writer，sink 返回是否已发布，不能把 V8 Handle 或计划内指针传出调用。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_task_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务，`UINT64_MAX - 1` 表示 owner 需提取资源命令，`UINT64_MAX - 2` 为一次性顶层加载完成通知，`UINT64_MAX - 3` 要求 owner 有序退出。`nr_engine_task_run` 在 owner 上最多执行一个到期任务。 |
+| IDL Binding Plan | [bridge.h](../../src/abi/bridge.h) | 内部计划版本 15。`Interface` 大小为 60 字节，包含具名拦截器的 `NonMasking` 安装策略。参数标志区分有限单精度、有限双精度、无限制数值和宽松字典转换。Window 和 DedicatedWorker 选择独立的全局接口表，Realm 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及按操作区分的索引/具名属性策略，Service、Data、Effect 槽按起点和数量引用同一份只读参数表，回调输入类型在链接阶段确定。最少实参数、单例缓存位置和 Promise 返回契约分别存放。 |
+| Trace 快照 | [trace.h](../../src/abi/trace.h) | TraceInput、可选 TraceProperty 和键值切片只在同步记录时借用。Rust 按页持有值快照。报告和批次文本由 Rust 在本次控制调用内生成，Host 的同步 sink 复制后即释放临时缓冲。可选接口探针掩码由 Rust 记录器持有，建页后只读，关闭时释放。 |
+| 数据对象 | [data.h](../../src/abi/data.h) | `Route::Data` 的 `Slot.first/count` 引用参数树顶层连续区间，`required` 是最低参数数。`DataArg` 描述输入片段，`DataReply` 描述返回值和需要释放的原生存储。 |
+| V8 effects | [effects.h](../../src/abi/effects.h) | Rust 决定事件路径、监听器顺序、回调检查点、观察记录 ID 批次和任务选择，C++ 执行 V8 操作。 |
 
 Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等对应组件。tools/check_layout.py 审查正式源码边界和独立 crate 的依赖图；跨语言结构的 size、alignment 与关键 offset 由 C++ static_assert 和对应 Rust/ABI 编译测试锁定。
 
@@ -40,7 +40,7 @@ Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等
 - HostReply 数据属于产生它的 Runtime DLL。读取后必须通过 nr_reply_free() 恰好释放一次，不得用 Python、Rust 或另一个 CRT 的 allocator 释放。
 - 回调参数及输出必须按长度读取，不能依赖 NUL 结尾。零长度 buffer 按结构契约处理。
 - Runtime/Engine opaque pointer 必须在使用期间存活；close 后销毁，禁止与 destroy 并发访问。owner 检查不能修复悬空指针。
-- [PyO3 回调表](../src/rust/pyv8c/src/callbacks.rs)只在主解释器扩展内持有回调引用。显式覆盖、loader、interceptor 和异步完成通知的闭包持有不可复制的 CallbackId。调用时先附加解释器，在锁内取本地引用，解锁后才执行 Python 或格式化异常。闭包销毁时撤销 ID，在锁外释放引用，包含取消和提交失败。
+- [PyO3 回调表](../../src/rust/pyv8c/src/callbacks.rs)只在主解释器扩展内持有回调引用。显式覆盖、loader、interceptor 和异步完成通知的闭包持有不可复制的 CallbackId。调用时先附加解释器，在锁内取本地引用，解锁后才执行 Python 或格式化异常。闭包销毁时撤销 ID，在锁外释放引用，包含取消和提交失败。
 - JS/V8 Handle、Context、Python object 不跨线程。跨线程只交付 bytes、字符串、ID、ticket、deadline 和取消通知。
 - 宿主请求只发布一次完成结果。`Operation::result_ref` 在操作存活期间借用不可变响应，PyO3 和 SDK 在各自的返回边界复制；取消、超时或释放某个等待者不能移动其他等待者的结果。
 - Rust panic 或 C++ exception 不得穿过 C ABI；JS exception 和 V8 termination 在 owner 执行边界转换与传播。

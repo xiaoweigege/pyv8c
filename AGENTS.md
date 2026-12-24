@@ -1,6 +1,6 @@
 # pyv8c 开发必读
 
-改动前读 [架构边界](docs/ARCHITECTURE.md#不能越过的边界) 和 [开发规范](docs/DEVELOPMENT.md)。以下约束适用于整个仓库，包括新增 API、重构、性能优化与生成代码。
+改动前读 [架构边界](docs/development/ARCHITECTURE.md#不能越过的边界) 和 [开发规范](docs/development/DEVELOPMENT.md)。以下约束适用于整个仓库，包括新增 API、重构、性能优化与生成代码。
 
 **验收红线：已有参数、结果和引擎能力足够时，新增普通 Web API 只改 Rust。** 若必须改 C++ 或 ABI，先指出缺少的通用引擎能力、所有权、释放路径；不能把成员名换成枚举绕过约束。
 
