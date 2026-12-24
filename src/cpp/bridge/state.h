@@ -33,6 +33,9 @@ struct State {
   v8::Local<v8::Context> FindContext(Id) const;
   v8::Local<v8::Context> Install(v8::MicrotaskQueue*, Id realm, v8::Local<v8::Object> proxy = {});
   void Mount(v8::Local<v8::Context>, std::string_view);
+  // Clear engine-owned strong callback roots after Rust has retired the Realm.
+  void ClearRealmHandles(v8::Local<v8::Context>) noexcept;
+  void ReleaseWrapper(std::uint64_t) noexcept;
   void CreateContext(v8::Local<v8::Context>, Id replace);
   Result RunLoad(Id origin, bool nested);
   static void Protect(v8::Local<v8::ObjectTemplate>);

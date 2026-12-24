@@ -1,19 +1,22 @@
 //! One page or dedicated worker owner. The active interrupt is published and retired under the
 //! same lock as submission/close. Never hold that lock across V8 or I/O.
+mod execution;
+#[cfg(feature = "navigation")]
+mod navigation;
 mod resources;
 #[cfg(feature = "navigation")]
 mod worker;
 
-#[cfg(feature = "navigation")]
-use crate::navigation::Load;
 use crate::{
     Override,
-    engine::{Interrupt, Session, TaskError, TaskWait},
+    engine::{Interrupt, Session},
     in_callback,
     logging::LogContext,
-    operation::{Operation, Slot},
+    operation::{Operation, OperationId, Slot},
     platform::{Clock, Watch},
 };
+#[cfg(feature = "navigation")]
+use navigation::Load;
 #[cfg(feature = "navigation")]
 use pyv8c_core::{Cancel, Document, Request, Response, Session as Network};
 #[cfg(not(feature = "navigation"))]
@@ -72,10 +75,10 @@ enum Message {
     #[cfg(feature = "navigation")]
     Resource(resources::Delivery),
     #[cfg(feature = "navigation")]
-    CancelLoad(u64),
+    CancelLoad(OperationId),
 }
 struct Job {
-    id: u64,
+    id: OperationId,
     work: Work,
     deadline: Option<Instant>,
 }
@@ -107,7 +110,7 @@ impl RequestTicket {
             result
         });
     }
-    fn retire(requests: HashMap<u64, Self>, error: Error) {
+    fn retire(requests: HashMap<OperationId, Self>, error: Error) {
         // Stop every transport before notifying even the first subscriber.
         for request in requests.values() {
             request.cancel.cancel();
@@ -125,15 +128,15 @@ pub(super) struct WorkerOwner {
 #[derive(Default)]
 pub(crate) struct State {
     pending: Option<Arc<mpsc::Sender<Message>>>,
-    active: Option<(u64, Interrupt)>,
+    active: Option<(OperationId, Interrupt)>,
     next: u64,
-    jobs: HashMap<u64, Waiting>,
+    jobs: HashMap<OperationId, Waiting>,
     #[cfg(feature = "navigation")]
-    navigation: Option<(u64, Cancel)>,
+    navigation: Option<(OperationId, Cancel)>,
     #[cfg(feature = "navigation")]
     loading: Option<Load>,
     #[cfg(feature = "navigation")]
-    requests: HashMap<u64, RequestTicket>,
+    requests: HashMap<OperationId, RequestTicket>,
     #[cfg(feature = "navigation")]
     generation: u64,
     #[cfg(feature = "navigation")]
@@ -174,7 +177,7 @@ impl State {
         RequestTicket::retire(stale, Error::StaleDocument);
         generation
     }
-    fn ticket(&mut self) -> Result<u64, Error> {
+    fn ticket(&mut self) -> Result<OperationId, Error> {
         if in_callback() {
             return Err(Error::Failed(
                 "Cannot synchronously reenter an owner callback".into(),
@@ -184,19 +187,19 @@ impl State {
             return Err(Error::Closed);
         }
         self.next = self.next.checked_add(1).ok_or(Error::Closed)?;
-        Ok(self.next)
+        Ok(OperationId(self.next))
     }
     // Dropping a Watch unarms it, but an expiration can already be in
     // flight. The callback must validate the ticket under the owner lock.
     fn watch(
         shared: &Shared,
         clock: &Clock,
-        id: u64,
+        id: OperationId,
         end: Instant,
-        expire: fn(&Shared, u64),
+        expire: fn(&Shared, OperationId),
     ) -> Result<Watch, Error> {
         let weak = Arc::downgrade(shared);
-        let key = (end, weak.as_ptr() as usize, id);
+        let key = (end, weak.as_ptr() as usize, id.0);
         clock
             .watch(key, move || {
                 if let Some(shared) = weak.upgrade() {
@@ -205,7 +208,7 @@ impl State {
             })
             .ok_or(Error::Closed)
     }
-    fn interrupt(&self, ticket: u64) {
+    fn interrupt(&self, ticket: OperationId) {
         if let Some((id, engine)) = &self.active
             && *id == ticket
         {
@@ -213,7 +216,7 @@ impl State {
         }
     }
     #[cfg(feature = "navigation")]
-    fn wake_cancel(&self, id: u64) {
+    fn wake_cancel(&self, id: OperationId) {
         if let Some(sender) = &self.pending {
             let _ = sender.send(Message::CancelLoad(id));
         }
@@ -249,12 +252,12 @@ impl State {
         }
     }
     #[cfg(feature = "navigation")]
-    fn current(&self, id: u64) -> bool {
+    fn current(&self, id: OperationId) -> bool {
         self.navigation
             .as_ref()
             .is_some_and(|(active, _)| *active == id)
     }
-    pub(crate) fn abort(shared: &Shared, id: u64, error: Error) {
+    pub(crate) fn abort(shared: &Shared, id: OperationId, error: Error) {
         let mut state = shared.lock().unwrap();
         #[cfg(feature = "navigation")]
         if let Some(ticket) = state.requests.remove(&id) {
@@ -311,170 +314,7 @@ impl State {
     }
 }
 
-// Engine tasks are local to this thread. New host work and shutdown wake the
-// existing channel; no helper thread posts engine jobs or stale wakeups.
-fn next_job(
-    receive: &mpsc::Receiver<Message>,
-    session: &Session,
-    shared: &Shared,
-    settings: &Settings,
-) -> Option<Job> {
-    loop {
-        match next_message(receive, session, shared, settings)? {
-            Message::Wake => continue,
-            Message::Job(job) => return Some(job),
-            #[cfg(feature = "navigation")]
-            Message::CancelLoad(id) => {
-                let mut state = shared.lock().unwrap();
-                if state.loading.as_ref().is_some_and(|load| load.id == id) {
-                    state.loading = None;
-                    drop(state);
-                    session.cancel_load();
-                }
-            }
-            #[cfg(feature = "navigation")]
-            Message::Resource(delivery) => {
-                if !delivery.finish(session, shared) {
-                    State::stop(shared);
-                    return None;
-                }
-            }
-        }
-    }
-}
-
-fn next_message(
-    receive: &mpsc::Receiver<Message>,
-    session: &Session,
-    shared: &Shared,
-    settings: &Settings,
-) -> Option<Message> {
-    let mut ran_task = false;
-    loop {
-        let delay = match session.task_wait() {
-            TaskWait::Exit => return None,
-            TaskWait::Idle => return receive.recv().ok(),
-            #[cfg(feature = "navigation")]
-            TaskWait::Loaded => {
-                State::loaded(shared);
-                continue;
-            }
-            TaskWait::Resources => {
-                if !resources::drain(session, shared, settings) {
-                    State::stop(shared);
-                    return None;
-                }
-                continue;
-            }
-            TaskWait::Deadline(delay) => delay,
-        };
-        if !delay.is_zero() {
-            match receive.recv_timeout(delay) {
-                Ok(job) => return Some(job),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue, // Recheck the engine clock.
-            }
-        }
-        // After each host command a ready task gets first turn, then offer
-        // the channel a turn before selecting another ready task.
-        if ran_task {
-            match receive.try_recv() {
-                Ok(job) => return Some(job),
-                Err(mpsc::TryRecvError::Disconnected) => return None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if !run_task(
-            session,
-            shared,
-            &settings.clock,
-            settings.logs.as_deref(),
-            None,
-        ) {
-            State::stop(shared);
-            return None;
-        }
-        ran_task = true;
-    }
-}
-
-fn run_task(
-    session: &Session,
-    shared: &Shared,
-    clock: &Clock,
-    logs: Option<&LogContext>,
-    entry: Option<(&[u8], &str)>,
-) -> bool {
-    let mut state = shared.lock().unwrap();
-    #[cfg(feature = "navigation")]
-    let loading = state.loading.as_ref().map(|load| (load.id, load.deadline));
-    #[cfg(not(feature = "navigation"))]
-    let loading: Option<(u64, Instant)> = None;
-    let (id, deadline, watch) = if let Some((id, deadline)) = loading {
-        // Never start JS after cancellation, even when the wakeup is queued
-        // behind a delivery. Reuse goto's original watchdog through load.
-        if !state.jobs.contains_key(&id) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            drop(state);
-            State::abort(shared, id, Error::Timeout);
-            return true;
-        }
-        (id, deadline, None)
-    } else {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let Ok(id) = state.ticket() else { return false };
-        let Ok(watch) = State::watch(shared, clock, id, deadline, |shared, id| {
-            shared.lock().unwrap().interrupt(id);
-        }) else {
-            return false;
-        };
-        (id, deadline, Some(watch))
-    };
-    state.active = Some((id, session.interrupt()));
-    drop(state);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run_task(entry)));
-    let closed = {
-        let mut state = shared.lock().unwrap();
-        state.active = None;
-        session.reset();
-        state.pending.is_none()
-    };
-    drop(watch);
-    let message = match result {
-        Ok(Ok(())) => return !closed,
-        Ok(Err(TaskError::Terminated)) if closed => return false,
-        Ok(Err(TaskError::Terminated)) if loading.is_some() => {
-            let cause = if Instant::now() >= deadline {
-                Error::Timeout
-            } else {
-                Error::Failed("JavaScript execution was terminated".into())
-            };
-            State::abort(shared, id, cause);
-            return true;
-        }
-        Ok(Err(TaskError::Terminated)) if Instant::now() >= deadline => "callback timed out",
-        Ok(Err(TaskError::Terminated)) => "JavaScript execution was terminated",
-        Ok(Err(TaskError::Failed(ref error))) => error,
-        Err(_) => return false,
-    };
-    if logs.is_some() {
-        tracing::warn!(
-            operation_id = id,
-            during_navigation = loading.is_some(),
-            error = message,
-            "runtime.task_failed"
-        );
-    } else {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "pyv8c task: {message}");
-    }
-    !closed && entry.is_none()
-}
-
-// Declared before the engine session: drop order ensures the signal follows
-// destruction of all V8 handles, even if the worker unwinds.
+// Created before Session so it signals only after all engine handles are dropped.
 struct Finished(Arc<Slot<()>>);
 impl Drop for Finished {
     fn drop(&mut self) {
@@ -562,106 +402,7 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some(job) = next_job(&receive, &session, &shared, &settings) {
-                    let trace_waiter = {
-                        let mut state = shared.lock().unwrap();
-                        if state.pending.is_none() {
-                            break;
-                        }
-                        if !state.jobs.contains_key(&job.id) {
-                            continue;
-                        }
-                        if job.deadline.is_some_and(|end| end <= Instant::now()) {
-                            drop(state);
-                            State::abort(&shared, job.id, Error::Timeout);
-                            continue;
-                        }
-                        if matches!(&job.work, Work::Trace(_)) {
-                            // Drain consumes the batch. Claim its recipient before
-                            // releasing the lock so close cannot discard that result.
-                            // Queued commands remain cancellable until this point.
-                            state.jobs.remove(&job.id)
-                        } else {
-                            state.active = Some((job.id, session.interrupt()));
-                            None
-                        }
-                    };
-                    let outcome =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.work {
-                            Work::Script(source, filename) => session
-                                .evaluate(&source, filename.as_deref().unwrap_or_default())
-                                .map_err(Error::Failed),
-                            Work::Trace(command) => session.trace(&command).map_err(Error::Failed),
-                            Work::Diagnostics(reset) => {
-                                session.diagnostics(reset).map_err(Error::Failed)
-                            }
-                            #[cfg(feature = "navigation")]
-                            Work::Commit(document, cancel, started) => {
-                                let load = Load::commit(
-                                    &session,
-                                    job.id,
-                                    *document,
-                                    &cancel,
-                                    started,
-                                    job.deadline.unwrap(),
-                                )?;
-                                State::committed(&shared, Some(load));
-                                Ok(String::new())
-                            }
-                            #[cfg(feature = "navigation")]
-                            Work::Replace => {
-                                session
-                                    .commit(blank_snapshot(), Duration::ZERO)
-                                    .map_err(Error::Failed)?;
-                                let old = shared.lock().unwrap().cancel_navigation();
-                                if let Some(old) = old {
-                                    old.slot.complete(Err(Error::Closed));
-                                }
-                                let generation = State::committed(&shared, None);
-                                Ok(generation.to_string())
-                            }
-                        }));
-                    if let (Some(_), Ok(Err(error))) = (&settings.logs, &outcome) {
-                        tracing::warn!(
-                            operation_id = job.id,
-                            error = %error,
-                            "runtime.host_operation_failed"
-                        );
-                    }
-                    let waiting = trace_waiter.or_else(|| {
-                        let mut state = shared.lock().unwrap();
-                        state.active = None;
-                        session.reset();
-                        #[cfg(feature = "navigation")]
-                        if state.current(job.id) {
-                            // Commit installed the snapshot but the document is
-                            // still loading. Only TaskWait::Loaded may succeed.
-                            if state.loading.as_ref().is_some_and(|load| load.id == job.id) {
-                                return None;
-                            }
-                            state.navigation = None;
-                        }
-                        state.jobs.remove(&job.id)
-                    });
-                    let Ok(result) = outcome else {
-                        State::stop(&shared);
-                        if let Some(waiting) = waiting {
-                            waiting
-                                .slot
-                                .complete(Err(Error::Failed("Page owner panicked".to_owned())));
-                        }
-                        break;
-                    };
-                    if let Some(waiting) = waiting {
-                        waiting.slot.complete(
-                            if job.deadline.is_some_and(|end| end <= Instant::now()) {
-                                Err(Error::Timeout)
-                            } else {
-                                result
-                            },
-                        );
-                    }
-                }
+                execution::run(&receive, &session, &shared, &settings);
                 // Closing interrupts active JS first. Only the owner may drain
                 // the session, before its destruction and the stopped signal.
             })
@@ -749,69 +490,6 @@ impl Owner {
             state: Arc::downgrade(&self.state),
             slot,
         })
-    }
-    #[cfg(feature = "navigation")]
-    pub fn goto(&self, url: &str, deadline: Instant) -> Reply {
-        self.submit_navigation(url.to_owned(), deadline)?
-            .result_ref(None)
-            .cloned()
-    }
-    #[cfg(feature = "navigation")]
-    pub fn submit_navigation(&self, url: String, deadline: Instant) -> Result<Operation, Error> {
-        let started = Instant::now();
-        let cancel = Cancel::new();
-        let mut state = self.state.lock().unwrap();
-        let op = self.reserve(&mut state, Some(deadline))?;
-        let old = state.cancel_navigation();
-        let id = op.id;
-        state.navigation = Some((id, cancel.clone()));
-        drop(state);
-        if let Some(old) = old {
-            old.slot.complete(Err(Error::Closed));
-        }
-        // Network completion only enqueues a commit. All calls to the engine
-        // and their completion notifications remain on the owning thread.
-        let weak = Arc::downgrade(&self.state);
-        let token = cancel.clone();
-        let submission = Document::submit(&self.network, url, deadline, cancel, move |result| {
-            let Some(shared) = weak.upgrade() else {
-                return;
-            };
-            let state = shared.lock().unwrap();
-            if !state.current(id) {
-                return;
-            }
-            let error = match result {
-                _ if Instant::now() >= deadline => Error::Timeout,
-                Err(error) => Error::Failed(error.to_string()),
-                Ok(document) => {
-                    let job = Job {
-                        id,
-                        work: Work::Commit(Box::new(document), token, started),
-                        deadline: Some(deadline),
-                    };
-                    if state
-                        .pending
-                        .as_ref()
-                        .is_some_and(|send| send.send(Message::Job(job)).is_ok())
-                    {
-                        return;
-                    }
-                    Error::Closed
-                }
-            };
-            drop(state);
-            State::abort(&shared, id, error);
-        });
-        if let Err(error) = submission {
-            let cause = if Instant::now() >= deadline {
-                Error::Timeout
-            } else {
-                Error::Failed(error.to_string())
-            };
-            op.abort(cause);
-        }
-        Ok(op)
     }
     fn call(&self, work: Work, deadline: Option<Instant>) -> Reply {
         let operation = self.enqueue(work, deadline, false)?;

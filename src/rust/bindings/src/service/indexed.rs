@@ -1,6 +1,7 @@
 //! Virtual keys use the same backing objects as the corresponding methods.
 //! An existence check returns exceptions but never allocates a value wrapper.
-use super::{DomException, Input, Kind, Output, Session, Value, guarded, tag};
+use super::{DomException, Input, Kind, Output, Session, Value, tag};
+use crate::diagnostics::Reporter;
 use pyv8c_web::storage::Storage;
 
 enum Property<'a> {
@@ -97,7 +98,11 @@ unsafe extern "C" fn bindings_index(
     read: bool,
     out: &mut Output,
 ) -> bool {
-    guarded(|| get(s, handle, Property::Index(index), read, out))
+    Reporter::for_session(s)
+        .optional("index", || {
+            get(s, handle, Property::Index(index), read, out)
+        })
+        .is_some()
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_named(
@@ -108,10 +113,12 @@ unsafe extern "C" fn bindings_named(
     read: bool,
     out: &mut Output,
 ) -> bool {
-    guarded(|| {
-        let name = unsafe { units(name, len) }?;
-        get(s, handle, Property::Name(name), read, out)
-    })
+    Reporter::for_session(s)
+        .optional("property", || {
+            let name = unsafe { units(name, len) }?;
+            get(s, handle, Property::Name(name), read, out)
+        })
+        .is_some()
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_set_named(
@@ -122,82 +129,90 @@ unsafe extern "C" fn bindings_set_named(
     input: &Input,
     out: &mut Output,
 ) -> bool {
-    guarded(|| {
-        let name = unsafe { units(name, len) }?;
-        if revoked(s, handle, out)? {
-            return Some(());
-        }
-        let stored = if let Some(mut area) = s.objects.get(&handle).and_then(Storage::area) {
-            Some(match input.tag {
-                tag::MISSING => {
-                    area.remove(name);
-                    true
-                }
-                tag::NULL => area.set(name, &[b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16]),
-                tag::TEXT => area.set(name, unsafe { units(input.ptr, input.len as usize) }?),
-                _ => return None,
-            })
-        } else {
-            None
-        };
-        if let Some(ok) = stored {
-            *out = if ok {
-                Output::default()
+    Reporter::for_session(s)
+        .optional("property", || {
+            let name = unsafe { units(name, len) }?;
+            if revoked(s, handle, out)? {
+                return Some(());
+            }
+            let stored = if let Some(mut area) = s.objects.get(&handle).and_then(Storage::area) {
+                Some(match input.tag {
+                    tag::MISSING => {
+                        area.remove(name);
+                        true
+                    }
+                    tag::NULL => {
+                        area.set(name, &[b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16])
+                    }
+                    tag::TEXT => area.set(name, unsafe { units(input.ptr, input.len as usize) }?),
+                    _ => return None,
+                })
             } else {
-                s.output(Value::Throw(DomException::new(
-                    crate::storage::QUOTA_ERROR.into(),
-                    "QuotaExceededError".into(),
-                )))?
+                None
             };
-            return Some(());
-        }
-        let name = String::from_utf16_lossy(name);
-        let value = match input.tag {
-            tag::NULL => String::new(), // LegacyNullToEmptyString
-            tag::TEXT => String::from_utf16_lossy(unsafe { units(input.ptr, input.len as usize) }?),
-            _ => return None,
-        };
-        s.services.graph.links.clear();
-        *out = s.style_named(handle, &name, Some(&value))?;
-        s.finish_links(out)
-    })
+            if let Some(ok) = stored {
+                *out = if ok {
+                    Output::default()
+                } else {
+                    s.output(Value::Throw(DomException::new(
+                        crate::storage::QUOTA_ERROR.into(),
+                        "QuotaExceededError".into(),
+                    )))?
+                };
+                return Some(());
+            }
+            let name = String::from_utf16_lossy(name);
+            let value = match input.tag {
+                tag::NULL => String::new(), // LegacyNullToEmptyString
+                tag::TEXT => {
+                    String::from_utf16_lossy(unsafe { units(input.ptr, input.len as usize) }?)
+                }
+                _ => return None,
+            };
+            s.services.graph.links.clear();
+            *out = s.style_named(handle, &name, Some(&value))?;
+            s.finish_links(out)
+        })
+        .is_some()
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_keys(s: &mut Session, handle: u64, names: bool, out: &mut Output) -> bool {
-    guarded(|| {
-        if revoked(s, handle, out)? {
-            return Some(());
-        }
-        let state = &mut s.services;
-        if let Some(area) = s.objects.get(&handle).and_then(Storage::area) {
+    Reporter::for_session(s)
+        .optional("property", || {
+            if revoked(s, handle, out)? {
+                return Some(());
+            }
+            let state = &mut s.services;
+            if let Some(area) = s.objects.get(&handle).and_then(Storage::area) {
+                *out = if names {
+                    super::string_list(&mut state.output, area.keys().map(|k| k.iter().copied()))?
+                } else {
+                    Output {
+                        kind: Kind::Number,
+                        number: 0.,
+                        ..Default::default()
+                    }
+                };
+                return Some(());
+            }
+            let Some(list) = state.graph.collections.get_mut(&handle) else {
+                *out = s.style_keys(handle, names)?;
+                return Some(());
+            };
             *out = if names {
-                super::string_list(&mut state.output, area.keys().map(|k| k.iter().copied()))?
+                super::string_list(
+                    &mut state.output,
+                    list.names(&state.tree).iter().map(|s| s.encode_utf16()),
+                )?
             } else {
                 Output {
                     kind: Kind::Number,
-                    number: 0.,
+                    number: list.members(&state.tree).len() as f64,
                     ..Default::default()
                 }
             };
-            return Some(());
-        }
-        let Some(list) = state.graph.collections.get_mut(&handle) else {
-            *out = s.style_keys(handle, names)?;
-            return Some(());
-        };
-        *out = if names {
-            super::string_list(
-                &mut state.output,
-                list.names(&state.tree).iter().map(|s| s.encode_utf16()),
-            )?
-        } else {
-            Output {
-                kind: Kind::Number,
-                number: list.members(&state.tree).len() as f64,
-                ..Default::default()
-            }
-        };
-        Some(())
-    })
+            Some(())
+        })
+        .is_some()
 }

@@ -40,9 +40,21 @@ flowchart LR
 
 宿主[操作票据](../src/rust/host-client/src/operation.rs)只发布一次不可变结果。各等待者拥有独立的等待期限，在锁外借用同一份响应。[PyO3](../src/rust/pyv8c/src/operation.rs)直接构造 Python 值，SDK 直接编码为调用方持有的回复；两条路径都不向外传递 Rust 借用。
 
+## 内部状态与资源边界
+
+Python Browser/Profile 使用 OPEN、CLOSING、CLOSED 区分接受新工作与释放完成。关闭先固定子对象范围，再释放父对象锁等待子对象退出，避免与 Trace 建页形成锁序循环。失败保留未释放对象供下次重试；日志在页面全部关闭后退出。并发关闭串行完成，普通创建在 CLOSING 时拒绝。
+
+[owner 执行循环](../src/rust/host-client/src/owner/execution.rs)统一发布与撤销活动操作票据，中断和 reset 在同一状态锁下完成；执行 V8 和通知等待者时不持有该锁。[导航提交](../src/rust/host-client/src/owner/navigation.rs)复用同一票据和绝对期限。Rust 内部的 OperationId 与文档代次、资源票据分开，公开接口和跨 DLL 布局保持整数协议。
+
+[成员登记](../src/rust/bindings/src/plan/registration.rs)一次生成引擎 Slot 及 Rust Call 元数据。Call 合并 action、target、静态接收者标记，消除几份按索引对齐的独立表；转换和领域实现仍由原模块提供，不为数值、JS 回调和类型化数据强加同一种执行模型。
+
+[文档加载状态](../src/rust/bindings/src/service/loading.rs)在 Parsing 状态内持有 parser，集中推进解析完成、defer 完成、load 派发与正常结束。取消清除待通知状态，已取消或已完成的文档不能再次报告本次加载成功。
+
+[绑定诊断](../src/rust/bindings/src/diagnostics.rs)在不改变 ABI 返回值的前提下报告输入、失效身份、结果契约和内部 panic。普通 JS receiver、异常和终止仍走原有浏览器语义。C++ 只集中解除 V8 Context 回调根与弱包装器句柄，Rust 继续拥有对象和退役决策。
+
 ## 页面任务与时间
 
-- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner](../src/rust/host-client/src/owner.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)先在同一页面树的就绪 Realm 间轮转，再选择到期定时器、二进制读取、资源交付、取消信号或文档加载任务。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
+- [Rust 定时器](../src/rust/web/src/timers.rs)按文档维护截止时间、顺序、嵌套层级和取消状态。[页面 owner 执行循环](../src/rust/host-client/src/owner/execution.rs)在原消息通道等待最近的截止时间。[Realm 时间线](../src/rust/bindings/src/timing.rs)先在同一页面树的就绪 Realm 间轮转，再选择到期定时器、二进制读取、资源交付、取消信号或文档加载任务。已就绪的工作无需等待。无任务时阻塞收信，宿主操作和关闭可立即唤醒。页面任务和宿主命令持续就绪时交替执行。
 - [V8 适配器](../src/cpp/bridge/tasks.cpp)只在当前 Context 保存回调、参数和 resolver。一次取出一个就绪任务，返回后排空同一 Agent 的微任务，再结束 Rust 的本次执行记录。主动清除、单次执行和 Realm 退役都会解除相应引用。正在运行的 JS 使用独立操作票据和共享 watchdog。只有 Rust 确认重复任务仍有效时，才重新保留回调。终止后不再重复执行该任务。
 - [时间基准](../src/rust/web/src/timing.rs)使用单调时钟。导航请求在途时旧文档仍可运行，提交后新文档的 `performance.now()` 包含从发起导航到提交的时间。不同文档的 `performance` 对象和 timer ID 空间相互独立。
 

@@ -150,7 +150,7 @@ impl Session {
             .next(&mut services.tree, doc.node, realm, run)
             || doc.scripts.next(
                 realm,
-                doc.phase == Phase::Deferred,
+                matches!(doc.phase, Phase::Deferred),
                 !doc.stylesheets.blocking(),
                 run,
             )
@@ -158,9 +158,9 @@ impl Session {
         {
             return None;
         }
-        match doc.phase {
-            Phase::Parsing => {
-                let next = services.tree.parse_step(doc.parser.as_mut()?);
+        match &mut doc.phase {
+            Phase::Parsing(parser) => {
+                let next = services.tree.parse_step(parser);
                 let mut step = Step::new(Action::Links, realm);
                 if let Some(node) = next {
                     let change = match services.tree[node].name.as_str() {
@@ -171,8 +171,7 @@ impl Session {
                     run.push(Operation::Pump(realm));
                     run.push(Operation::Discover(change, true));
                 } else {
-                    doc.parser = None;
-                    doc.phase = Phase::Deferred;
+                    doc.parsed();
                     run.push(Operation::Interactive(realm));
                 }
                 services.graph.links.clear();
@@ -180,16 +179,16 @@ impl Session {
                 (step.result.link_count != 0).then_some(step)
             }
             Phase::Deferred => {
-                doc.phase = Phase::Children;
+                doc.deferred();
                 Some(Step::event(realm, c"DOMContentLoaded", 2))
             }
             Phase::Children => {
                 services.tree.ready(doc.node, 2)?;
-                doc.phase = Phase::Idle;
+                doc.completing();
                 run.push(Operation::Load(realm));
                 Some(Step::event(realm, c"readystatechange", 0))
             }
-            Phase::Idle => None,
+            Phase::Completing | Phase::Idle => None,
         }
     }
     fn target_step(&mut self, realm: Realm, node: NodeId, kind: Action) -> Option<Step> {
@@ -312,7 +311,9 @@ impl Session {
                     });
                 }
                 Interactive(realm) => {
-                    if let Some(doc) = load.documents.get(&realm) {
+                    if let Some(doc) = load.documents.get(&realm)
+                        && matches!(doc.phase, Phase::Deferred)
+                    {
                         services.tree.ready(doc.node, 1)?;
                         return Some(Step::event(realm, c"readystatechange", 0));
                     }
@@ -323,7 +324,11 @@ impl Session {
                     }
                 }
                 Load(realm) => {
-                    if load.documents.contains_key(&realm) {
+                    if load
+                        .documents
+                        .get(&realm)
+                        .is_some_and(|doc| matches!(doc.phase, Phase::Completing))
+                    {
                         run.push(Finish(realm));
                         return Some(Step::event(realm, c"load", 1));
                     }
@@ -332,17 +337,17 @@ impl Session {
                     let Some(doc) = load.documents.get_mut(&realm) else {
                         continue;
                     };
-                    if let Some((parent, node)) = doc.parent {
-                        if let Some(frame) = load
+                    if !doc.finish() {
+                        continue;
+                    }
+                    if let Some((parent, node)) = doc.parent
+                        && let Some(frame) = load
                             .frames
                             .get_mut(&node)
                             .filter(|c| c.active == realm && c.ticket.is_none())
-                        {
-                            frame.waiting = false;
-                            run.push(Dispatch(parent, node, c"load"));
-                        }
-                    } else {
-                        doc.notify = true;
+                    {
+                        frame.waiting = false;
+                        run.push(Dispatch(parent, node, c"load"));
                     }
                 }
             }

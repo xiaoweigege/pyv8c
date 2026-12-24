@@ -6,7 +6,7 @@ import json
 import threading
 import weakref
 from concurrent.futures import Executor
-from contextlib import ExitStack
+from enum import Enum, auto
 from os import PathLike
 from pathlib import Path
 from typing import Self, Unpack
@@ -60,22 +60,34 @@ def _closed(owner: str) -> _pyv8c.NativeError:
     return error
 
 
-def _close_all(items, callbacks: ExitStack):
+class _State(Enum):
+    OPEN = auto()
+    CLOSING = auto()
+    CLOSED = auto()
+
+
+def _attempt_all(actions):
     failure = None
-    for item in items:
+    for action in actions:
         try:
-            item._close(callbacks)
-        except _pyv8c.NativeError as error:
-            failure = failure or error
+            action()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                failure.add_note(f"Additional close failure: {error}")
     if failure is not None:
         raise failure
+
+
+def _close_all(items):
+    _attempt_all(item.close for item in items)
 
 
 def _shutdown() -> None:
     with _lock:
         browsers = list(_browsers)
-    with ExitStack() as callbacks:
-        _close_all(browsers, callbacks)
+    _close_all(browsers)
     _pyv8c.shutdown()
 
 
@@ -132,8 +144,9 @@ class Browser:
         self._overrides = _input(environment)
         self._environment = _pyv8c.Environment(self._version, self._overrides)
         self._default: Profile | None = None
-        self._profiles: weakref.WeakSet[Profile] = weakref.WeakSet()
-        self._closed = False
+        self._profiles: weakref.WeakSet[Profile] | set[Profile] = weakref.WeakSet()
+        self._state = _State.OPEN
+        self._closing = threading.Lock()
         self._lock = threading.RLock()
         if self._trace is not None and log is None:
             log = LogConfig(console=True)
@@ -145,7 +158,7 @@ class Browser:
     def _ensure_trace_logging(self) -> None:
         if self._logs is None:
             with self._lock:
-                if self._closed:
+                if self._state is not _State.OPEN:
                     raise _closed("Browser")
                 if self._logs is None:
                     self._logs = Logs(LogConfig(console=True), self._log_executor)
@@ -193,7 +206,7 @@ class Browser:
     ) -> Profile:
         _pyv8c.guard()
         with self._lock:
-            if self._closed:
+            if self._state is not _State.OPEN:
                 raise _closed("Browser")
             profile = Profile(
                 self,
@@ -209,25 +222,30 @@ class Browser:
     def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
         _pyv8c.guard()
         with self._lock:
-            if self._default is None or self._default._closed:
+            if self._state is not _State.OPEN:
+                raise _closed("Browser")
+            if self._default is None or self._default._state is not _State.OPEN:
                 self._default = self.new_profile()
             profile = self._default
         return profile.new_page(trace=trace)
 
     def close(self) -> None:
         _pyv8c.guard()
-        with ExitStack() as callbacks:
-            self._close(callbacks)
-
-    def _close(self, callbacks: ExitStack) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
+        with self._closing:
+            with self._lock:
+                if self._state is _State.CLOSED:
+                    return
+                self._state = _State.CLOSING
+                # Retain children across a failed join. Never wait for a Profile
+                # under the Browser lock: trace startup can take it in reverse.
+                self._profiles = set(self._profiles)
+            _close_all(self._profiles)
             if self._logs is not None:
-                callbacks.callback(self._logs._close)
-            _close_all(list(self._profiles), callbacks)
-            self._default = None
+                self._logs._close()
+            with self._lock:
+                self._profiles.clear()
+                self._default = None
+                self._state = _State.CLOSED
 
 
 class Profile:
@@ -261,8 +279,13 @@ class Profile:
         else:
             self._network = None
         self.web_api_overrides = WebAPIOverrides(self)
-        self._closed = False
-        self._pages: weakref.WeakSet[Page] = weakref.WeakSet()
+        self._state = _State.OPEN
+        self._closing = threading.Lock()
+        self._pages: weakref.WeakSet[Page] | set[Page] = weakref.WeakSet()
+
+    @property
+    def _closed(self) -> bool:
+        return self._state is not _State.OPEN or self.browser._state is not _State.OPEN
 
     def _make_network(self, environment: _pyv8c.Environment) -> _pyv8c.Network:
         assert self._transport is not None
@@ -317,23 +340,23 @@ class Profile:
 
     def close(self) -> None:
         _pyv8c.guard()
-        with ExitStack() as callbacks:
-            self._close(callbacks)
-
-    def _close(self, callbacks: ExitStack) -> None:
-        with self._lock:
-            self._closed = True
-            pages = list(self._pages)
-            for page in pages:
-                page._page.request_close()
-            try:
-                _close_all(pages, callbacks)
-            finally:
-                if self._network is not None:
-                    self._network.close()
-                    self._network = None
-                    self._hooks = (None, None)
+        with self._closing:
+            with self._lock:
+                if self._state is _State.CLOSED:
+                    return
+                self._state = _State.CLOSING
+                self._pages = set(self._pages)
+                pages = list(self._pages)
+            actions = [page._page.request_close for page in pages]
+            if self._network is not None:
+                actions.append(self._network.close)
+            actions.extend(page.close for page in pages)
+            _attempt_all(actions)
+            with self._lock:
+                self._network = None
+                self._hooks = (None, None)
                 self.web_api_overrides._close()
+                self._state = _State.CLOSED
 
 
 class Page:
@@ -427,10 +450,6 @@ class Page:
         return OperationHandle(self, op, self._response)
 
     def close(self) -> None:
-        with ExitStack() as callbacks:
-            self._close(callbacks)
-
-    def _close(self, callbacks: ExitStack) -> None:
         self._page.close()
         with self.profile._lock:
             self.profile._pages.discard(self)

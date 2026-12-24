@@ -108,7 +108,7 @@ impl Plan {
     fn diagnostic_key(&self, index: u32) -> String {
         let slot = &self.slots[index as usize];
         let owner = self.name(self.interfaces[slot.owner as usize].name);
-        let action = match self.actions[index as usize] {
+        let action = match self.calls[index as usize].action {
             Action::Get => "getter",
             Action::Set => "setter",
             Action::Construct => return format!("{owner}.constructor"),
@@ -140,7 +140,11 @@ impl Session {
         id
     }
     fn accepts(&self, slot: u32, id: u64) -> bool {
-        let Some(Some(cap)) = self.plan.functions.get(slot as usize) else {
+        let Some(crate::Call {
+            target: crate::Target::Native(cap),
+            ..
+        }) = self.plan.calls.get(slot as usize)
+        else {
             return false;
         };
         matches!(cap.action, Action::Construct | Action::Static)
@@ -153,7 +157,9 @@ impl Session {
         if !self.accepts(slot, id) {
             return None;
         }
-        let cap = self.plan.functions[slot as usize]?;
+        let crate::Target::Native(cap) = self.plan.calls.get(slot as usize)?.target else {
+            return None;
+        };
         if values.len() != cap.fields.len() {
             return None;
         }
@@ -280,7 +286,7 @@ pub(crate) extern "C" fn bindings_receiver(
     if global && s.plan.inherits(s.plan.global, row.owner) {
         return true;
     }
-    if s.plan.static_slots.contains(&slot) {
+    if s.plan.calls[slot as usize].is_static {
         return true;
     }
     let Some(o) = s.objects.get(&object) else {
@@ -307,7 +313,7 @@ extern "C" fn bindings_stub(
     if slot.kind != plan::PLACEHOLDER {
         return false;
     }
-    *handle = if plan.actions[index as usize] == Action::Construct {
+    *handle = if plan.calls[index as usize].action == Action::Construct {
         let interface = plan.name(plan.interfaces[slot.owner as usize].name);
         let target = plan
             .classes
@@ -370,27 +376,37 @@ unsafe extern "C" fn bindings_call(
     count: usize,
     reply: *mut Reply,
 ) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if reply.is_null()
-            || s.is_null()
-            || count > u32::MAX as usize
-            || (count != 0 && args.is_null())
-        {
-            return false;
-        }
-        let values = if count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(args, count) }
-        };
-        let Some(result) = unsafe { &mut *s }.invoke(slot, id, values) else {
-            return false;
-        };
-        unsafe { reply.write(result) };
-        true
-    }))
-    .unwrap_or(false)
+    use crate::diagnostics::{Failure, Reporter};
+    let Some(session) = (unsafe { s.as_mut() }) else {
+        return false;
+    };
+    let reporter = Reporter::for_session(session);
+    reporter
+        .run("call", || {
+            if reply.is_null() || count > u32::MAX as usize || (count != 0 && args.is_null()) {
+                return Err(Failure::Input("invalid numeric call buffer"));
+            }
+            if session.plan.calls.get(slot as usize).is_none() {
+                return Err(Failure::Input("unknown slot"));
+            }
+            // Receiver mismatch belongs to the existing V8 TypeError path.
+            if !session.accepts(slot, id) {
+                return Ok(false);
+            }
+            let values = if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(args, count) }
+            };
+            let result = session
+                .invoke(slot, id, values)
+                .ok_or(Failure::Contract("numeric result or argument shape"))?;
+            unsafe { reply.write(result) };
+            Ok(true)
+        })
+        .unwrap_or(false)
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_release(s: *mut Session, id: u64) {
     if let Some(s) = unsafe { s.as_mut() } {

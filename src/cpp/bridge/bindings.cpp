@@ -70,10 +70,13 @@ void RetireRealm(v8::Local<v8::Context> ctx) noexcept {
   }
   ResetObservers(state, ctx, true);
   bindings_close_timeline(state.session, id);
-  state.contexts.erase(id);
-  ctx->SetEmbedderData(state.LoadKey(), v8::Undefined(state.vm));
-  ctx->SetEmbedderData(state.TimerKey(), v8::Undefined(state.vm));
-  ctx->SetEmbedderData(state.ResolverKey(), v8::Undefined(state.vm));
+  state.ClearRealmHandles(ctx);
+}
+
+void State::ClearRealmHandles(v8::Local<v8::Context> ctx) noexcept {
+  contexts.erase(RealmId(ctx));
+  for (auto key : {LoadKey(), TimerKey(), ResolverKey()})
+    ctx->SetEmbedderData(key, v8::Undefined(vm));
 }
 
 State::State(v8::Isolate* isolate, std::span<const uint8_t> idl, std::uint64_t worker_id,
@@ -137,13 +140,17 @@ void State::Bind(v8::Local<v8::Object> object, std::uint64_t id, Id brand) {
       weak,
       [](const v8::WeakCallbackInfo<Wrapper>& info) {
         auto* item = info.GetParameter();
-        item->handle.Reset();
-        auto* owner = item->owner;
-        const auto id = item->id;
-        bindings_release(owner->session, id);
-        owner->wrappers.erase(id);
+        item->owner->ReleaseWrapper(item->id);
       },
       v8::WeakCallbackType::kParameter);
+}
+void State::ReleaseWrapper(std::uint64_t id) noexcept {
+  auto found = wrappers.find(id);
+  if (found == wrappers.end()) return;
+  // V8 requires resetting the weak persistent before releasing its native lease.
+  found->second->handle.Reset();
+  bindings_release(session, id);
+  wrappers.erase(found);
 }
 v8::Local<v8::Object> State::Lookup(std::uint64_t id) {
   auto it = wrappers.find(id);

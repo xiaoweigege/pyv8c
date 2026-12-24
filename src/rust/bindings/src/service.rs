@@ -10,6 +10,7 @@ use super::{
     environment,
     plan::{Conversion, Parameter},
 };
+use crate::diagnostics::{Failure, Reporter};
 use graph::{Graph, Link};
 use pyv8c_web::{
     Action, Object,
@@ -19,7 +20,6 @@ use pyv8c_web::{
     service::{Argument, Param, ResultValue as Value},
     tree::{self, Tree},
 };
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub fn signature(owner: &str, key: &str, action: Action) -> Option<&'static [Param]> {
     match (owner, key, action) {
@@ -318,7 +318,7 @@ impl Session {
         if row.kind != super::plan::SERVICE {
             return None;
         }
-        let action = self.plan.actions[slot as usize];
+        let action = self.plan.calls[slot as usize].action;
         let params = self
             .plan
             .parameters
@@ -494,7 +494,7 @@ impl Session {
         ) {
             return self.frame_property(receiver, key);
         }
-        if matches!(self.plan.domains[slot as usize], Some(crate::Domain::Style)) {
+        if matches!(self.plan.calls[slot as usize].target, crate::Target::Style) {
             let target = if window != 0 {
                 self.timelines.get(&window)?.window?.1
             } else {
@@ -514,8 +514,8 @@ impl Session {
             return self.output(result);
         }
         if matches!(
-            self.plan.domains[slot as usize],
-            Some(crate::Domain::Environment)
+            self.plan.calls[slot as usize].target,
+            crate::Target::Environment
         ) {
             let value = environment::value(&self.services.env, interface, key)?;
             let result = match value {
@@ -557,9 +557,6 @@ impl Session {
         self.output(value)
     }
 }
-fn guarded(op: impl FnOnce() -> Option<()>) -> bool {
-    catch_unwind(AssertUnwindSafe(op)).is_ok_and(|r| r.is_some())
-}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_mount(
     s: &mut Session,
@@ -569,30 +566,43 @@ unsafe extern "C" fn bindings_mount(
     len: usize,
     out: &mut Output,
 ) -> bool {
-    guarded(|| {
-        if global == 0 || !s.timelines.contains_key(&realm) {
-            return None;
-        }
-        let snapshot = if len == 0 {
-            None
-        } else {
-            if bytes.is_null() {
-                return None;
+    Reporter::for_session(s)
+        .run("mount", || {
+            if global == 0 {
+                return Err(Failure::Input("missing global handle"));
             }
-            let doc: Snapshot =
-                serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-            if !doc.is_valid() {
-                return None;
+            if !s.timelines.contains_key(&realm) {
+                return Err(Failure::Stale("mount Realm"));
             }
-            Some(doc)
-        };
-        s.services.graph.links.clear();
-        let id = s.services.mount(realm, snapshot)?;
-        *out = s.expose(id)?;
-        s.timelines.get_mut(&realm)?.window = Some((global, out.handle));
-        s.finish_links(out)?;
-        Some(())
-    })
+            let snapshot = if len == 0 {
+                None
+            } else {
+                if bytes.is_null() || len > isize::MAX as usize {
+                    return Err(Failure::Input("snapshot buffer"));
+                }
+                let doc: Snapshot =
+                    serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
+                        .map_err(|_| Failure::Input("snapshot JSON"))?;
+                if !doc.is_valid() {
+                    return Err(Failure::Input("snapshot structure"));
+                }
+                Some(doc)
+            };
+            s.services.graph.links.clear();
+            let id = s
+                .services
+                .mount(realm, snapshot)
+                .ok_or(Failure::Contract("document mount"))?;
+            *out = s.expose(id).ok_or(Failure::Contract("document wrapper"))?;
+            s.timelines
+                .get_mut(&realm)
+                .ok_or(Failure::Stale("mount Realm"))?
+                .window = Some((global, out.handle));
+            s.finish_links(out)
+                .ok_or(Failure::Contract("document links"))?;
+            Ok(())
+        })
+        .is_some()
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_environment(
@@ -601,15 +611,21 @@ unsafe extern "C" fn bindings_environment(
     len: usize,
     profile: Option<&crate::storage::Profile>,
 ) -> bool {
-    guarded(|| {
-        s.services.env =
-            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-        s.services.tree.set_media_environment(&s.services.env);
-        if let Some(profile) = profile {
-            s.storage.profile = profile.clone();
-        }
-        Some(())
-    })
+    Reporter::for_session(s)
+        .run("environment", || {
+            if bytes.is_null() || len > isize::MAX as usize {
+                return Err(Failure::Input("environment buffer"));
+            }
+            s.services.env =
+                serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
+                    .map_err(|_| Failure::Input("environment JSON"))?;
+            s.services.tree.set_media_environment(&s.services.env);
+            if let Some(profile) = profile {
+                s.storage.profile = profile.clone();
+            }
+            Ok(())
+        })
+        .is_some()
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_service(
@@ -621,30 +637,40 @@ unsafe extern "C" fn bindings_service(
     len: usize,
     out: &mut Output,
 ) -> bool {
-    guarded(|| {
-        if len > i32::MAX as usize {
-            return None;
-        }
-        let inputs = if len == 0 {
-            &[][..]
-        } else if args.is_null() {
-            return None;
-        } else {
-            unsafe { std::slice::from_raw_parts(args, len) }
-        };
-        if matches!(
-            s.plan.domains.get(slot as usize),
-            Some(Some(crate::Domain::Environment))
-        ) {
-            // Immutable scalar/array snapshots cannot expose nodes or schedule work.
-            *out = s.serve(slot, receiver, window, inputs)?;
-            return Some(());
-        }
-        let bytes = s.external_bytes();
-        *out = s.serve(slot, receiver, window, inputs)?;
-        s.finish_links(out)?;
-        out.external_changed = bytes != s.external_bytes();
-        out.pending = s.services.collect_resources();
-        Some(())
-    })
+    Reporter::for_session(s)
+        .run("service", || {
+            if len > i32::MAX as usize || (len != 0 && args.is_null()) {
+                return Err(Failure::Input("service argument buffer"));
+            }
+            if s.plan.calls.get(slot as usize).is_none() {
+                return Err(Failure::Input("unknown slot"));
+            }
+            // Retired Window references can still answer fields such as closed.
+            // The owning domain validates liveness for the requested operation.
+            let inputs = if len == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(args, len) }
+            };
+            if matches!(
+                s.plan.calls.get(slot as usize).map(|call| call.target),
+                Some(crate::Target::Environment)
+            ) {
+                // Immutable scalar/array snapshots cannot expose nodes or schedule work.
+                *out = s
+                    .serve(slot, receiver, window, inputs)
+                    .ok_or(Failure::Contract("environment result"))?;
+                return Ok(());
+            }
+            let bytes = s.external_bytes();
+            *out = s
+                .serve(slot, receiver, window, inputs)
+                .ok_or(Failure::Contract("service result"))?;
+            s.finish_links(out)
+                .ok_or(Failure::Contract("service object links"))?;
+            out.external_changed = bytes != s.external_bytes();
+            out.pending = s.services.collect_resources();
+            Ok(())
+        })
+        .is_some()
 }

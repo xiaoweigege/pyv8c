@@ -34,11 +34,11 @@ enum Destination {
     Style(NodeId),
     Frame(NodeId),
 }
-#[derive(PartialEq, Eq)]
 enum Phase {
-    Parsing,
+    Parsing(Parser),
     Deferred,
     Children,
+    Completing,
     // No parser continuation. The mounted document may still acquire new
     // dynamic scripts and frames after completion or navigation cancellation.
     Idle,
@@ -51,7 +51,6 @@ struct Document {
     origin: String,
     referrer: String,
     allow_scripts: bool,
-    parser: Option<Parser>,
     phase: Phase,
     scripts: Scripts,
     stylesheets: Stylesheets,
@@ -60,12 +59,39 @@ struct Document {
     notify: bool,
 }
 impl Document {
+    fn parsed(&mut self) {
+        debug_assert!(matches!(self.phase, Phase::Parsing(_)));
+        self.phase = Phase::Deferred;
+    }
+    fn deferred(&mut self) {
+        debug_assert!(matches!(self.phase, Phase::Deferred));
+        self.phase = Phase::Children;
+    }
+    fn completing(&mut self) {
+        debug_assert!(matches!(self.phase, Phase::Children));
+        self.phase = Phase::Completing;
+    }
+    fn finish(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Completing) {
+            return false;
+        }
+        self.phase = Phase::Idle;
+        self.notify = self.parent.is_none();
+        true
+    }
+    fn cancel(&mut self) {
+        self.phase = Phase::Idle;
+        self.notify = false;
+        self.scripts = Scripts::default();
+        self.stylesheets = Stylesheets::default();
+        self.commits.clear();
+    }
     fn advanceable(&self, waiting: bool) -> bool {
-        match self.phase {
-            Phase::Parsing => self.scripts.unblocked(!self.stylesheets.blocking()),
+        match &self.phase {
+            Phase::Parsing(_) => self.scripts.unblocked(!self.stylesheets.blocking()),
             Phase::Deferred => self.scripts.deferred_ready(!self.stylesheets.blocking()),
             Phase::Children => self.scripts.empty() && self.stylesheets.empty() && !waiting,
-            Phase::Idle => false,
+            Phase::Completing | Phase::Idle => false,
         }
     }
 }
@@ -123,13 +149,13 @@ impl Services {
                 .map_or(realm, |d| d.token)
         };
         let initial = snapshot.initial;
-        let (node, parser, phase) = if initial {
+        let (node, phase) = if initial {
             let node = self.tree.mount(snapshot);
             self.tree.ready(node, 2)?;
-            (node, None, Phase::Idle)
+            (node, Phase::Idle)
         } else {
             let (node, parser) = self.tree.begin_mount(snapshot);
-            (node, Some(parser), Phase::Parsing)
+            (node, Phase::Parsing(parser))
         };
         if let Some((_, base)) = inherited {
             self.tree.set_fallback_base(node, base);
@@ -155,7 +181,6 @@ impl Services {
                 origin,
                 referrer,
                 allow_scripts,
-                parser,
                 phase,
                 scripts: Default::default(),
                 stylesheets: Default::default(),
@@ -214,7 +239,7 @@ impl Loading {
         !doc.commits.is_empty()
             || doc.scripts.available()
             || doc.stylesheets.available()
-            || doc.advanceable(doc.phase == Phase::Children && self.waiting(realm))
+            || doc.advanceable(matches!(doc.phase, Phase::Children) && self.waiting(realm))
     }
     pub(crate) fn take_success(&mut self, root: Realm) -> bool {
         self.documents
@@ -318,12 +343,7 @@ extern "C" fn bindings_cancel_load(session: &mut Session, root: Realm, realm: Re
         child.ticket = None;
     }
     if let Some(d) = load.documents.get_mut(&realm) {
-        d.phase = Phase::Idle;
-        d.notify = false;
-        d.scripts = Scripts::default();
-        d.stylesheets = Stylesheets::default();
-        d.parser = None;
-        d.commits.clear();
+        d.cancel();
     }
     true
 }

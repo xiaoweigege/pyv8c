@@ -132,7 +132,7 @@ impl Record {
         } = &mut origin
         {
             let args = unsafe { slice::from_raw_parts(input.args, input.count) };
-            match plan.actions[*slot as usize] {
+            match plan.calls[*slot as usize].action {
                 Action::Set => args
                     .first()
                     .map(preview)

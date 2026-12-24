@@ -185,7 +185,7 @@ unsafe extern "C" fn bindings_publish_graph(
     reply(out, || {
         let index = packet.slot as usize;
         let plan = &session.plan;
-        let crate::Domain::Data(Domain::Publish) = (*plan.domains.get(index)?)? else {
+        let crate::Target::Data(Domain::Publish) = plan.calls.get(index)?.target else {
             return None;
         };
         let slot = plan.slots.get(index)?;

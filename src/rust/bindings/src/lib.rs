@@ -2,6 +2,7 @@
 mod call;
 mod collections;
 mod data;
+mod diagnostics;
 mod environment;
 mod events;
 mod messaging;
@@ -64,45 +65,46 @@ struct Arg {
     default_value: f64,
 }
 
-// Rust-only dispatch metadata, parallel to slots. Never expose a web domain
-// as an opcode or a new callback in the V8 ABI.
+// Rust-only call metadata. The C++ Slot layout remains an engine contract.
 #[derive(Copy, Clone)]
-enum Domain {
+enum Target {
+    Native(pyv8c_web::Capability),
     Data(data::Domain),
     Environment,
     Style,
+    General,
+}
+#[derive(Copy, Clone)]
+struct Call {
+    action: pyv8c_web::Action,
+    target: Target,
+    is_static: bool,
 }
 
 #[derive(Default)]
 struct Plan {
     version: String,
     dom_rules: pyv8c_web::tree::DomRules,
-    actions: Vec<pyv8c_web::Action>,
     classes: std::collections::HashMap<String, u32>,
-    static_slots: std::collections::HashSet<u32>,
     interfaces: Vec<Interface>,
     members: Vec<Member>,
     inherited_instance_members: std::collections::HashSet<usize>,
     strings: Vec<u8>,
     slots: Vec<Slot>,
+    calls: Vec<Call>,
     args: Vec<Arg>,
     parameters: Vec<plan::Parameter>,
-    functions: Vec<Option<pyv8c_web::Capability>>,
-    domains: Vec<Option<Domain>>,
     global: u32,
 }
 pub use plan::coverage::coverage;
 
 pub(crate) fn reply<T>(out: *mut T, action: impl FnOnce() -> Option<T>) -> bool {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     if out.is_null() {
         return false;
     }
-    match catch_unwind(AssertUnwindSafe(action)) {
-        Ok(Some(value)) => {
-            unsafe { out.write(value) };
-            true
-        }
-        _ => false,
-    }
+    let Some(value) = diagnostics::Reporter::default().optional("reply", action) else {
+        return false;
+    };
+    unsafe { out.write(value) };
+    true
 }

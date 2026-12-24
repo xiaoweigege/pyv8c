@@ -223,7 +223,7 @@ unsafe extern "C" fn bindings_data(
         }
         let owner = plan.name(plan.interfaces.get(row.owner as usize)?.name);
         let key = plan.name(row.member);
-        let action = plan.actions[index];
+        let action = plan.calls[index].action;
         let raw = if count == 0 {
             &[]
         } else {
@@ -233,7 +233,7 @@ unsafe extern "C" fn bindings_data(
             .iter()
             .map(|v| unsafe { v.read() })
             .collect::<Option<smallvec::SmallVec<[_; 2]>>>()?;
-        let crate::Domain::Data(domain) = plan.domains[index]? else {
+        let crate::Target::Data(domain) = plan.calls[index].target else {
             return None;
         };
         let result = match domain {

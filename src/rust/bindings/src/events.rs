@@ -178,7 +178,7 @@ fn begin(
             session,
             receiver,
             name,
-            plan.actions[slot as usize],
+            plan.calls[slot as usize].action,
             args.present != 0,
         );
         if name == "message" && args.present != 0 {
@@ -316,7 +316,7 @@ fn begin(
         return dispatch(session, receiver, args.argument, Source::Script);
     }
     if owner == "MessageEvent"
-        && plan.actions[slot as usize] == Action::Get
+        && plan.calls[slot as usize].action == Action::Get
         && key != "isTrusted"
         && let Some(meta) = session.messages.event_meta.get(&receiver)
     {
@@ -329,7 +329,7 @@ fn begin(
         });
     }
     let event = session.objects.get_mut(&receiver)?;
-    if plan.actions[slot as usize] == Action::Set {
+    if plan.calls[slot as usize].action == Action::Set {
         match key {
             "cancelBubble" if flag(0) => events::stop(event, false),
             "returnValue" if !flag(0) => events::prevent_default(event),

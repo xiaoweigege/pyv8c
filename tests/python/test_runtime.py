@@ -24,6 +24,64 @@ test_messaging = wheel.check_messaging
 test_stylesheets = wheel.check_stylesheets
 
 
+def test_close_retries_failed_child_and_rejects_new_work():
+    async def scenario():
+        browser = AsyncBrowser()
+        page = await browser.new_page()
+        other = await browser.new_page()
+        close = page._native.close
+        attempts = 0
+
+        def fail_once():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise NativeError("join failed")
+            close()
+
+        page._native.close = fail_once
+        with pytest.raises(NativeError, match="join failed"):
+            await browser.close()
+        with pytest.raises(NativeError, match="closed"):
+            await page.profile.new_page()
+        with pytest.raises(NativeError, match="closed"):
+            await other.evaluate("1")
+        await asyncio.gather(browser.close(), browser.close())
+        assert attempts == 2
+
+    asyncio.run(scenario())
+
+    # Trace startup takes Browser state while new_page owns Profile state.
+    # Closing must release Browser state before waiting for that Profile.
+    with Browser() as browser, ThreadPoolExecutor(max_workers=2) as pool:
+        profile = browser.new_profile()
+        entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+        ensure = browser._ensure_trace_logging
+        close = profile.close
+
+        def start_trace():
+            entered.set()
+            assert release.wait(3)
+            ensure()
+
+        def close_profile():
+            closing.set()
+            close()
+
+        browser._ensure_trace_logging = start_trace
+        profile.close = close_profile
+        pending = pool.submit(profile.new_page, trace=True)
+        try:
+            assert entered.wait(3)
+            shutdown = pool.submit(browser.close)
+            assert closing.wait(3)
+        finally:
+            release.set()
+        with pytest.raises(NativeError, match="closed"):
+            pending.result(timeout=3)
+        shutdown.result(timeout=3)
+
+
 def test_transport_snapshots_and_profile_isolation(tmp_path):
     source = tmp_path / "transport.json"
     source.write_text('{"read_timeout_ms":500}')

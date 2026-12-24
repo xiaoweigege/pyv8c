@@ -1,9 +1,9 @@
 //! Dedicated owners share the initiating Profile's HTTP session and immutable
 //! IDL. No page object, JS handle or Python callback crosses the thread boundary.
 use super::{
-    Session, Settings, Shared, State, WorkerOwner, next_job,
+    Session, Settings, Shared, State, WorkerOwner,
+    execution::{next_job, run_task},
     resources::{Delivery, Ticket},
-    run_task,
 };
 use pyv8c_core::{Cancel, FetchOptions, Request, Response};
 use std::{ffi::CString, sync::Arc, thread, time::Instant};

@@ -65,15 +65,19 @@ fn notify(listener: Notice) {
     let _ = crate::overrides::callback(listener);
 }
 
+// Operation identities cannot be mixed with document generations or resource tickets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct OperationId(pub(crate) u64);
+
 pub struct Operation<T = String> {
-    pub(crate) id: u64,
+    pub(crate) id: OperationId,
     pub(crate) state: Weak<Mutex<State>>,
     pub(crate) slot: Arc<Slot<T>>,
 }
 impl<T> Operation<T> {
     /// Opaque submission identity, local to this owner.
     pub fn id(&self) -> u64 {
-        self.id
+        self.id.0
     }
     pub fn is_ready(&self) -> bool {
         self.slot.result.get().is_some()

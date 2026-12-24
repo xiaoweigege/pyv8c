@@ -5,6 +5,7 @@ mod data;
 mod effects;
 pub(super) use effects::EffectInput;
 mod parameters;
+mod registration;
 use super::{Arg, Interface, Member, Plan, Slot};
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use parameters::{Conversion, Parameter};
@@ -510,62 +511,10 @@ impl Builder<'_> {
         action: Action,
         fallback: u32,
     ) -> Result<u32> {
-        let capability = self
-            .capabilities
-            .get(&(owner.name.as_str(), key, action))
-            .copied();
-        let name = if action == Action::Construct {
-            "constructor"
-        } else {
-            key
-        };
-        let member = self.offset(name)?;
-        let first = self.plan.args.len();
-        let mut slot = Slot {
-            owner: self.plan.interfaces.len().try_into()?,
-            member,
-            ..Default::default()
-        };
-        let mut domain = None;
-        slot.kind = match capability {
-            Some(cap) => self.arguments(owner, declaration, cap)?,
-            None => {
-                if self.effect_parameters(&mut slot, &owner.name, name, action)? {
-                    CALLBACK
-                } else if let Some((executor, input)) = crate::data::link(&owner.name, name, action)
-                {
-                    domain = Some(crate::Domain::Data(executor));
-                    self.data_parameters(&mut slot, owner, declaration, action, input)?;
-                    DATA
-                } else if let Some(params) =
-                    pyv8c_web::tree::style::signature(&owner.name, name, action)
-                {
-                    domain = Some(crate::Domain::Style);
-                    self.service_parameters(&mut slot, owner, declaration, action, params)?;
-                    SERVICE
-                } else if let Some(params) = crate::service::signature(&owner.name, name, action) {
-                    self.service_parameters(&mut slot, owner, declaration, action, params)?;
-                    if action == Action::Get && crate::environment::supports(&owner.name, name) {
-                        domain = Some(crate::Domain::Environment);
-                    }
-                    SERVICE
-                } else {
-                    fallback
-                }
-            }
-        };
+        let (slot, call) = self.registration(owner, declaration, key, action, fallback)?;
         let index = u32::try_from(self.plan.slots.len())?;
-        if action == Action::Static || declaration.is_some_and(|item| item.is_static) {
-            self.plan.static_slots.insert(index);
-        }
-        if capability.is_some() {
-            slot.first = first.try_into()?;
-            slot.count = (self.plan.args.len() - first).try_into()?;
-        }
         self.plan.slots.push(slot);
-        self.plan.actions.push(action);
-        self.plan.functions.push(capability);
-        self.plan.domains.push(domain);
+        self.plan.calls.push(call);
         Ok(index)
     }
 
@@ -799,9 +748,23 @@ mod tests {
                 assert_eq!(plan.slots[member.slot as usize].kind, DATA);
             }
             assert_eq!(plan.interfaces.len(), count);
-            assert_eq!(plan.slots.len(), plan.functions.len());
+            assert_eq!(plan.slots.len(), plan.calls.len());
+            assert!(
+                plan.slots
+                    .iter()
+                    .zip(&plan.calls)
+                    .all(|(slot, call)| match call.target {
+                        crate::Target::Native(_) => matches!(slot.kind, NATIVE | DICTIONARY),
+                        crate::Target::Data(_) => slot.kind == DATA,
+                        crate::Target::Environment | crate::Target::Style => slot.kind == SERVICE,
+                        crate::Target::General => !matches!(slot.kind, NATIVE | DICTIONARY | DATA),
+                    })
+            );
             assert_eq!(
-                plan.functions.iter().flatten().count(),
+                plan.calls
+                    .iter()
+                    .filter(|call| matches!(call.target, crate::Target::Native(_)))
+                    .count(),
                 pyv8c_web::capabilities().len()
             );
             assert!(

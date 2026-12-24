@@ -56,7 +56,7 @@ fn identity(plan: &Plan, i: usize, target: u32) -> (&str, &str, &'static str, &'
     let slot = &plan.slots[i];
     let interface = plan.name(plan.interfaces[slot.owner as usize].name);
     let member = plan.name(slot.member);
-    let kind = match plan.actions[i] {
+    let kind = match plan.calls[i].action {
         Action::Get => "get",
         Action::Set => "set",
         Action::Static | Action::Method => "method",
