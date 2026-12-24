@@ -99,9 +99,22 @@ pub(crate) fn create(s: &mut Session, realm: u32, arguments: &[Arg<'_>]) -> Opti
     }));
     s.messages.bind_worker(realm, object.handle, endpoint ^ 1);
     let ticket = s.allocate_id();
-    let meta = serde_json::json!({"destination":"worker", "id":endpoint, "url":url.as_str(), "name":name, "referrer":referrer, "inline":inline, "credentials":credentials}).to_string().into_bytes();
     s.messages.worker_ticket(ticket, object.handle);
-    s.messages.outgoing.push((ticket, meta, body));
+    s.messages.outgoing.push(crate::resources::Command {
+        ticket,
+        kind: crate::resource_abi::WORKER,
+        flags: if inline {
+            crate::resource_abi::INLINE
+        } else {
+            0
+        },
+        url: url.into(),
+        worker_id: endpoint,
+        referrer,
+        credentials: credentials.to_owned(),
+        body: Some(pyv8c_web::binary::Blob::from_bytes(body, "")),
+        ..Default::default()
+    });
     Some(Return::Bound(object.handle))
 }
 

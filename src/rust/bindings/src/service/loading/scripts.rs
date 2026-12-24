@@ -178,15 +178,17 @@ impl Session {
                 );
             }
             "http" | "https" if !src.trim().is_empty() => {
-                let meta = serde_json::json!({"url":url.as_str(),"destination":"script","referrer":doc.referrer});
+                let command = crate::resources::Command::document(
+                    id,
+                    crate::resource_abi::SCRIPT,
+                    url.into(),
+                    doc.referrer.clone(),
+                );
                 service
                     .loading
                     .requests
                     .insert(id, (realm, Destination::Script));
-                service
-                    .loading
-                    .outgoing
-                    .push((id, meta.to_string().into_bytes()));
+                service.loading.outgoing.push(command);
             }
             _ => scripts.complete(id, None),
         }

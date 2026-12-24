@@ -8,6 +8,9 @@ mod events;
 mod messaging;
 mod overrides;
 mod plan;
+#[path = "../../../abi/engine_resources.rs"]
+mod resource_abi;
+mod resources;
 mod service;
 mod storage;
 mod timing;

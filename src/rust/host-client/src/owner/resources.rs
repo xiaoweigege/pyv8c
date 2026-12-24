@@ -4,12 +4,11 @@
 #[cfg(feature = "navigation")]
 use super::{Cancel, Instant, Message, State, worker};
 use super::{Session, Settings, Shared};
+use crate::{engine::ResourceReply, resource_abi as abi};
 #[cfg(feature = "navigation")]
 use pyv8c_core::{DocumentResource, FetchOptions, FetchResponse, Request};
 #[cfg(feature = "navigation")]
 use std::{sync::Arc, time::Duration};
-
-const FAILED: &[u8] = br#"{"error":"network"}"#;
 
 #[cfg(feature = "navigation")]
 pub(super) enum Ticket {
@@ -36,18 +35,19 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
         return false;
     }
     for cmd in commands {
-        if cmd.meta.is_empty() {
+        if cmd.kind == abi::CANCEL {
             #[cfg(feature = "navigation")]
             if let Some(resource) = shared.lock().unwrap().resources.remove(&cmd.ticket) {
                 resource.cancel();
             }
             continue;
         }
+        let ticket = cmd.ticket;
         #[cfg(feature = "navigation")]
         if let Some(net) = &settings.network
-            && let Some(work) = decode(&cmd.meta, cmd.body)
+            && let Some(work) = decode(cmd)
         {
-            let id = cmd.ticket;
+            let id = ticket;
             let cancel = Cancel::new();
             let (generation, deadline) = {
                 let mut state = shared.lock().unwrap();
@@ -76,7 +76,7 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
             if let Work::Worker(entry) = work {
                 if !entry.submit(shared, settings, id, generation, deadline, cancel) {
                     shared.lock().unwrap().resources.remove(&id);
-                    if !session.resource_complete(id, worker::ERROR, &[]) {
+                    if !session.resource_complete(id, ResourceReply::status(false, false)) {
                         return false;
                     }
                 }
@@ -98,7 +98,7 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
                     && state.resources.contains_key(&id)
                     && let Some(pending) = &state.pending
                 {
-                    let _ = pending.send(Message::Resource(delivery));
+                    let _ = pending.send(Message::Resource(Box::new(delivery)));
                 }
             };
             let submitted = match work {
@@ -117,7 +117,7 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
         }
         #[cfg(not(feature = "navigation"))]
         let _ = cmd.body;
-        if !session.resource_complete(cmd.ticket, FAILED, &[]) {
+        if !session.resource_complete(ticket, ResourceReply::status(false, false)) {
             return false;
         }
     }
@@ -132,50 +132,60 @@ enum Work {
 }
 
 #[cfg(feature = "navigation")]
-fn decode(meta: &[u8], body: Vec<u8>) -> Option<Work> {
-    let mut m: serde_json::Value = serde_json::from_slice(meta).ok()?;
-    if let Some(destination) = m.get("destination") {
-        let parent = m["referrer"].as_str()?.to_owned();
-        let url = || Some(m["url"].as_str()?.to_owned());
-        let resource = match destination.as_str()? {
-            "worker" => {
-                return Some(Work::Worker(worker::Entry {
-                    id: m["id"].as_u64().filter(|&id| id != 0)?,
-                    url: url()?,
-                    referrer: parent,
-                    source: m["inline"].as_bool()?.then_some(body),
-                    credentials: m["credentials"].as_str()?.to_owned(),
-                }));
-            }
-            "script" => DocumentResource::Script(url()?),
-            "style" => DocumentResource::Style(url()?),
-            "document" => match m["srcdoc"].as_str() {
-                Some(source) => DocumentResource::Srcdoc(source.to_owned()),
-                None => DocumentResource::Frame(url()?),
-            },
-            _ => return None,
-        };
-        return Some(Work::Resource(resource, parent));
+fn decode(cmd: crate::engine::Resource) -> Option<Work> {
+    match cmd.kind {
+        abi::WORKER if cmd.worker_id != 0 => {
+            return Some(Work::Worker(worker::Entry {
+                id: cmd.worker_id,
+                url: cmd.url,
+                referrer: cmd.referrer,
+                source: cmd.inline.then_some(cmd.body),
+                credentials: cmd.credentials,
+            }));
+        }
+        abi::SCRIPT => {
+            return Some(Work::Resource(
+                DocumentResource::Script(cmd.url),
+                cmd.referrer,
+            ));
+        }
+        abi::STYLE => {
+            return Some(Work::Resource(
+                DocumentResource::Style(cmd.url),
+                cmd.referrer,
+            ));
+        }
+        abi::FRAME => {
+            return Some(Work::Resource(
+                DocumentResource::Frame(cmd.url),
+                cmd.referrer,
+            ));
+        }
+        abi::SRCDOC => {
+            return Some(Work::Resource(
+                DocumentResource::Srcdoc(cmd.source),
+                cmd.referrer,
+            ));
+        }
+        abi::FETCH => {}
+        _ => return None,
     }
-    let timeout = m["timeout_ms"]
-        .as_u64()
-        .filter(|t| *t != 0)
-        .unwrap_or(300_000);
-    let deadline = Instant::now().checked_add(Duration::from_millis(timeout))?;
-    let request = Request {
-        url: m["url"].as_str()?.to_owned(),
-        method: m["method"].as_str()?.to_owned(),
-        headers: serde_json::from_value(m.get_mut("headers")?.take()).ok()?,
-        body,
-    };
-    let options = FetchOptions::new(
-        m["origin"].as_str()?,
-        m["mode"].as_str()?,
-        m["credentials"].as_str()?,
-        m["redirect"].as_str()?,
-    )
-    .ok()?;
-    Some(Work::Fetch(request, options, deadline))
+    let deadline = Instant::now().checked_add(Duration::from_millis(if cmd.timeout_ms == 0 {
+        300_000
+    } else {
+        cmd.timeout_ms
+    }))?;
+    let policy = FetchOptions::new(&cmd.origin, &cmd.mode, &cmd.credentials, &cmd.redirect).ok()?;
+    Some(Work::Fetch(
+        Request {
+            url: cmd.url,
+            method: cmd.method,
+            headers: cmd.headers,
+            body: cmd.body,
+        },
+        policy,
+        deadline,
+    ))
 }
 
 #[cfg(feature = "navigation")]
@@ -192,8 +202,7 @@ pub(super) struct Delivery {
     id: u64,
     generation: u64,
     worker: Option<u64>,
-    meta: Vec<u8>,
-    body: Vec<u8>,
+    response: ResourceReply,
 }
 #[cfg(feature = "navigation")]
 impl Delivery {
@@ -204,55 +213,42 @@ impl Delivery {
         expired: bool,
         document_resource: bool,
     ) -> Self {
-        let (meta, body) = if expired {
-            (br#"{"error":"timeout"}"#.to_vec(), Vec::new())
+        let response = if expired {
+            ResourceReply::status(false, true)
         } else if let Some(fetched) = result {
             let response = fetched.response;
-            let meta = if document_resource {
-                // Document consumers only need the final URL and status;
-                // raw HTTP headers (including Set-Cookie) stay in the transport.
-                serde_json::json!({"url":response.url,"status":response.status})
-            } else {
-                // HTTP field values are ByteStrings, not UTF-8 strings.
-                let headers = response
-                    .headers
-                    .into_iter()
-                    .map(|(key, value)| {
-                        (key, value.into_iter().map(char::from).collect::<String>())
-                    })
-                    .collect::<Vec<_>>();
-                serde_json::json!({
-                    "url": response.url, "status": response.status, "statusText": fetched.status_text,
-                    "type": fetched.kind, "headers": headers, "redirected": fetched.redirected,
-                })
-            };
-            (meta.to_string().into_bytes(), response.body)
+            ResourceReply {
+                kind: abi::SUCCESS,
+                status: response.status,
+                url: response.url,
+                status_text: fetched.status_text,
+                response_type: fetched.kind,
+                headers: if document_resource {
+                    Vec::new()
+                } else {
+                    response.headers
+                },
+                body: response.body,
+                redirected: fetched.redirected,
+            }
         } else {
-            (FAILED.to_vec(), Vec::new())
+            ResourceReply::status(false, false)
         };
         Self {
             id,
             generation,
             worker: None,
-            meta,
-            body,
+            response,
         }
     }
-
     pub(super) fn worker(id: u64, generation: u64, worker: u64, success: bool) -> Message {
-        Message::Resource(Self {
+        Message::Resource(Box::new(Self {
             id,
             generation,
             worker: Some(worker),
-            meta: if success {
-                br#"{"error":false}"#.to_vec()
-            } else {
-                worker::ERROR.to_vec()
-            },
-            body: Vec::new(),
-        })
+            response: ResourceReply::status(success, false),
+        }))
     }
-
     pub(super) fn finish(self, session: &Session, shared: &Shared) -> bool {
         // The exit notification is sent after the Isolate and all child
         // owners are gone. Reap even if navigation retired this ticket.
@@ -270,6 +266,6 @@ impl Delivery {
             return true;
         }
         drop(state);
-        session.resource_complete(self.id, &self.meta, &self.body)
+        session.resource_complete(self.id, self.response)
     }
 }

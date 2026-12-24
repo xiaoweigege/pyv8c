@@ -7,12 +7,28 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Blob {
-    data: Arc<Vec<u8>>,
+    data: Arc<Backing>,
     range: Range<usize>,
     mime: Arc<str>,
     file: Option<Arc<File>>,
+}
+
+enum Backing {
+    Owned(Vec<u8>),
+    Shared(Box<dyn AsRef<[u8]> + Send + Sync>),
+}
+impl Default for Backing {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl Default for Blob {
+    fn default() -> Self {
+        Self::from_bytes(Vec::new(), "")
+    }
 }
 
 pub struct File {
@@ -82,7 +98,7 @@ impl BlobBuilder {
     pub fn finish(self, mime: &[u16], file: Option<File>) -> Blob {
         Blob {
             range: 0..self.data.len(),
-            data: Arc::new(self.data),
+            data: Arc::new(Backing::Owned(self.data)),
             mime: mime_type(mime),
             file: file.map(Arc::new),
         }
@@ -90,6 +106,17 @@ impl BlobBuilder {
 }
 
 impl Blob {
+    /// Retain an immutable external allocation through its owning module's
+    /// release callback. Writable JS buffers still receive an independent copy.
+    pub fn from_shared(value: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        let len = value.as_ref().len();
+        Self {
+            data: Arc::new(Backing::Shared(Box::new(value))),
+            range: 0..len,
+            mime: Arc::from(""),
+            file: None,
+        }
+    }
     /// Adopt an owned byte snapshot (e.g. a completed response) without a copy.
     pub fn from_bytes(data: Vec<u8>, mime: &str) -> Self {
         BlobBuilder {
@@ -112,7 +139,11 @@ impl Blob {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.data[self.range.clone()]
+        let bytes = match self.data.as_ref() {
+            Backing::Owned(bytes) => bytes,
+            Backing::Shared(bytes) => bytes.as_ref().as_ref(),
+        };
+        &bytes[self.range.clone()]
     }
 
     pub fn text(&self) -> Vec<u16> {
@@ -162,5 +193,35 @@ impl Blob {
             mime: mime_type(mime),
             file: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Allocation(Vec<u8>, Arc<AtomicUsize>);
+    impl AsRef<[u8]> for Allocation {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[test]
+    fn external_snapshot_is_shared_until_the_last_slice_is_released() {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let blob = Blob::from_shared(Allocation(vec![0, 255, 42, 128], releases.clone()));
+        let clone = blob.clone();
+        let slice = blob.slice(1.0, 3.0, &[]);
+        drop(blob);
+        drop(clone);
+        assert_eq!(slice.bytes(), &[255, 42]);
+        assert_eq!(releases.load(Ordering::SeqCst), 0);
+        std::thread::spawn(move || drop(slice)).join().unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 }

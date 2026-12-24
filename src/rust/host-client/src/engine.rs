@@ -8,6 +8,9 @@ use std::time::Duration;
 use crate::logging::{Event as LogEvent, Level as LogLevel, LogContext};
 use crate::overrides::{Entry, Override};
 use crate::owner::Wake;
+use crate::resource_abi as abi;
+mod resources;
+pub(crate) use resources::{Resource, ResourceReply};
 pub(crate) type Sink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 type LogSink = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool;
 unsafe extern "C" {
@@ -59,16 +62,13 @@ unsafe extern "C" {
     fn nr_engine_task_wait(page: *mut c_void) -> u64;
     fn nr_engine_resources(
         page: *mut c_void,
-        emit: unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *const u8, usize),
+        emit: unsafe extern "C" fn(*mut c_void, *const abi::Command),
         data: *mut c_void,
     ) -> bool;
     fn nr_engine_resource_complete(
         page: *mut c_void,
         ticket: u64,
-        meta: *const u8,
-        meta_len: usize,
-        body: *const u8,
-        body_len: usize,
+        response: *mut abi::Response,
     ) -> bool;
     fn nr_engine_task_run(page: *mut c_void, sink: Sink, data: *mut c_void) -> i32;
     fn nr_engine_interrupt(page: *mut c_void);
@@ -106,12 +106,6 @@ pub(crate) enum TaskWait {
     Exit,
     Deadline(Duration),
     Idle,
-}
-
-pub(crate) struct Resource {
-    pub ticket: u64,
-    pub meta: Vec<u8>,
-    pub body: Vec<u8>,
 }
 
 pub(crate) enum TaskError {
@@ -200,6 +194,7 @@ impl Session {
         profile: Option<Arc<ProfileState>>,
         logs: Option<Arc<LogContext>>,
     ) -> Result<Self, String> {
+        wake.bind();
         unsafe extern "C" fn notify(data: *mut c_void) {
             // The registered endpoint holds the DLL-side lock throughout
             // this signal. Never acquire an owner lock on this path.
@@ -326,53 +321,6 @@ impl Session {
             #[cfg(feature = "navigation")]
             n if n == u64::MAX - 2 => TaskWait::Loaded,
             nanos => TaskWait::Deadline(Duration::from_nanos(nanos)),
-        }
-    }
-    // Commands are borrowed only during emit. Never start I/O or call back
-    // into the engine with its pending command buffer still borrowed.
-    pub fn resources(&self) -> Option<Vec<Resource>> {
-        unsafe extern "C" fn emit(
-            data: *mut c_void,
-            ticket: u64,
-            meta: *const u8,
-            meta_len: usize,
-            body: *const u8,
-            body_len: usize,
-        ) {
-            let out = unsafe { &mut *data.cast::<Vec<Resource>>() };
-            let copy = |data: *const u8, len: usize| {
-                if len == 0 {
-                    Vec::new()
-                } else {
-                    unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
-                }
-            };
-            out.push(Resource {
-                ticket,
-                meta: copy(meta, meta_len),
-                body: copy(body, body_len),
-            });
-        }
-        let mut batch = Vec::new();
-        let ok = unsafe {
-            nr_engine_resources(
-                self.ptr.as_ptr(),
-                emit,
-                std::ptr::from_mut(&mut batch).cast(),
-            )
-        };
-        ok.then_some(batch)
-    }
-    pub fn resource_complete(&self, ticket: u64, meta: &[u8], body: &[u8]) -> bool {
-        unsafe {
-            nr_engine_resource_complete(
-                self.ptr.as_ptr(),
-                ticket,
-                meta.as_ptr(),
-                meta.len(),
-                body.as_ptr(),
-                body.len(),
-            )
         }
     }
     pub fn run_task(&self, entry: Option<(&[u8], &str)>) -> Result<(), TaskError> {

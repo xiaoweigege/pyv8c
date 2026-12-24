@@ -1,6 +1,7 @@
 //! Owner-local resource tickets. Transport sends only detached metadata and
 //! bytes. A ticket remains cancellable until its delivery task actually runs.
 use super::{Return, Session, xhr};
+use crate::{resource_abi as abi, resources::Command};
 use pyv8c_web::{
     binary::Blob,
     http::{Request, Response},
@@ -9,7 +10,6 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
-    slice,
 };
 
 #[derive(Default)]
@@ -20,38 +20,16 @@ pub(crate) struct Resources {
     pub(super) clients: HashMap<u64, xhr::Client>,
     pub(super) actions: HashMap<u64, xhr::Dispatch>,
 }
-struct Command {
-    ticket: u64,
-    meta: Vec<u8>,
-    body: Option<Blob>,
-}
 #[derive(Copy, Clone)]
 enum Target {
     Promise(Option<u64>, bool),
     Events(u64),
 }
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Metadata {
-    url: String,
-    status: u16,
-    status_text: String,
-    headers: Vec<(String, String)>,
-    redirected: bool,
-    #[serde(rename = "type")]
-    kind: String,
-}
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub(super) enum Failure {
     Network,
     Timeout,
 }
 
-#[derive(serde::Deserialize)]
-struct Failed {
-    error: Failure,
-}
 pub(super) type Outcome = Result<Response, Failure>;
 pub(crate) const FETCH_FAILURE: &str = "Failed to fetch";
 
@@ -70,9 +48,9 @@ impl Resources {
             .iter()
             .filter_map(|(&id, target)| matches!(target, Target::Promise(..)).then_some(id))
     }
-    pub(crate) fn retire(&mut self, commands: &mut Vec<(u64, Vec<u8>)>) {
+    pub(crate) fn retire(&mut self, commands: &mut Vec<Command>) {
         self.reset();
-        commands.extend(self.outbox.drain(..).map(|cmd| (cmd.ticket, cmd.meta)));
+        commands.append(&mut self.outbox);
     }
     pub(crate) fn reset(&mut self) {
         for id in self.pending.keys().copied().collect::<Vec<_>>() {
@@ -92,11 +70,7 @@ impl Resources {
         } else if let Some(i) = self.ready.iter().position(|(id, _)| *id == ticket) {
             self.ready.remove(i);
         } else {
-            self.outbox.push(Command {
-                ticket,
-                meta: vec![],
-                body: None,
-            });
+            self.outbox.push(Command::cancel(ticket));
         }
     }
     fn enqueue(
@@ -108,13 +82,19 @@ impl Resources {
         timeout_ms: u32,
     ) {
         self.pending.insert(id, target);
-        let meta = serde_json::json!({"url":request.url,"origin":origin,"method":request.method,
-            "headers":request.headers.entries(),"credentials":request.credentials,
-            "mode":request.mode,"redirect":request.redirect,"timeout_ms":timeout_ms});
         self.outbox.push(Command {
             ticket: id,
-            meta: meta.to_string().into_bytes(),
+            kind: abi::FETCH,
+            url: request.url,
+            method: request.method,
+            origin: origin.to_owned(),
+            headers: request.headers.entries().to_vec(),
+            credentials: request.credentials.to_owned(),
+            mode: request.mode.to_owned(),
+            redirect: request.redirect.to_owned(),
+            timeout_ms: timeout_ms.into(),
             body: request.body,
+            ..Default::default()
         });
     }
 }
@@ -227,7 +207,7 @@ pub(crate) fn deliver(s: &mut Session, realm: u32) -> Option<(u64, super::result
     Some((ticket, result.lower(s, realm)?))
 }
 
-type Emit = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *const u8, usize);
+type Emit = unsafe extern "C" fn(*mut c_void, *const abi::Command);
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bindings_resources(
     s: &mut Session,
@@ -237,38 +217,15 @@ unsafe extern "C" fn bindings_resources(
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let load = &mut s.services.loading;
-        for (ticket, meta, body) in s.messages.outgoing.drain(..) {
-            unsafe {
-                emit(
-                    data,
-                    ticket,
-                    meta.as_ptr(),
-                    meta.len(),
-                    body.as_ptr(),
-                    body.len(),
-                )
-            };
-        }
-        for (ticket, meta) in load.outgoing.drain(..) {
-            unsafe { emit(data, ticket, meta.as_ptr(), meta.len(), std::ptr::null(), 0) };
+        for command in s.messages.outgoing.drain(..).chain(load.outgoing.drain(..)) {
+            unsafe { command.emit(emit, data) };
         }
         for (&id, t) in &mut s.timelines {
             if load.root(id) != realm {
                 continue;
             }
-            // Sink only copies borrowed data to the owner batch. It cannot run JS or I/O.
-            for cmd in t.resources.outbox.drain(..) {
-                let bytes = cmd.body.as_ref().map(Blob::bytes).unwrap_or_default();
-                unsafe {
-                    emit(
-                        data,
-                        cmd.ticket,
-                        cmd.meta.as_ptr(),
-                        cmd.meta.len(),
-                        bytes.as_ptr(),
-                        bytes.len(),
-                    );
-                }
+            for command in t.resources.outbox.drain(..) {
+                unsafe { command.emit(emit, data) };
             }
         }
         true
@@ -280,23 +237,25 @@ unsafe extern "C" fn bindings_resource_complete(
     s: &mut Session,
     realm: u32,
     id: u64,
-    meta: *const u8,
-    len: usize,
-    body: *const u8,
-    size: usize,
+    response: &mut abi::Response,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        if meta.is_null() || (size != 0 && body.is_null()) || len.max(size) > isize::MAX as usize {
+        if !response.body.valid() || response.kind > abi::TIMEOUT {
             return false;
         }
-        let bytes = unsafe { slice::from_raw_parts(meta, len) };
+        if s.messages.complete(id, response.kind != abi::SUCCESS) {
+            return true;
+        }
         let load = &mut s.services.loading;
-        let payload = if size == 0 {
-            &[]
+        let success = if response.kind == abi::SUCCESS {
+            let Some(url) = (unsafe { response.url.text() }) else {
+                return false;
+            };
+            Some((response.status, url))
         } else {
-            unsafe { slice::from_raw_parts(body, size) }
+            None
         };
-        if s.messages.complete(id, bytes) || load.complete(id, bytes, payload) {
+        if load.complete(id, success, response.body.as_ref()) {
             return true;
         }
         let Some((_, t)) = s
@@ -306,31 +265,66 @@ unsafe extern "C" fn bindings_resource_complete(
         else {
             return true;
         };
-        let outcome = match serde_json::from_slice::<Metadata>(bytes) {
-            Ok(r) => {
-                let kind = match r.kind.as_str() {
+        let outcome = match response.kind {
+            abi::SUCCESS => {
+                let Some(url) = (unsafe { response.url.text() }) else {
+                    return false;
+                };
+                let Some(text) = (unsafe { response.status_text.text() }) else {
+                    return false;
+                };
+                let Some(kind) = (unsafe { response.response_type.text() }) else {
+                    return false;
+                };
+                let kind = match kind {
                     "basic" => "basic",
                     "cors" => "cors",
                     "opaque" => "opaque",
                     "opaqueredirect" => "opaqueredirect",
                     _ => return false,
                 };
-                // The transport loan ends here. Subsequent readers share this
-                // immutable backing until conversion to a writable JS buffer.
+                let Ok(status) = response.status.try_into() else {
+                    return false;
+                };
+                if response.headers_len > isize::MAX as usize / size_of::<abi::Header>()
+                    || (response.headers_len != 0 && response.headers.is_null())
+                {
+                    return false;
+                }
+                let headers = if response.headers_len == 0 {
+                    &[][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts(response.headers, response.headers_len) }
+                };
+                let Some(headers) = headers
+                    .iter()
+                    .map(|h| {
+                        Some((
+                            unsafe { h.name.text()? }.to_owned(),
+                            unsafe { h.value.read()? }
+                                .iter()
+                                .copied()
+                                .map(char::from)
+                                .collect(),
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                let body = std::mem::take(&mut response.body);
                 Ok(Response::network(
-                    r.url,
-                    r.status,
-                    r.status_text,
-                    r.headers,
-                    Blob::from_bytes(payload.to_vec(), ""),
-                    r.redirected,
+                    url.to_owned(),
+                    status,
+                    text.to_owned(),
+                    headers,
+                    Blob::from_shared(body),
+                    response.redirected != 0,
                     kind,
                 ))
             }
-            Err(_) => match serde_json::from_slice::<Failed>(bytes) {
-                Ok(failure) => Err(failure.error),
-                Err(_) => return false,
-            },
+            abi::TIMEOUT => Err(Failure::Timeout),
+            _ => Err(Failure::Network),
         };
         t.resources.ready.push_back((id, outcome));
         true

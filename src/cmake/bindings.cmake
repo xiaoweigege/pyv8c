@@ -4,7 +4,7 @@ find_program(LLVM_OBJCOPY llvm-objcopy REQUIRED)
 set(rust_target "${CMAKE_CURRENT_BINARY_DIR}/rust")
 set(rust_lib "${CMAKE_CURRENT_BINARY_DIR}/bindings.lib")
 file(GLOB_RECURSE rust_inputs CONFIGURE_DEPENDS
-  rust/idl/*.rs rust/web/*.rs rust/web-macros/*.rs rust/bindings/*.rs rust/*/Cargo.toml)
+  abi/*.rs rust/idl/*.rs rust/web/*.rs rust/web-macros/*.rs rust/bindings/*.rs rust/*/Cargo.toml)
 add_custom_command(OUTPUT "${rust_lib}"
   COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static"
     "${CARGO}" build --locked --offline --target x86_64-pc-windows-msvc -p pyv8c-bindings

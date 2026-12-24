@@ -1,12 +1,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "engine_resources.h"
 
-// Engine primitives shared by all owner threads. Calls never transfer allocator
-// ownership; the sink copies the borrowed bytes before the call returns.
+// Engine primitives shared by all owner threads. Views are borrowed; an opaque
+// response-body lease may transfer while its allocator stays in the source DLL.
 struct EngineSession;
-using ResourceSink = void (*)(void*, std::uint64_t, const std::uint8_t*, std::size_t,
-                              const std::uint8_t*, std::size_t);
+using ResourceSink = void (*)(void*,const EngineResourceCommand*);
 using Sink = void (*)(void*, const char*, std::size_t);
 // Sync, host-owned Jar; neither read nor sink may call JS or run a loader.
 using ReadCookies = bool (*)(const void*, const char*, std::size_t, Sink, void*);
@@ -48,10 +48,10 @@ __declspec(dllexport) std::int32_t nr_engine_eval(EngineSession*, const char* so
 // Owner only. UINT64_MAX means no deadline; UINT64_MAX-1 requests a drain;
 // UINT64_MAX-2 acknowledges a completed top-level load once; UINT64_MAX-3
 // requests an orderly exit from this owner's task loop.
-// Synchronous spans; empty metadata cancels a ticket. No V8 entry during drain/completion.
+// Synchronous typed views; kind=0 cancels a ticket. Completion consumes an owned
+// body by clearing its input lease. No V8 entry during drain/completion.
 __declspec(dllexport) bool nr_engine_resources(EngineSession*, ResourceSink, void*) noexcept;
-__declspec(dllexport) bool nr_engine_resource_complete(EngineSession*, std::uint64_t, const std::uint8_t*,
-    std::size_t, const std::uint8_t*, std::size_t) noexcept;
+__declspec(dllexport) bool nr_engine_resource_complete(EngineSession*,std::uint64_t,EngineResourceResponse*) noexcept;
 __declspec(dllexport) std::uint64_t nr_engine_task_wait(EngineSession*) noexcept;
 __declspec(dllexport) std::int32_t nr_engine_task_run(EngineSession*, Sink, void*) noexcept;
 __declspec(dllexport) void nr_engine_interrupt(EngineSession*) noexcept;

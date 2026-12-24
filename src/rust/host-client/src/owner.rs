@@ -51,14 +51,35 @@ type Reply = Result<String, Error>;
 type Shared = Arc<Mutex<State>>;
 // A wake from another Isolate never owns the channel. Removing pending on
 // shutdown still disconnects an idle receiver even with live endpoints.
-pub(crate) struct Wake(std::sync::Weak<mpsc::Sender<Message>>);
+#[derive(Default)]
+struct Notice {
+    owner: std::sync::OnceLock<thread::ThreadId>,
+    pending: std::sync::atomic::AtomicBool,
+}
+pub(crate) struct Wake(std::sync::Weak<mpsc::Sender<Message>>, Arc<Notice>);
 impl Wake {
+    pub(crate) fn bind(&self) {
+        self.1
+            .owner
+            .set(thread::current().id())
+            .expect("owner already bound");
+    }
     pub(crate) fn send(&self) {
-        if let Some(sender) = self.0.upgrade() {
-            let _ = sender.send(Message::Wake);
+        use std::sync::atomic::Ordering;
+        // Synchronous engine work cannot be asleep on its owner channel. The
+        // next task query sees the work without a self-message or extra query.
+        if self.1.owner.get() == Some(&thread::current().id()) {
+            return;
+        }
+        if let Some(sender) = self.0.upgrade()
+            && !self.1.pending.swap(true, Ordering::AcqRel)
+            && sender.send(Message::Wake(self.1.clone())).is_err()
+        {
+            self.1.pending.store(false, Ordering::Release);
         }
     }
 }
+
 #[derive(Clone)]
 struct Settings {
     clock: Clock,
@@ -70,10 +91,12 @@ struct Settings {
 }
 
 enum Message {
-    Wake,
+    Wake(Arc<Notice>),
     Job(Job),
     #[cfg(feature = "navigation")]
-    Resource(resources::Delivery),
+    // Keep the command channel compact: response metadata must not enlarge
+    // every script job's slot. The payload is already detached and movable.
+    Resource(Box<resources::Delivery>),
     #[cfg(feature = "navigation")]
     CancelLoad(OperationId),
 }
@@ -171,7 +194,7 @@ impl State {
     fn channel() -> (Shared, mpsc::Receiver<Message>, Wake) {
         let (sender, receive) = mpsc::channel();
         let pending = Arc::new(sender);
-        let wake = Wake(Arc::downgrade(&pending));
+        let wake = Wake(Arc::downgrade(&pending), Arc::default());
         let state = Arc::new(Mutex::new(Self {
             pending: Some(pending),
             #[cfg(feature = "navigation")]
@@ -626,4 +649,76 @@ impl Drop for Owner {
 fn blank_snapshot() -> &'static [u8] {
     static BLANK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     BLANK.get_or_init(Document::initial_snapshot)
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn owner_work_needs_no_self_wake_and_remote_notices_coalesce() {
+        for _ in 0..5 {
+            let (state, receive, wake) = State::channel();
+            let wake = Arc::new(wake);
+            wake.bind();
+            for _ in 0..100 {
+                wake.send();
+            }
+            assert!(receive.try_recv().is_err());
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let wake = wake.clone();
+                    thread::spawn(move || {
+                        for _ in 0..1000 {
+                            wake.send();
+                        }
+                    })
+                })
+                .collect();
+            for task in threads {
+                task.join().unwrap();
+            }
+            let Message::Wake(notice) = receive.try_recv().unwrap() else {
+                panic!("wrong notice")
+            };
+            assert!(receive.try_recv().is_err());
+            notice.pending.store(false, Ordering::Release);
+            let other = wake.clone();
+            thread::spawn(move || other.send()).join().unwrap();
+            let Message::Wake(notice) = receive.try_recv().unwrap() else {
+                panic!("wrong notice")
+            };
+            notice.pending.store(false, Ordering::Release);
+            // Publications race with acknowledge/recheck. Reading the domain
+            // after clearing the flag must never miss the final publication.
+            let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let work = published.clone();
+            let other = wake.clone();
+            let writer = thread::spawn(move || {
+                for i in 1..=5000 {
+                    work.store(i, Ordering::Release);
+                    other.send();
+                }
+            });
+            let mut observed = 0;
+            while observed < 5000 {
+                let Message::Wake(notice) = receive.recv_timeout(Duration::from_secs(3)).unwrap()
+                else {
+                    panic!("wrong notice")
+                };
+                notice.pending.store(false, Ordering::Release);
+                observed = published.load(Ordering::Acquire);
+            }
+            writer.join().unwrap();
+            while receive.try_recv().is_ok() {}
+            // The notifier must not keep the actual channel connected on close.
+            state.lock().unwrap().pending.take();
+            assert!(matches!(
+                receive.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+            drop(wake);
+        }
+    }
 }

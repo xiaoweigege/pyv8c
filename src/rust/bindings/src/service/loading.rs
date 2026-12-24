@@ -25,7 +25,7 @@ pub(crate) struct Loading {
     mounting: Option<Mount>,
     changes: Vec<ResourceChange>,
     runs: HashMap<u64, Run>,
-    pub(crate) outgoing: Vec<(Ticket, Vec<u8>)>,
+    pub(crate) outgoing: Vec<crate::resources::Command>,
     requests: HashMap<Ticket, (Realm, Destination)>,
     pub(crate) last: Realm,
 }
@@ -250,10 +250,15 @@ impl Loading {
         if self.requests.remove(&ticket).is_none() {
             return;
         }
-        if let Some(index) = self.outgoing.iter().position(|(id, _)| *id == ticket) {
+        if let Some(index) = self
+            .outgoing
+            .iter()
+            .position(|command| command.ticket == ticket)
+        {
             self.outgoing.remove(index);
         } else {
-            self.outgoing.push((ticket, Vec::new()));
+            self.outgoing
+                .push(crate::resources::Command::cancel(ticket));
         }
     }
     fn stop_requests(&mut self, realm: Realm) {
@@ -285,26 +290,25 @@ impl Loading {
             self.requests.retain(|_, (id, _)| *id != realm);
         }
     }
-    pub(crate) fn complete(&mut self, ticket: Ticket, meta: &[u8], body: &[u8]) -> bool {
+    pub(crate) fn complete(
+        &mut self,
+        ticket: Ticket,
+        response: Option<(u32, &str)>,
+        body: &[u8],
+    ) -> bool {
         let Some((realm, destination)) = self.requests.remove(&ticket) else {
             return false;
         };
         let Some(doc) = self.documents.get_mut(&realm) else {
             return true;
         };
-        #[derive(serde::Deserialize)]
-        struct Meta {
-            status: u16,
-            url: String,
-        }
-        let response = serde_json::from_slice::<Meta>(meta).ok();
         match destination {
             Destination::Script | Destination::Style(_) => {
                 let source = response
-                    .filter(|m| (200..300).contains(&m.status))
-                    .map(|m| {
+                    .filter(|(status, _)| (200..300).contains(status))
+                    .map(|(_, url)| {
                         (
-                            m.url,
+                            url.to_owned(),
                             String::from_utf8_lossy(
                                 body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body),
                             )

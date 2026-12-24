@@ -85,7 +85,7 @@ pub(crate) struct State {
     finished_workers: HashSet<u64>,
     pub(crate) event_meta: HashMap<u64, EventMeta>,
     leases: HashMap<u64, delivery::Lease>,
-    pub outgoing: Vec<(u64, Vec<u8>, Vec<u8>)>,
+    pub outgoing: Vec<crate::resources::Command>,
 }
 pub(crate) struct EventMeta {
     pub origin: Vec<u16>,
@@ -139,14 +139,10 @@ impl State {
     pub fn worker_ticket(&mut self, ticket: u64, target: u64) {
         self.worker_tickets.insert(ticket, target);
     }
-    pub fn complete(&mut self, ticket: u64, meta: &[u8]) -> bool {
+    pub fn complete(&mut self, ticket: u64, error: bool) -> bool {
         let Some(target) = self.worker_tickets.remove(&ticket) else {
             return false;
         };
-        let error = serde_json::from_slice::<serde_json::Value>(meta)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_bool()))
-            .unwrap_or(true);
         self.finished_workers.insert(target);
         if error && let Some(binding) = self.handles.get(&target) {
             broker().send(
@@ -283,10 +279,11 @@ impl State {
                     .find_map(|(&ticket, handle)| (*handle == id).then_some(ticket));
                 if let Some(ticket) = ticket {
                     self.worker_tickets.remove(&ticket);
-                    if let Some(i) = self.outgoing.iter().position(|c| c.0 == ticket) {
+                    if let Some(i) = self.outgoing.iter().position(|c| c.ticket == ticket) {
                         self.outgoing.remove(i);
                     } else {
-                        self.outgoing.push((ticket, vec![], vec![]));
+                        self.outgoing
+                            .push(crate::resources::Command::cancel(ticket));
                     }
                 }
                 broker().discard(vec![b.endpoint, b.endpoint ^ 1]);
@@ -350,7 +347,7 @@ fn completed_worker_waits_only_for_its_own_messages() {
         if target == 3 {
             broker().send(endpoint, Packet::default());
         }
-        assert!(state.complete(target, br#"{"error":false}"#));
+        assert!(state.complete(target, false));
         assert_eq!(state.handles.contains_key(&target), target == 3);
     }
     assert_eq!(state.next_delivery(1), Some(0));

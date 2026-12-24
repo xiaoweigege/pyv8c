@@ -36,7 +36,7 @@ flowchart LR
     Hook[显式 Python override / loader / interceptor] -.仅显式注册.-> PyAPI
 ```
 
-普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。
+普通脚本成员的数据路径是 V8 → C++ 通用桥 → Rust capability → C++ V8 值 → JavaScript。导航请求、Cookie、文档状态和取消决策由 Rust 管理；V8 只能在所属 owner 上访问。网络线程和 Rust 服务只传普通数据、稳定 ID、操作票据和取消信号，不携带活的 JS 或 Python 对象。资源元数据通过类型化内部视图交接；响应正文可转移不可变缓冲区租约，由原分配模块释放，避免入引擎时再复制整块数据。可写 JS 缓冲区仍有独立快照。
 
 宿主[操作票据](../../src/rust/host-client/src/operation.rs)只发布一次结果。异步提交的各等待者拥有独立的等待期限，在锁外借用同一份不可变响应；私有同步调用通过单消费者完成通道移动交付字符串，省去订阅表和结果 clone。两者共用同一 owner 队列、操作身份、取消、超时和关闭路径。[PyO3](../../src/rust/pyv8c/src/operation.rs)直接构造 Python 值，SDK 直接编码为调用方持有的回复；两条路径都不向外传递 Rust 借用。
 
@@ -167,3 +167,9 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 - Python 回调只能由用户显式注册。默认 API 调用不能先转 Python 再转 Rust。
 - 跨线程不传 V8 Handle、Context、Python 对象或活的 DOM wrapper；以数据、ID 和 ticket 交接，并在 owner 校验代次/关闭状态。
 - 不把 IDL 暴露数当作行为实现数；真实行为与占位状态以[覆盖文档](../FEATURES.md)和测试证据为准。
+
+## owner 内交互与收尾
+
+普通 V8 → C++ → Rust 调用是同一 owner 线程中的同步函数调用，不为每个成员排队。环境不可变值继续使用现有快速路径；普通 Service 调用保留统一对象关系收尾、外部内存比较和资源收集。纯值成员额外分类的原型没有得到可复测收益，因此未保留。接收者校验仍早于可能执行 JS 的参数转换。
+
+跨 Isolate 的消息通知使用弱 owner 通道和合并标记。同 owner 正在同步执行时不向自身发送空 Wake，下一次任务检查直接发现工作；远端通知在前一个 Wake 尚未消费时合并，消费后先清除标记再检查任务，防止丢失唤醒。通知不持有强 sender，关闭仍可解除空闲等待。网络完成消息及各个 JS 任务不合并，任务之间的微任务检查点和源间公平性保持不变。较大的资源完成负载间接持有，不扩大所有脚本命令在 owner channel 中的槽位。

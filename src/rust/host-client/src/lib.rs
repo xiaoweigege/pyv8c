@@ -9,6 +9,8 @@ mod operation;
 mod overrides;
 mod owner;
 mod platform;
+#[path = "../../../abi/engine_resources.rs"]
+mod resource_abi;
 
 pub use operation::Operation;
 pub use overrides::{Override, in_callback};

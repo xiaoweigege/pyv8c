@@ -111,9 +111,13 @@ impl Session {
             doc.stylesheets.complete(node, None);
             return;
         };
-        let meta =
-            serde_json::json!({"url":url.as_str(),"destination":"style","referrer":doc.referrer});
+        let command = crate::resources::Command::document(
+            id,
+            crate::resource_abi::STYLE,
+            url.into(),
+            doc.referrer.clone(),
+        );
         load.requests.insert(id, (realm, Destination::Style(node)));
-        load.outgoing.push((id, meta.to_string().into_bytes()));
+        load.outgoing.push(command);
     }
 }

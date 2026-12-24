@@ -113,9 +113,19 @@ impl Session {
         let frame = load.frames.get_mut(&node).unwrap();
         frame.waiting = true;
         frame.ticket = Some(id);
-        let meta = serde_json::json!({"destination":"document","url":url,"srcdoc":srcdoc,"referrer":doc.referrer});
+        let mut command = crate::resources::Command::document(
+            id,
+            if srcdoc.is_some() {
+                crate::resource_abi::SRCDOC
+            } else {
+                crate::resource_abi::FRAME
+            },
+            url,
+            doc.referrer.clone(),
+        );
+        command.source = srcdoc.unwrap_or_default().to_owned();
         load.requests.insert(id, (realm, Destination::Frame(node)));
-        load.outgoing.push((id, meta.to_string().into_bytes()));
+        load.outgoing.push(command);
     }
     pub(in crate::service) fn frame_property(&self, handle: u64, key: &str) -> Option<Output> {
         let node = *self.services.graph.nodes.get(&handle)?;

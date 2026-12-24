@@ -141,7 +141,14 @@ pub(super) fn next_job(
 ) -> Option<Job> {
     loop {
         match next_message(receive, session, shared, settings)? {
-            Message::Wake => continue,
+            Message::Wake(notice) => {
+                // Clear before inspecting the engine. A concurrent publication
+                // after this point must enqueue another wake, never get lost.
+                notice
+                    .pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+                continue;
+            }
             Message::Job(job) => return Some(job),
             #[cfg(feature = "navigation")]
             Message::CancelLoad(id) => {

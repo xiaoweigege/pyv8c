@@ -25,6 +25,43 @@ test_messaging = wheel.check_messaging
 test_stylesheets = wheel.check_stylesheets
 
 
+def test_resource_handoff_keeps_clone_bytes_and_headers_after_consumption():
+    completed = threading.Event()
+    payload = bytes([0, 1, 128, 255]) * (256 * 1024)
+
+    def loader(request):
+        if request.url.endswith("/bytes"):
+            return Response(201, payload, (("x-byte", bytes([255])),))
+        return Response(200, b"<body>ready</body>")
+
+    with Browser() as browser:
+        profile = browser.new_profile(loader=loader)
+
+        @profile.web_api_overrides.method("Document", "hasFocus")
+        def finish():
+            completed.set()
+            return True
+
+        page = profile.new_page()
+        for _ in range(3):
+            page.goto("https://fixture.invalid/start")
+            completed.clear()
+            page.evaluate("""
+                fetch('/bytes').then(async response => {
+                    const clone = response.clone();
+                    const writable = new Uint8Array(await response.arrayBuffer());
+                    writable[0] = 77;
+                    const original = new Uint8Array(await clone.arrayBuffer());
+                    globalThis.handoff = [response.status, response.headers.get('x-byte'),
+                        original.byteLength, original[0], original[2], original[original.length - 1],
+                        response.bodyUsed, clone.bodyUsed].join('|');
+                    document.hasFocus();
+                });
+            """)
+            assert completed.wait(3)
+            assert page.evaluate("handoff") == "201|ÿ|1048576|0|128|255|true|true"
+
+
 def test_close_retries_failed_child_and_rejects_new_work():
     async def scenario():
         browser = AsyncBrowser()

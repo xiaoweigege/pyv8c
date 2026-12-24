@@ -8,8 +8,6 @@ use super::{
 use pyv8c_core::{Cancel, FetchOptions, Request, Response};
 use std::{ffi::CString, sync::Arc, thread, time::Instant};
 
-pub(super) const ERROR: &[u8] = br#"{"error":true}"#;
-
 pub(super) struct Entry {
     pub id: u64,
     pub url: String,
