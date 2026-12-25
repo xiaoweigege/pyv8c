@@ -75,62 +75,86 @@ def _approach_points(sx, sy, travel, rnd, width, height):
     cy1 = ay + (sy - ay) * rnd.uniform(0.25, 0.55) + rnd.uniform(-25.0, 25.0)
     cx2 = sx - (sx - ax) * rnd.uniform(0.08, 0.22) + rnd.uniform(-12.0, 12.0)
     cy2 = sy + rnd.uniform(-28.0, 28.0)
-    steps = rnd.randint(18, 44)
+    steps = rnd.randint(32, 48)
     exponent = rnd.uniform(1.6, 2.3)
     points = []
     for index in range(1, steps + 1):
         u = index / steps
-        e = max(0.0, min(1.0, 1.0 - (1.0 - u) ** exponent + rnd.uniform(-0.02, 0.02)))
+        if index == steps:
+            e = 1.0
+        else:
+            e = max(0.0, min(1.0, 1.0 - (1.0 - u) ** exponent + rnd.uniform(-0.02, 0.02)))
         mt = 1.0 - e
-        points.append((
-            mt ** 3 * ax + 3 * mt * mt * e * cx1 + 3 * mt * e * e * cx2 + e ** 3 * sx,
-            mt ** 3 * ay + 3 * mt * mt * e * cy1 + 3 * mt * e * e * cy2 + e ** 3 * sy,
-        ))
+        x = mt ** 3 * ax + 3 * mt * mt * e * cx1 + 3 * mt * e * e * cx2 + e ** 3 * sx
+        y = mt ** 3 * ay + 3 * mt * mt * e * cy1 + 3 * mt * e * e * cy2 + e ** 3 * sy
+        if index < steps:
+            x += rnd.uniform(-1.2, 1.2)
+            y += rnd.uniform(-1.2, 1.2)
+        points.append((max(0.0, min(width, x)), max(0.0, min(height, y))))
     return points
 
 
 def _drag_points(sx, sy, ex, ey, rnd):
-    """Pressed drag with human pacing: eased start, overshoot, drift and pauses."""
-    travel = ex - sx
-    count = max(60, int(rnd.uniform(1.15, 1.85) * rnd.uniform(105.0, 132.0)))
-    sharpness = rnd.uniform(2.0, 2.7)
-    overshoot = rnd.uniform(0.0, 0.03) * abs(travel) if rnd.random() < 0.7 else 0.0
-    bow = rnd.uniform(-3.5, 3.5)
-    phase = rnd.uniform(0.0, math.pi)
-    drift = 0.0
-    pauses = set(rnd.sample(range(3, count - 3), rnd.randint(1, 3))) if count > 20 else set()
+    """Fast direct drag: near-straight path with a slight bow and pixel tremor."""
+    span_x = ex - sx
+    count = rnd.randint(11, 19) if rnd.random() < 0.7 else rnd.randint(20, 39)
+    bow = rnd.uniform(0.0, 7.2) * (1.0 if rnd.random() < 0.6 else -1.0)
     points = []
-    last_x, last_y = sx, sy
-    for index in range(1, count + 1):
-        u = index / count
-        progress = u ** sharpness / (u ** sharpness + (1.0 - u) ** sharpness)
-        if overshoot:
-            k = (u - 0.78) / 0.22
-            if 0.0 < k < 1.0:
-                progress += overshoot / travel * math.sin(k * math.pi) * (1.0 - k) * 1.4
-        x = sx + travel * progress
-        base_y = sy + (ey - sy) * progress + bow * math.sin(math.pi * u + phase) * math.sin(math.pi * u)
-        drift = 0.82 * drift + rnd.gauss(0.0, 0.055)
-        y = base_y + drift
-        if index in pauses:
-            x, y = last_x, last_y
+    for step in range(1, count + 1):
+        if step == count:
+            x = ex + rnd.uniform(-0.2, 0.2)
+            y = ey + rnd.uniform(-0.2, 0.2)
+            if points and x < points[-1][0]:
+                x = points[-1][0]
+        else:
+            u = step / count
+            eased = u * u * (3.0 - 2.0 * u)
+            eased = eased * eased * (3.0 - 2.0 * eased)
+            progress = 0.2 * u + 0.8 * eased
+            x = sx + span_x * progress
+            if points and x < points[-1][0]:
+                x = points[-1][0]
+            y = sy + (ey - sy) * progress + bow * math.sin(math.pi * progress) + rnd.gauss(0.0, 0.15)
         points.append((x, y))
-        last_x, last_y = x, y
     return points
 
 
-async def _scheduled_move(mouse, points, rnd, low, high):
-    """Move through *points* on a jittered clock, keeping events ~8-16 ms apart."""
+async def _scheduled_move(mouse, points, rnd, low, high, *, coalesced_ratio=1.0):
+    """Move through *points* on a jittered clock, keeping events ~11-19 ms apart."""
+    extra = 0
+    if coalesced_ratio > 1.0 and len(points) > 1:
+        extra = min(len(points) - 1, max(0, round((coalesced_ratio - 1.0) * len(points))))
+    selected = set(rnd.sample(range(1, len(points)), extra)) if extra else set()
     deadline = time.perf_counter()
-    for x, y in points:
+    previous = None
+    for index, (x, y) in enumerate(points):
+        coalesced = None
+        if index in selected and previous is not None:
+            fraction = rnd.uniform(0.25, 0.75)
+            coalesced = [(
+                previous[0] + (x - previous[0]) * fraction,
+                previous[1] + (y - previous[1]) * fraction,
+            )]
+        # Drop a large backlog after a stall instead of bursting later moves;
+        # small overruns stay on the clock so normal event gaps remain intact.
+        now = time.perf_counter()
+        if deadline < now - 0.015:
+            deadline = now
         gap = rnd.uniform(low, high)
-        if rnd.random() < 0.02:
-            gap *= 2.0
+        roll = rnd.random()
+        if roll < 0.08:
+            gap *= rnd.uniform(1.2, 1.7)
+        elif roll < 0.10:
+            gap *= rnd.uniform(2.4, 3.6)
         deadline += gap
         wait = deadline - time.perf_counter()
         if wait > 0:
             await asyncio.sleep(wait)
-        await mouse.move(x, y, steps=1)
+        if coalesced:
+            await mouse.move(x, y, steps=1, coalesced=coalesced)
+        else:
+            await mouse.move(x, y, steps=1)
+        previous = (x, y)
 
 
 async def drag_slider(frame):
@@ -161,23 +185,26 @@ async def drag_slider(frame):
     travel = end_x - start_x
     if travel < 20:
         return False
-    # A steady linear 30-step drag is fingerprinted: arrive like a hand, then drag
-    # with eased pacing, overshoot, drift and pauses at ~120 Hz.
+    # A quick, direct drag like a real hand: the cursor shoots past the target,
+    # with only a slight bow and drift, while the handle caps at the track's end.
     rnd = random.Random()
     mouse = frame.mouse
     approach = _approach_points(start_x, start_y, travel, rnd, width, height)
     hover = [(start_x + rnd.uniform(-1.2, 1.2), start_y + rnd.uniform(-1.2, 1.2))
-             for _ in range(rnd.randint(2, 5))]
-    await _scheduled_move(mouse, approach + hover, rnd, 0.008, 0.016)
+             for _ in range(rnd.randint(2, 4))]
+    await _scheduled_move(mouse, approach + hover, rnd, 0.010, 0.020)
     await asyncio.sleep(rnd.uniform(0.05, 0.11))
     await mouse.down()
     await asyncio.sleep(rnd.uniform(0.03, 0.07))
-    await _scheduled_move(mouse, _drag_points(start_x, start_y, end_x, end_y, rnd),
-                          rnd, 0.0065, 0.0102)
-    settle = [(end_x + rnd.uniform(-0.8, 0.8), end_y + rnd.uniform(-0.8, 0.8))
-              for _ in range(rnd.randint(5, 12))]
-    await _scheduled_move(mouse, settle, rnd, 0.0075, 0.0117)
-    await asyncio.sleep(rnd.uniform(0.05, 0.16))
+    drag_start_y = start_y + rnd.uniform(0.0, 7.0)
+    drift = rnd.uniform(2.0, 21.0) if rnd.random() < 0.62 else -rnd.uniform(2.0, 12.0)
+    drag_end_y = max(4.0, min(height - 4.0, drag_start_y + drift))
+    drag_end_x = min(width - 4.0, end_x + rnd.uniform(90.0, 480.0))
+    ratio = (rnd.uniform(1.7, 1.95) if rnd.random() < 0.75
+             else rnd.uniform(1.25, 1.6))
+    await _scheduled_move(mouse, _drag_points(start_x, drag_start_y, drag_end_x, drag_end_y, rnd),
+                          rnd, 0.011, 0.019, coalesced_ratio=ratio)
+    await asyncio.sleep(rnd.uniform(0.03, 0.10))
     await mouse.up()
     return True
 

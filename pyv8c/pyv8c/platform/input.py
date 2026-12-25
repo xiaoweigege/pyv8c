@@ -152,6 +152,26 @@ def _curve_points(curve, start, end, samples, seed):
     return points
 
 
+def _coalesced_samples(value):
+    """Validate raw ``(x, y)`` samples folded into one move dispatch."""
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)):
+        raise ValueError("coalesced samples must be a sequence of (x, y) pairs")
+    try:
+        iterator = iter(value)
+    except TypeError as error:
+        raise ValueError("coalesced samples must be a sequence of (x, y) pairs") from error
+    samples = []
+    for item in iterator:
+        try:
+            x, y = item
+            samples.append((float(x), float(y)))
+        except (TypeError, ValueError) as error:
+            raise ValueError("coalesced samples must be a sequence of (x, y) pairs") from error
+    return tuple(samples)
+
+
 class MouseInput:
     """One page's mouse, reached as ``page.mouse``.
 
@@ -176,6 +196,9 @@ class MouseInput:
         self._press_count = 1
         self._count = 0
         self._last_click = None
+        #: ``perf_counter`` creation time of the previous pointer move, used to
+        #: stamp coalesced samples between that move and the current one.
+        self._last_move_created = None
 
     @property
     def position(self) -> tuple[float, float]:
@@ -195,9 +218,18 @@ class MouseInput:
             self._page._check_document_generation(generation)
             yield generation
 
-    async def move(self, x: float, y: float, *, steps=None, duration=None, curve=None, seed=None):
+    async def move(self, x: float, y: float, *, steps=None, duration=None,
+                   curve=None, seed=None, coalesced=None):
+        samples = _coalesced_samples(coalesced)
+        if samples is not None and (steps not in (None, 1) or duration is not None
+                                    or curve is not None or seed is not None):
+            raise ValueError("coalesced samples cannot be combined with steps, duration, "
+                             "curve or seed")
         async with self._gesture():
-            await self._move(float(x), float(y), steps, duration, curve, seed)
+            if samples is not None:
+                self._call(self._move_once, float(x), float(y), samples=samples)
+            else:
+                await self._move(float(x), float(y), steps, duration, curve, seed)
 
     async def _move(self, x, y, steps, duration, curve, seed):
         generation = self._page.navigation.generation
@@ -288,6 +320,7 @@ class MouseInput:
         self._hovered = self._pressed = self._last_click = None
         self._bits = 0
         self._inside_page = False
+        self._last_move_created = None
 
     def _call(self, action, *args, **kwargs):
         self._page._check()
@@ -434,21 +467,68 @@ class MouseInput:
             if pointer is not None:
                 batch.append(pointer)
 
-    def _move_once(self, x, y, known=None, coalesced=()):
+    def _move_once(self, x, y, known=None, coalesced=(), samples=()):
+        previous_x, previous_y = self._x, self._y
+        first_move = not self._moved
         # Chrome reports whole pixels, and the first move after the cursor arrives
         # reports no movement at all.
-        if self._moved:
-            self._movement_x, self._movement_y = _pixel(x - self._x), _pixel(y - self._y)
-        else:
+        if samples:
+            self._movement_x = 0 if first_move else _pixel(x - samples[-1][0])
+            self._movement_y = 0 if first_move else _pixel(y - samples[-1][1])
+        elif first_move:
             self._movement_x = self._movement_y = 0
-            self._moved = True
+        else:
+            self._movement_x, self._movement_y = _pixel(x - previous_x), _pixel(y - previous_y)
+        self._moved = True
         self._x, self._y = x, y
         # One hit test per position: it walks the whole tree, so both answers come from it.
         hit, target = self._hit(x, y) if known is None else known[:2]
         self._cross(target, hit is not None)
+        if samples:
+            now = time.perf_counter()
+            previous_time = self._last_move_created
+            if previous_time is None or previous_time >= now:
+                previous_time = now - 0.004 * (len(samples) + 1)
+            span = now - previous_time
+            count = len(samples) + 1
+            last_x, last_y = previous_x, previous_y
+            sample_events = []
+            for index, (sample_x, sample_y) in enumerate(samples):
+                created = previous_time + span * (index + 1) / count
+                sample_events.append(self._coalesced_pointer(
+                    sample_x, sample_y, target, created,
+                    _pixel(sample_x - last_x), _pixel(sample_y - last_y),
+                ))
+                last_x, last_y = sample_x, sample_y
+            coalesced = tuple(coalesced) + tuple(sample_events)
         pointer = self._emit("pointermove", target, coalesced=coalesced)
         self._emit("mousemove", target)
+        self._last_move_created = pointer._created if pointer is not None else time.perf_counter()
         return pointer
+
+    def _coalesced_pointer(self, x, y, target, created, movement_x, movement_y):
+        """An undispatched trusted ``pointermove`` for one merged raw sample."""
+        screen_x, screen_y = self._screen_position()
+        options = {
+            "composed": True, "bubbles": True, "cancelable": True,
+            "detail": 0, "button": -1, "buttons": self._bits,
+            "clientX": x, "clientY": y,
+            "_rawClientX": x, "_rawClientY": y,
+            "screenX": screen_x + (x - self._x), "screenY": screen_y + (y - self._y),
+            "movementX": movement_x, "movementY": movement_y,
+            "pointerId": POINTER_ID, "pointerType": "mouse", "isPrimary": True,
+            "pressure": 0.5 if self._bits else 0,
+        }
+        offset = self._offset_position(target)
+        if offset is not None:
+            options["offsetX"] = offset[0] + (x - self._x)
+            options["offsetY"] = offset[1] + (y - self._y)
+        event_class = self._page.lifecycle.event_class("pointermove", "PointerEvent")
+        event = event_class("pointermove", options)
+        event._trusted = True
+        event._created = created
+        event._time_stamp = None
+        return event
 
     def _cross(self, target, inside=True):
         """Fire the boundary events a move from the hovered element to *target* makes."""

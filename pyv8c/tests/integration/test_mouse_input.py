@@ -753,6 +753,47 @@ async def test_other_pointer_events_carry_none(page):
     assert page.evaluate("globalThis.shapes") == [["pointerdown", 0], ["pointerup", 0]]
 
 
+async def test_explicit_coalesced_samples_merge_into_one_move(page):
+    """Merged raw positions ride one pointermove and one mousemove."""
+    page.evaluate("""(() => {
+      globalThis.merged = [];
+      globalThis.mouseMoves = [];
+      addEventListener('pointermove', (e) => {
+        const samples = e.getCoalescedEvents();
+        merged.push({
+          at: [e.clientX, e.clientY],
+          own: samples[samples.length - 1] === e,
+          items: samples.map((s) => [s.clientX, s.clientY, s.isTrusted,
+                                     s instanceof PointerEvent, s.type]),
+          stamps: samples.map((s) => s.timeStamp),
+          stamp: e.timeStamp,
+        });
+      });
+      addEventListener('mousemove', (e) => mouseMoves.push([e.clientX, e.clientY]));
+    })()""")
+    await page.mouse.move(30, 10, coalesced=[(10, 5), (20, 8)])
+    merged, mouse_moves = page.evaluate("[globalThis.merged, globalThis.mouseMoves]")
+    assert len(merged) == 1
+    assert mouse_moves == [[30, 10]]
+    event = merged[0]
+    assert event['at'] == [30, 10]
+    assert event['own'] is True
+    assert [item[:2] for item in event['items']] == [[10, 5], [20, 8], [30, 10]]
+    assert all(item[2:] == [True, True, 'pointermove'] for item in event['items'])
+    stamps = event['stamps']
+    assert stamps == sorted(stamps)
+    assert stamps[-1] <= event['stamp']
+
+
+async def test_coalesced_samples_reject_conflicting_move_options(page):
+    with pytest.raises(ValueError):
+        await page.mouse.move(10, 20, coalesced=[(1, 2)], steps=2)
+    with pytest.raises(ValueError):
+        await page.mouse.move(10, 20, coalesced=[(1, 2)], duration=0.1)
+    with pytest.raises(ValueError):
+        await page.mouse.move(10, 20, coalesced=[(1, 2, 3)])
+
+
 @pytest.mark.parametrize('transform_target', ['input', 'div'])
 async def test_element_click_uses_transformed_client_geometry(page, transform_target):
     await page.set_content('''<body style="margin:0"><div>

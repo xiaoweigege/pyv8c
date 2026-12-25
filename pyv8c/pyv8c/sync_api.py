@@ -359,8 +359,9 @@ class MouseInput(_Owned):
     def _gesture(self, operation, /, *args, **kwargs):
         return _call_input(self._impl._page, self._driver, operation, *args, **kwargs)
 
-    def move(self, x, y, *, steps=None, duration=None, curve=None, seed=None):
-        return self._gesture(self._impl.move, x, y, steps=steps, duration=duration, curve=curve, seed=seed)
+    def move(self, x, y, *, steps=None, duration=None, curve=None, seed=None, coalesced=None):
+        return self._gesture(self._impl.move, x, y, steps=steps, duration=duration, curve=curve,
+                             seed=seed, coalesced=coalesced)
 
     def down(self, *, button='left', click_count=None):
         return self._gesture(self._impl.down, button=button, click_count=click_count)
