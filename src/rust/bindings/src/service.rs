@@ -588,11 +588,13 @@ unsafe extern "C" fn bindings_mount(
                 }
                 Some(doc)
             };
+            let child = snapshot.is_none();
             s.services.graph.links.clear();
             let id = s
                 .services
                 .mount(realm, snapshot)
                 .ok_or(Failure::Contract("document mount"))?;
+            crate::diagnostics::runtime_log!(Reporter::for_session(s), 1, "document.mounted", {"realm":realm,"document":format!("{id:?}"),"iframe":child});
             *out = s.expose(id).ok_or(Failure::Contract("document wrapper"))?;
             s.timelines
                 .get_mut(&realm)

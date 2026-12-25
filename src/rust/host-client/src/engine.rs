@@ -210,6 +210,48 @@ impl Session {
                 if data.is_null() || (len != 0 && text.is_null()) || len > isize::MAX as usize {
                     return false;
                 }
+                let context = unsafe { &*data.cast::<LogContext>() };
+                if matches!(level, 7 | 8) {
+                    return context.enabled(if level == 7 {
+                        LogLevel::Trace
+                    } else {
+                        LogLevel::Debug
+                    });
+                }
+                if matches!(level, 5 | 6) {
+                    let severity = if level == 5 {
+                        LogLevel::Trace
+                    } else {
+                        LogLevel::Debug
+                    };
+                    if !context.enabled(severity) {
+                        return true;
+                    }
+                    let bytes = if len == 0 {
+                        &[][..]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(text.cast(), len) }
+                    };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                        return false;
+                    };
+                    let Some(name) = value.get("name").and_then(|v| v.as_str()) else {
+                        return false;
+                    };
+                    let Some(fields) = value.get("fields").and_then(|v| v.as_object()) else {
+                        return false;
+                    };
+                    let event = LogEvent::new(
+                        severity,
+                        "pyv8c.runtime",
+                        "",
+                        0,
+                        name,
+                        name,
+                        fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    );
+                    return context.publish_auto(event, Duration::from_secs(30)).is_ok();
+                }
                 let trace = level == 0;
                 let Some(parsed_level) = (match level {
                     0 => Some(LogLevel::Trace),

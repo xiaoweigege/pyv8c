@@ -289,6 +289,11 @@ impl State {
         state.navigation = None;
         let waiting = state.jobs.remove(&load.id);
         drop(state);
+        tracing::debug!(
+            operation_id = load.id.0,
+            timed_out = Instant::now() >= load.deadline,
+            "navigation.finished"
+        );
         if let Some(waiting) = waiting {
             waiting.complete(if Instant::now() >= load.deadline {
                 Err(Error::Timeout)
@@ -370,6 +375,7 @@ impl Drop for Finished {
 
 pub struct Owner {
     state: Shared,
+    logs: Option<Arc<LogContext>>,
     #[cfg(feature = "navigation")]
     network: Network,
     thread: Mutex<Result<Option<JoinHandle<()>>, String>>,
@@ -404,6 +410,7 @@ impl Owner {
             network: owner_network,
             logs,
         };
+        let owner_logs = settings.logs.clone();
         let stopped = Slot::new();
         let signal = stopped.clone();
         let (state, receive, wake) = State::channel();
@@ -448,13 +455,17 @@ impl Owner {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
+                tracing::trace!(target: "pyv8c.runtime", "page.owner.started");
                 execution::run(&receive, &session, &shared, &settings);
+                drop(session);
+                tracing::trace!(target: "pyv8c.runtime", "page.owner.stopped");
                 // Closing interrupts active JS first. Only the owner may drain
                 // the session, before its destruction and the stopped signal.
             })
             .map_err(|e| e.to_string())?;
         let owner = Self {
             state,
+            logs: owner_logs,
             #[cfg(feature = "navigation")]
             network: profile,
             thread: Mutex::new(Ok(Some(thread))),
@@ -537,6 +548,37 @@ impl Owner {
             slot,
         })
     }
+    fn log_submission(&self, id: OperationId, accepted: bool) {
+        let Some(logs) = &self.logs else { return };
+        if !logs.enabled(crate::logging::Level::Trace) {
+            return;
+        }
+        let owner = self
+            .thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok()
+            .and_then(|thread| thread.as_ref())
+            .map(|thread| format!("{:?}", thread.thread().id()));
+        let fields =
+            serde_json::json!({"operation_id":id.0,"accepted":accepted,"owner_thread":owner});
+        let event = crate::logging::Event::new(
+            crate::logging::Level::Trace,
+            "pyv8c.runtime",
+            "",
+            0,
+            "runtime.operation.submitted",
+            "runtime.operation.submitted",
+            fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let _ = logs.publish_auto(event, Duration::from_secs(30));
+    }
     fn call(&self, work: Work, deadline: Option<Instant>) -> Reply {
         let (sender, receiver) = mpsc::sync_channel(1);
         let mut state = self.state.lock().unwrap();
@@ -550,6 +592,13 @@ impl Owner {
         );
         let sent = state.send_job(Job { id, work, deadline });
         drop(state);
+        if self
+            .logs
+            .as_ref()
+            .is_some_and(|logs| logs.enabled(crate::logging::Level::Trace))
+        {
+            self.log_submission(id, sent);
+        }
         if !sent {
             State::abort(&self.state, id, Error::Closed);
             return Err(Error::Closed);
@@ -584,6 +633,13 @@ impl Owner {
         };
         let sent = state.send_job(job);
         drop(state);
+        if self
+            .logs
+            .as_ref()
+            .is_some_and(|logs| logs.enabled(crate::logging::Level::Trace))
+        {
+            self.log_submission(op.id, sent);
+        }
         if !sent {
             op.cancel();
             return Err(Error::Closed);

@@ -72,12 +72,30 @@ pub struct Event {
     pub local: u64,
     pub ts_us: u64,
     pub level: String,
+    /// Stable display label for the thread that created the record.
+    /// This is a top-level field so text and JSONL output can expose the
+    /// execution source without duplicating it in structured event fields.
+    pub thread: String,
     pub module: String,
     pub function: String,
     pub line: u32,
     pub name: String,
     pub message: String,
     pub fields: BTreeMap<String, Value>,
+}
+
+/// Return the short, stable thread label used by both text and JSONL output.
+/// Rust's Debug representation is ThreadId(n); the public log format keeps
+/// the useful numeric identity while avoiding Rust-specific syntax.
+pub(crate) fn current_thread_label() -> String {
+    let id = format!("{:?}", std::thread::current().id());
+    match id
+        .strip_prefix("ThreadId(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        Some(value) => format!("Thread-{value}"),
+        None => id,
+    }
 }
 
 impl Event {
@@ -96,6 +114,7 @@ impl Event {
             local: 0,
             ts_us: 0,
             level: level.as_str().into(),
+            thread: current_thread_label(),
             module: target.into(),
             function: function.into(),
             line,
@@ -221,6 +240,9 @@ impl LogContext {
         mut event: Event,
         timeout: Option<Duration>,
     ) -> Result<Receipt, Error> {
+        if event.thread.is_empty() {
+            event.thread = current_thread_label();
+        }
         event.run = self.run;
         event.producer = 1;
         event.ts_us = SystemTime::now()
@@ -266,10 +288,37 @@ impl LogContext {
         result
     }
 
-    pub fn publish_auto(&self, event: Event, timeout: Duration) -> Result<Option<Receipt>, Error> {
+    pub fn publish_auto(
+        &self,
+        mut event: Event,
+        timeout: Duration,
+    ) -> Result<Option<Receipt>, Error> {
         let result = match Level::parse(&event.level) {
             Some(level) if !self.enabled(level) => return Ok(None),
-            Some(_) => self.publish_explicit(event, Some(timeout)).map(Some),
+            Some(_) => {
+                fn bound(text: &mut String) -> bool {
+                    if text.len() <= 2048 {
+                        return false;
+                    }
+                    let mut end = 2048;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                    text.push_str("<truncated>");
+                    true
+                }
+                let mut truncated = bound(&mut event.message);
+                for value in event.fields.values_mut() {
+                    if let Value::String(text) = value {
+                        truncated |= bound(text);
+                    }
+                }
+                if truncated {
+                    event.fields.insert("truncated".into(), true.into());
+                }
+                self.publish_explicit(event, Some(timeout)).map(Some)
+            }
             None => Err(Error::new("publish", "unsupported log level")),
         };
         if let Err(error) = &result {

@@ -33,6 +33,7 @@ impl Entry {
             source,
             credentials,
         } = self;
+        tracing::debug!(worker=id,ticket,generation,url=%pyv8c_core::diagnostic_url(&url),"worker.script.loading");
         let weak = Arc::downgrade(parent);
         let profile = settings.clone();
         let loaded = move |script: Option<(String, Vec<u8>)>| {
@@ -41,6 +42,13 @@ impl Entry {
             if state.generation != generation
                 || !matches!(state.resources.get(&ticket), Some(Ticket::Loading(_)))
             {
+                drop(state);
+                tracing::debug!(
+                    worker = id,
+                    ticket,
+                    generation,
+                    "worker.late_script_discarded"
+                );
                 return;
             }
             let Some(sender) = &state.pending else { return };
@@ -57,11 +65,13 @@ impl Entry {
                 // locks its parent, not even while reporting termination.
                 let (child, receive, wake) = State::channel();
                 let owner = child.clone();
+                let completed = notify.clone();
                 let thread = thread::Builder::new()
                     .name("pyv8c-worker".into())
                     .spawn(move || {
                         let dispatch = profile.logs.as_ref().map(|logs| logs.dispatch());
                         let _tracing = dispatch.as_ref().map(tracing::dispatcher::set_default);
+                        tracing::trace!(worker = id, "worker.owner.started");
                         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let _children = Children(&owner);
                             if owner.lock().unwrap().pending.is_none() {
@@ -82,16 +92,18 @@ impl Entry {
                                 &session,
                                 &owner,
                                 &profile.clock,
-                                profile.logs.as_deref(),
+                                profile.logs.is_some(),
                                 Some((&source, &url)),
                             );
+                            tracing::trace!(worker = id, started, "worker.entry.returned");
                             drop(source);
                             started
                                 && next_job(&receive, &session, &owner, &profile).is_none()
                                 && owner.lock().unwrap().pending.is_some()
                         }))
                         .unwrap_or(false);
-                        if let Some(parent) = notify.upgrade() {
+                        tracing::trace!(worker = id, ok, "worker.owner.stopped");
+                        if let Some(parent) = completed.upgrade() {
                             let _ = parent.send(Delivery::worker(ticket, generation, id, ok));
                         }
                     });
@@ -109,7 +121,11 @@ impl Entry {
                     return;
                 }
             }
-            let _ = sender.send(Delivery::worker(ticket, generation, id, false));
+            drop(state);
+            tracing::debug!(worker = id, ticket, generation, "worker.start.failed");
+            if let Some(sender) = notify.upgrade() {
+                let _ = sender.send(Delivery::worker(ticket, generation, id, false));
+            }
         };
         if let Some(source) = source {
             loaded(Some((url, source)));

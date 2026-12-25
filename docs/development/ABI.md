@@ -8,7 +8,7 @@ pyv8c 有公开 SDK ABI 和仅供 Engine 内部使用的桥接 ABI。ABI 是跨 
 | --- | --- | --- |
 | Python/Rust Host SDK | [host_abi.h](../../src/abi/host_abi.h) | nr_* 导出；Host ABI 版本当前为 16。Browser/Profile/Page 与操作票据在 Rust SDK 管理。 |
 | 资源提交视图 | [resource_abi.h](../../src/abi/resource_abi.h) | 只传请求数据和受控 hook 回调；URL/header/body view 按声明借用。 |
-| Engine 内部 C ABI | [host.h](../../src/abi/host.h) | 内部版本 `0x4e52000f`。`nr_engine_profile_create` 和 `nr_engine_profile_destroy` 在引擎 DLL 内配对分配与释放不透明句柄。`nr_engine_create` 只在调用期间借用该句柄，页面会话在 Rust 内取得共享引用。每个 Engine 创建参数包含执行体 ID、入口 URL 及 owner 唤醒回调；页面使用 ID 0。源码和 URL 在调用中借用；唤醒及日志回调上下文由 Host 持有至 `nr_engine_destroy` 返回，日志 sink 只把普通 UTF-8 数据发布进 Browser 共享日志环，不调用 JS/Python。`nr_engine_eval` 可选择是否将结果转成字符串。Trace 配置带模式，首次文档提交前生效；Web API Trace 记录在 owner 上编码后借用日志 sink 交给 Browser writer，sink 返回是否已发布，不能把 V8 Handle 或计划内指针传出调用。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_task_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务，`UINT64_MAX - 1` 表示 owner 需提取资源命令，`UINT64_MAX - 2` 为一次性顶层加载完成通知，`UINT64_MAX - 3` 要求 owner 有序退出。`nr_engine_task_run` 在 owner 上最多执行一个到期任务。 |
+| Engine 内部 C ABI | [host.h](../../src/abi/host.h) | 内部版本 `0x4e520010`。`nr_engine_profile_create` 和 `nr_engine_profile_destroy` 在引擎 DLL 内配对分配与释放不透明句柄。`nr_engine_create` 只在调用期间借用该句柄，页面会话在 Rust 内取得共享引用。每个 Engine 创建参数包含执行体 ID、入口 URL 及 owner 唤醒回调；页面使用 ID 0。源码和 URL 在调用中借用；唤醒及日志回调上下文由 Host 持有至 `nr_engine_destroy` 返回，日志 sink 只把普通 UTF-8 数据发布进 Browser 共享日志环，不调用 JS/Python。`nr_engine_eval` 可选择是否将结果转成字符串。Trace 配置带模式，首次文档提交前生效；Web API Trace 记录在 owner 上编码后借用日志 sink 交给 Browser writer，sink 返回是否已发布，不能把 V8 Handle 或计划内指针传出调用。导航提交携带从发起到提交的单调耗时（纳秒）。`nr_engine_task_wait` 返回距下个截止时间的纳秒数，`UINT64_MAX` 代表无任务，`UINT64_MAX - 1` 表示 owner 需提取资源命令，`UINT64_MAX - 2` 为一次性顶层加载完成通知，`UINT64_MAX - 3` 要求 owner 有序退出。`nr_engine_task_run` 在 owner 上最多执行一个到期任务。 |
 | IDL Binding Plan | [bridge.h](../../src/abi/bridge.h) | 内部计划版本 15。`Interface` 大小为 60 字节，包含具名拦截器的 `NonMasking` 安装策略。参数标志区分有限单精度、有限双精度、无限制数值和宽松字典转换。Window 和 DedicatedWorker 选择独立的全局接口表，Realm 服务调用携带非零 Realm ID，非全局接收者传 0。接口行给出延迟安装资格、内建原型及按操作区分的索引/具名属性策略，Service、Data、Effect 槽按起点和数量引用同一份只读参数表，回调输入类型在链接阶段确定。最少实参数、单例缓存位置和 Promise 返回契约分别存放。 |
 | Trace 快照 | [trace.h](../../src/abi/trace.h) | TraceInput、可选 TraceProperty 和键值切片只在同步记录时借用。Rust 按页持有值快照。报告和批次文本由 Rust 在本次控制调用内生成，Host 的同步 sink 复制后即释放临时缓冲。可选接口探针掩码由 Rust 记录器持有，建页后只读，关闭时释放。 |
 | 数据对象 | [data.h](../../src/abi/data.h) | `Route::Data` 的 `Slot.first/count` 引用参数树顶层连续区间，`required` 是最低参数数。`DataArg` 描述输入片段，`DataReply` 描述返回值和需要释放的原生存储。 |
@@ -61,3 +61,10 @@ Rust 镜像位于 src/rust/sdk/、src/rust/host-client/、src/rust/bindings/ 等
 Engine Sink 只在同步回调期间借出有效 UTF-8，字节由引擎持有，不跨 DLL 转移分配器所有权。结果中嵌入的 NUL 由长度保留；JS 孤立 UTF-16 代理由 V8 编码为 U+FFFD。Rust 接收端使用受检验证后复制，非法 UTF-8 报内部协议失败，不在 C ABI 回调中 unwind。C++ 直接将编码结果写入所属 DLL 的 std::string，调用方完成复制后才释放。
 
 同步 owner 调用的单消费者完成通道仅在 Rust Host 内部传递 String 所有权，不改变 Engine C ABI。异步 Operation 仍保存不可变 Slot，多等待者可重复读取；超时或关闭通过相同票据移除待交付者，迟到结果只释放。
+
+
+## 自动诊断日志回调
+
+内部 Engine ABI 0x4e520010 扩展既有 LogSink 的消息约定，没有增加布局或新的 Web API opcode。level=0 仍为显式 Web API Trace，1–4 保留原文本诊断；5/6 为自动 TRACE/DEBUG 的 UTF-8 JSON 信封 {name, fields}，7/8 是对应级别的 enabled 查询，text=null、len=0，不发布记录。
+
+Rust bindings 在字段转换前查询级别，再同步借出 JSON 字节。Host sink 校验信封、附加 Host 线程元数据，应用自动日志过滤与限长后交给现有 LogContext。只有普通数据跨过回调，缓冲区在返回后仍由 bindings 释放；LogContext 的 Arc 保活到 nr_engine_destroy 返回。查询不执行 JS/Python，不获取 owner 状态锁。发布错误由 LogContext 记为 automatic_failure，后续 stats/flush/close 可见，不因没有 Python 等待者而消失。

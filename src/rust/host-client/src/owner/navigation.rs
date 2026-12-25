@@ -20,6 +20,7 @@ impl Load {
         started: Instant,
         deadline: Instant,
     ) -> Result<Self, Error> {
+        tracing::debug!(operation_id=id.0,url=%pyv8c_core::diagnostic_url(&doc.url), "navigation.commit.started");
         let snapshot = doc.snapshot();
         if cancel.is_cancelled() {
             return Err(Error::Closed);
@@ -30,6 +31,7 @@ impl Load {
         session
             .commit(&snapshot, started.elapsed())
             .map_err(Error::Failed)?;
+        tracing::debug!(operation_id = id.0, "navigation.document.committed");
         Ok(Self {
             id,
             deadline,
@@ -53,6 +55,7 @@ impl Owner {
         let id = op.id;
         state.navigation = Some((id, cancel.clone()));
         drop(state);
+        let replaced = old.is_some();
         if let Some(old) = old {
             old.complete(Err(Error::Closed));
         }
@@ -60,31 +63,42 @@ impl Owner {
         // and their completion notifications remain on the owning thread.
         let weak = Arc::downgrade(&self.state);
         let token = cancel.clone();
-        let submission = Document::submit(&self.network, url, deadline, cancel, move |result| {
-            let Some(shared) = weak.upgrade() else {
-                return;
-            };
-            let state = shared.lock().unwrap();
-            if !state.current(id) {
-                return;
-            }
-            let error = match result {
-                _ if Instant::now() >= deadline => Error::Timeout,
-                Err(error) => Error::Failed(error.to_string()),
-                Ok(document) => {
-                    let job = Job {
-                        id,
-                        work: Work::Commit(Box::new(document), token, started),
-                        deadline: Some(deadline),
-                    };
-                    if state.send_job(job) {
-                        return;
-                    }
-                    Error::Closed
+        let dispatch = self.network.log_dispatch();
+        tracing::dispatcher::with_default(
+            &dispatch,
+            || tracing::debug!(operation_id=id.0,url=%pyv8c_core::diagnostic_url(&url),replaced, "navigation.started"),
+        );
+        let submission = tracing::dispatcher::with_default(&dispatch, || {
+            let span = tracing::debug_span!("navigation", operation_id = id.0);
+            let _span = span.enter();
+            Document::submit(&self.network, url, deadline, cancel, move |result| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let state = shared.lock().unwrap();
+                if !state.current(id) {
+                    drop(state);
+                    tracing::debug!(operation_id = id.0, "navigation.result.discarded");
+                    return;
                 }
-            };
-            drop(state);
-            State::abort(&shared, id, error);
+                let error = match result {
+                    _ if Instant::now() >= deadline => Error::Timeout,
+                    Err(error) => Error::Failed(error.to_string()),
+                    Ok(document) => {
+                        let job = Job {
+                            id,
+                            work: Work::Commit(Box::new(document), token, started),
+                            deadline: Some(deadline),
+                        };
+                        if state.send_job(job) {
+                            return;
+                        }
+                        Error::Closed
+                    }
+                };
+                drop(state);
+                State::abort(&shared, id, error);
+            })
         });
         if let Err(error) = submission {
             let cause = if Instant::now() >= deadline {

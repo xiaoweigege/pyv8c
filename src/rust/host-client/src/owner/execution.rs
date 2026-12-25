@@ -5,7 +5,6 @@ use super::{Error, Job, Message, OperationId, Session, Settings, Shared, State, 
 use super::{Load, blank_snapshot};
 use crate::{
     engine::{TaskError, TaskWait},
-    logging::LogContext,
     platform::Clock,
 };
 use std::{
@@ -93,18 +92,21 @@ pub(super) fn run(
                     Ok(generation.to_string())
                 }
             });
-            let waiting = (|| {
-                #[cfg(feature = "navigation")]
-                if state.current(job.id) {
-                    // Commit installed the snapshot but the document is
-                    // still loading. Only TaskWait::Loaded may succeed.
-                    if state.loading.as_ref().is_some_and(|load| load.id == job.id) {
-                        return None;
-                    }
+            #[cfg(feature = "navigation")]
+            let waiting = if state.current(job.id) {
+                // Commit installed the snapshot but the document is still
+                // loading. Only TaskWait::Loaded may succeed.
+                if state.loading.as_ref().is_some_and(|load| load.id == job.id) {
+                    None
+                } else {
                     state.navigation = None;
+                    state.jobs.remove(&job.id)
                 }
+            } else {
                 state.jobs.remove(&job.id)
-            })();
+            };
+            #[cfg(not(feature = "navigation"))]
+            let waiting = state.jobs.remove(&job.id);
             (outcome, waiting)
         };
         if let (Some(_), Ok(Err(error))) = (&settings.logs, &outcome) {
@@ -140,7 +142,8 @@ pub(super) fn next_job(
     settings: &Settings,
 ) -> Option<Job> {
     loop {
-        match next_message(receive, session, shared, settings)? {
+        let message = next_message(receive, session, shared, settings)?;
+        match message {
             Message::Wake(notice) => {
                 // Clear before inspecting the engine. A concurrent publication
                 // after this point must enqueue another wake, never get lost.
@@ -215,7 +218,7 @@ fn next_message(
             session,
             shared,
             &settings.clock,
-            settings.logs.as_deref(),
+            settings.logs.is_some(),
             None,
         ) {
             State::stop(shared);
@@ -229,7 +232,7 @@ pub(super) fn run_task(
     session: &Session,
     shared: &Shared,
     clock: &Clock,
-    logs: Option<&LogContext>,
+    logs_present: bool,
     entry: Option<(&[u8], &str)>,
 ) -> bool {
     let mut state = shared.lock().unwrap();
@@ -280,7 +283,7 @@ pub(super) fn run_task(
         Ok(Err(TaskError::Failed(ref error))) => error,
         Err(_) => return false,
     };
-    if logs.is_some() {
+    if logs_present {
         tracing::warn!(
             operation_id = id.0,
             during_navigation = loading.is_some(),

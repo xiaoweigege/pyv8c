@@ -1,6 +1,7 @@
 //! Each synchronous DOM invocation gets a separate continuation. Reentrancy
 //! cannot consume actions belonging to a suspended parser or outer listener.
 use super::*;
+use crate::diagnostics::{Reporter, runtime_log};
 use std::{
     ffi::CStr,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -116,6 +117,7 @@ impl Session {
     }
 
     fn pump(&mut self, realm: Realm, run: &mut Run) -> Option<Step> {
+        let reporter = Reporter::for_session(self);
         let services = &mut self.services;
         let waiting = services.loading.waiting(realm);
         let doc = services.loading.documents.get_mut(&realm)?;
@@ -171,6 +173,7 @@ impl Session {
                     run.push(Operation::Pump(realm));
                     run.push(Operation::Discover(change, true));
                 } else {
+                    runtime_log!(reporter, 1, "document.parsed", {"realm":realm,"document":format!("{:?}",doc.node)});
                     doc.parsed();
                     run.push(Operation::Interactive(realm));
                 }
@@ -179,11 +182,13 @@ impl Session {
                 (step.result.link_count != 0).then_some(step)
             }
             Phase::Deferred => {
+                runtime_log!(reporter, 1, "document.dom_content_loaded", {"realm":realm});
                 doc.deferred();
                 Some(Step::event(realm, c"DOMContentLoaded", 2))
             }
             Phase::Children => {
                 services.tree.ready(doc.node, 2)?;
+                runtime_log!(reporter, 0, "document.ready_state", {"realm":realm,"state":"complete"});
                 doc.completing();
                 run.push(Operation::Load(realm));
                 Some(Step::event(realm, c"readystatechange", 0))
@@ -202,6 +207,7 @@ impl Session {
         })
     }
     fn advance(&mut self, run: &mut Run) -> Option<Step> {
+        let reporter = Reporter::for_session(self);
         use Operation::*;
         while let Some(op) = run.todo.pop() {
             let services = &mut self.services;
@@ -211,6 +217,7 @@ impl Session {
                 Discover(ResourceChange::Link(node), parser) => self.prepare_link(node, parser),
                 Discover(ResourceChange::DetachFrame(node), _) => {
                     if let Some(old) = load.detach(node) {
+                        runtime_log!(reporter, 1, "iframe.detached", {"node":format!("{node:?}"),"realm":old});
                         run.push(Drop(old));
                         self.cancel_frame_promises(old, run);
                     }
@@ -256,6 +263,7 @@ impl Session {
                         && services.tree.connected(mount.node)
                     {
                         let parent = mount.parent;
+                        runtime_log!(reporter, 1, "iframe.commit.requested", {"node":format!("{:?}",mount.node),"parent_realm":parent,"old_realm":old});
                         load.mounting = Some(mount);
                         return Some(Step {
                             target: old.into(),
@@ -271,6 +279,7 @@ impl Session {
                     {
                         continue;
                     }
+                    runtime_log!(reporter, 1, "script.execution.started", {"realm":realm,"node":format!("{node:?}"),"url":pyv8c_web::http::diagnostic_url(&url),"source_bytes":source.len()});
                     doc.current.push(node);
                     services.tree.set_current_script(doc.node, Some(node));
                     let step = Step {
@@ -314,6 +323,7 @@ impl Session {
                     if let Some(doc) = load.documents.get(&realm)
                         && matches!(doc.phase, Phase::Deferred)
                     {
+                        runtime_log!(reporter, 0, "document.ready_state", {"realm":realm,"state":"interactive"});
                         services.tree.ready(doc.node, 1)?;
                         return Some(Step::event(realm, c"readystatechange", 0));
                     }
@@ -329,6 +339,7 @@ impl Session {
                         .get(&realm)
                         .is_some_and(|doc| matches!(doc.phase, Phase::Completing))
                     {
+                        runtime_log!(reporter, 1, "document.load.started", {"realm":realm});
                         run.push(Finish(realm));
                         return Some(Step::event(realm, c"load", 1));
                     }
@@ -340,6 +351,7 @@ impl Session {
                     if !doc.finish() {
                         continue;
                     }
+                    runtime_log!(reporter, 1, "document.load.finished", {"realm":realm});
                     if let Some((parent, node)) = doc.parent
                         && let Some(frame) = load
                             .frames

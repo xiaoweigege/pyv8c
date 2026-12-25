@@ -333,6 +333,7 @@ impl Loading {
 }
 #[unsafe(no_mangle)]
 extern "C" fn bindings_cancel_load(session: &mut Session, root: Realm, realm: Realm) -> bool {
+    crate::diagnostics::runtime_log!(crate::diagnostics::Reporter::for_session(session), 1, "document.load.cancelled", {"realm":realm,"root":root});
     let load = &mut session.services.loading;
     if load.root(realm) != root {
         return false;

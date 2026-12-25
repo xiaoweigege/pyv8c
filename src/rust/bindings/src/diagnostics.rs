@@ -24,12 +24,16 @@ type Sink = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool;
 pub(crate) struct Reporter {
     sink: Option<Sink>,
     data: *mut c_void,
+    session: u64,
+    enabled: u8,
 }
 impl Reporter {
     pub(crate) fn for_session(session: &Session) -> Self {
         Self {
             sink: session.log,
             data: session.log_data,
+            session: session.diagnostic_id,
+            enabled: session.log_levels,
         }
     }
     fn report(self, operation: &str, category: &str, message: &str) {
@@ -72,6 +76,33 @@ impl Reporter {
         }
     }
 }
+// 5/6: structured automatic TRACE/DEBUG, 7/8: enabled query. No V8 state crosses.
+impl Reporter {
+    pub(crate) fn enabled(self, level: u8) -> bool {
+        self.enabled & (1 << level) != 0
+    }
+    pub(crate) fn event(self, level: u8, name: &str, fields: serde_json::Value) {
+        let Some(sink) = self.sink else { return };
+        let mut fields = fields;
+        if let Some(fields) = fields.as_object_mut() {
+            fields.insert("session".into(), self.session.into());
+        }
+        let row = serde_json::json!({"name": name, "fields": fields});
+        if let Ok(bytes) = serde_json::to_vec(&row) {
+            unsafe { sink(self.data, 5 + level, bytes.as_ptr().cast(), bytes.len()) };
+        }
+    }
+}
+macro_rules! runtime_log {
+    ($reporter:expr, $level:expr, $name:expr, $fields:tt) => {{
+        let reporter = $reporter;
+        if reporter.enabled($level) {
+            reporter.event($level, $name, serde_json::json!($fields));
+        }
+    }};
+}
+pub(crate) use runtime_log;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +125,8 @@ mod tests {
         let reporter = Reporter {
             sink: Some(capture),
             data: (&raw mut records).cast(),
+            session: 0,
+            enabled: 0,
         };
         assert_eq!(reporter.run("success", || Ok(7)), Some(7));
         for error in [

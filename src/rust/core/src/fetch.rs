@@ -205,7 +205,9 @@ impl FetchOptions {
                     method: "OPTIONS".into(),
                     ..Request::default()
                 };
+                tracing::debug!(target: "pyv8c.network", method=%request.method, url=%crate::diagnostic_url(url.as_str()), "network.preflight.started");
                 let response = options.send(client, url.as_str(), preflight, hooks).await?;
+                tracing::trace!(target: "pyv8c.network", status=response.status().as_u16(), "network.preflight.headers");
                 ensure!(response.status().is_success(), "preflight failed");
                 let fields = response.headers();
                 self.check(fields)?;
@@ -227,6 +229,7 @@ impl FetchOptions {
                 }
             }
         }
+        tracing::trace!(target: "pyv8c.network", cross_origin=self.crossed, credentials=self.credentials(), opaque=self.opaque(), "network.policy.prepared");
         if self.cors() || !matches!(request.method.as_str(), "GET" | "HEAD") {
             headers.push(("origin".into(), self.origin()));
         }

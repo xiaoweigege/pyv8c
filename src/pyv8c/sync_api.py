@@ -117,6 +117,11 @@ def _transport(
     return None
 
 
+def _lifecycle(browser, name: str, **fields) -> None:
+    if browser._logs is not None and browser._state is not _State.CLOSED:
+        browser._logs._automatic(name, **fields)
+
+
 class Browser:
     def __init__(
         self,
@@ -217,7 +222,7 @@ class Browser:
                 trace=trace,
             )
             self._profiles.add(profile)
-            return profile
+        return profile
 
     def new_page(self, *, trace: bool | TraceConfig | None = None) -> Page:
         _pyv8c.guard()
@@ -239,7 +244,13 @@ class Browser:
                 # Retain children across a failed join. Never wait for a Profile
                 # under the Browser lock: trace startup can take it in reverse.
                 self._profiles = set(self._profiles)
-            _close_all(self._profiles)
+            _lifecycle(self, "browser.closing", profiles=len(self._profiles))
+            try:
+                _close_all(self._profiles)
+            except BaseException:
+                _lifecycle(self, "browser.close.incomplete")
+                raise
+            _lifecycle(self, "browser.resources.closed")
             if self._logs is not None:
                 self._logs._close()
             with self._lock:
@@ -290,7 +301,10 @@ class Profile:
     def _make_network(self, environment: _pyv8c.Environment) -> _pyv8c.Network:
         assert self._transport is not None
         return _pyv8c.Network(
-            environment, self._transport, *(weakref.proxy(fn) if fn else None for fn in self._hooks)
+            environment,
+            self._transport,
+            *(weakref.proxy(fn) if fn else None for fn in self._hooks),
+            logs=None if self.browser._logs is None else self.browser._logs._native,
         )
 
     def _apply_override_environment(
@@ -329,7 +343,7 @@ class Profile:
                 raise _closed("Profile")
             page = Page(self, trace=trace)
             self._pages.add(page)
-            return page
+        return page
 
     def _active_pages(self):
         _pyv8c.guard()
@@ -347,16 +361,22 @@ class Profile:
                 self._state = _State.CLOSING
                 self._pages = set(self._pages)
                 pages = list(self._pages)
+            _lifecycle(self.browser, "profile.closing", python_object=id(self), pages=len(pages))
             actions = [page._page.request_close for page in pages]
             if self._network is not None:
                 actions.append(self._network.close)
             actions.extend(page.close for page in pages)
-            _attempt_all(actions)
+            try:
+                _attempt_all(actions)
+            except BaseException:
+                _lifecycle(self.browser, "profile.close.incomplete", python_object=id(self))
+                raise
             with self._lock:
                 self._network = None
                 self._hooks = (None, None)
                 self.web_api_overrides._close()
                 self._state = _State.CLOSED
+            _lifecycle(self.browser, "profile.closed", python_object=id(self))
 
 
 class Page:
@@ -450,6 +470,12 @@ class Page:
         return OperationHandle(self, op, self._response)
 
     def close(self) -> None:
-        self._page.close()
+        _lifecycle(self.profile.browser, "page.closing", python_object=id(self))
+        try:
+            self._page.close()
+        except BaseException:
+            _lifecycle(self.profile.browser, "page.close.incomplete", python_object=id(self))
+            raise
+        _lifecycle(self.profile.browser, "page.closed", python_object=id(self))
         with self.profile._lock:
             self.profile._pages.discard(self)

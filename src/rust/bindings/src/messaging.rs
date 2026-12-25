@@ -467,6 +467,7 @@ pub(crate) fn post(
             (h.endpoint != CLOSED).then_some(h.endpoint ^ 1)
         })
     };
+    crate::diagnostics::runtime_log!(crate::diagnostics::Reporter::for_session(s), 0, "message.published", {"realm":realm,"caller_realm":caller,"target":receiver,"bytes":packet.bytes.len(),"ports":ports.len(),"deliverable":dest.is_some()});
     packet.ports = take(s, ports)?;
     if let Some(dest) = dest {
         broker().send(dest, packet);

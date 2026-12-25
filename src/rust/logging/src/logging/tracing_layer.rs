@@ -6,18 +6,35 @@ use tracing::{
     Event as TraceEvent, Subscriber,
     field::{Field, Visit},
 };
-use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::Registry};
+use tracing_subscriber::{
+    Layer,
+    layer::Context,
+    prelude::*,
+    registry::{LookupSpan, Registry},
+};
 
 struct LogLayer {
     context: std::sync::Arc<LogContext>,
 }
 
-impl<S: Subscriber> Layer<S> for LogLayer {
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for LogLayer {
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: Context<'_, S>,
+    ) {
+        let mut fields = Fields::default();
+        attributes.record(&mut fields);
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(fields.values);
+        }
+    }
     fn enabled(&self, metadata: &tracing::Metadata<'_>, _: Context<'_, S>) -> bool {
         level(metadata.level()).is_some_and(|level| self.context.enabled(level))
     }
 
-    fn on_event(&self, event: &TraceEvent<'_>, _: Context<'_, S>) {
+    fn on_event(&self, event: &TraceEvent<'_>, ctx: Context<'_, S>) {
         let metadata = event.metadata();
         let Some(level) = level(metadata.level()) else {
             return;
@@ -26,13 +43,20 @@ impl<S: Subscriber> Layer<S> for LogLayer {
             return;
         }
         let mut fields = Fields::default();
+        if let Some(scope) = ctx.event_scope(event) {
+            for span in scope.from_root() {
+                if let Some(parent) = span.extensions().get::<BTreeMap<String, Value>>() {
+                    fields.values.extend(parent.clone());
+                }
+            }
+        }
         event.record(&mut fields);
         let row = Event::new(
             level,
             metadata.target(),
             metadata.module_path().unwrap_or("-"),
             metadata.line().unwrap_or_default(),
-            metadata.name(),
+            fields.message.clone(),
             fields.message,
             fields.values,
         );

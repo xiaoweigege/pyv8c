@@ -1,5 +1,6 @@
 use super::*;
 use crate::data::{Arg, Return};
+use crate::diagnostics::{Reporter, runtime_log};
 use pyv8c_web::{Action, events, http::resolve};
 
 pub(crate) fn create(s: &mut Session, realm: u32, arguments: &[Arg<'_>]) -> Option<Return> {
@@ -92,6 +93,7 @@ pub(crate) fn create(s: &mut Session, realm: u32, arguments: &[Arg<'_>]) -> Opti
         _ => false,
     };
     let object = publish(s, events::target_for("Worker"))?;
+    runtime_log!(Reporter::for_session(s), 1, "worker.create.requested", {"realm":realm,"handle":object.handle,"url":pyv8c_web::http::diagnostic_url(url.as_str()),"inline":inline,"kind":kind});
     let endpoint = broker().pair(Some(WorkerInfo {
         url: url.to_string(),
         name: name.clone(),
@@ -139,10 +141,12 @@ pub(crate) fn operation(
             Some(Return::Undefined)
         }
         ("Worker", "terminate", Action::Method) => {
+            runtime_log!(Reporter::for_session(s), 1, "worker.terminate.requested", {"realm":realm,"handle":receiver});
             s.messages.release(receiver);
             Some(Return::Undefined)
         }
         ("DedicatedWorkerGlobalScope" | "WorkerGlobalScope", "close", Action::Method) => {
+            runtime_log!(Reporter::for_session(s), 1, "worker.close.requested", {"realm":realm});
             s.messages.close();
             Some(Return::Undefined)
         }

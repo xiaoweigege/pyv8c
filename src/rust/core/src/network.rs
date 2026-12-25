@@ -48,6 +48,7 @@ pub struct Session(Arc<Profile>);
 struct Profile {
     environment: Environment,
     config: TransportConfig,
+    dispatch: tracing::Dispatch,
     closed: Cancel,
     jar: Arc<CookieJar>,
     hooks: Option<Hooks>,
@@ -93,6 +94,7 @@ impl Session {
         loader: Option<Hook>,
     ) -> Result<Self> {
         Ok(Self(Arc::new(Profile {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
             hooks: Hooks::new(interceptor, loader)?,
             environment,
             config,
@@ -101,16 +103,27 @@ impl Session {
             io: Mutex::default(),
         })))
     }
+    /// Scope construction so hooks and async work inherit the Browser subscriber.
+    pub fn with_log_dispatch<T>(dispatch: &tracing::Dispatch, create: impl FnOnce() -> T) -> T {
+        tracing::dispatcher::with_default(dispatch, create)
+    }
     pub fn close(&self) {
         self.0.closed.cancel();
         if let Some(hooks) = &self.0.hooks {
             hooks.close();
         }
         self.0.io.lock().unwrap_or_else(|e| e.into_inner()).take();
+        tracing::dispatcher::with_default(&self.0.dispatch, || {
+            tracing::debug!(target: "pyv8c.network", "network.closed");
+        });
     }
 
     pub fn cookie(&self, url: &str) -> String {
         self.0.jar.script_value(url)
+    }
+
+    pub fn log_dispatch(&self) -> tracing::Dispatch {
+        self.0.dispatch.clone()
     }
 
     pub fn cookies(&self) -> Arc<CookieJar> {
@@ -155,8 +168,11 @@ impl Session {
     {
         self.active(cancel, deadline)?;
         let io = self.transport()?;
-        io.runtime()
-            .block_on(self.limited(cancel, deadline, load(io.client.clone())))
+        use tracing::instrument::WithSubscriber;
+        io.runtime().block_on(
+            self.limited(cancel, deadline, load(io.client.clone()))
+                .with_subscriber(self.0.dispatch.clone()),
+        )
     }
 
     async fn limited<T>(
@@ -165,16 +181,22 @@ impl Session {
         deadline: Instant,
         op: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.active(cancel, deadline)?;
-        let value = tokio::select! {
-            biased;
-            _ = self.0.closed.cancelled() => bail!("profile closed"),
-            _ = cancel.cancelled() => bail!("navigation cancelled"),
-            _ = tokio::time::sleep_until(deadline.into()) => bail!("navigation timed out"),
-            result = op => result
-        }?;
-        self.active(cancel, deadline)?;
-        Ok(value)
+        async {
+            self.active(cancel, deadline)?;
+            let value = tokio::select! {
+                biased;
+                _ = self.0.closed.cancelled() => bail!("profile closed"),
+                _ = cancel.cancelled() => bail!("navigation cancelled"),
+                _ = tokio::time::sleep_until(deadline.into()) => bail!("navigation timed out"),
+                result = op => result?
+            };
+            self.active(cancel, deadline)?;
+            Ok(value)
+        }
+        .await
+        .inspect_err(|_| {
+            tracing::debug!(target: "pyv8c.network", cancelled = cancel.is_cancelled(), closed = self.0.closed.is_cancelled(), timed_out = Instant::now() >= deadline, "network.operation.failed");
+        })
     }
 
     /// Host requests and document resources share the same per-hop decisions.
@@ -240,11 +262,18 @@ impl Session {
         let handle = lease.runtime().handle().clone();
         let session = self.clone();
         let operation = load(lease.client.clone());
-        handle.spawn(async move {
-            let result = session.limited(&cancel, deadline, operation).await;
-            reply(result);
-            drop(lease);
-        });
+        use tracing::{Instrument, instrument::WithSubscriber};
+        let dispatch = self.0.dispatch.clone();
+        let span = tracing::Span::current();
+        handle.spawn(
+            async move {
+                let result = session.limited(&cancel, deadline, operation).await;
+                reply(result);
+                drop(lease);
+            }
+            .instrument(span)
+            .with_subscriber(dispatch),
+        );
         Ok(())
     }
 
@@ -304,11 +333,40 @@ impl Session {
     async fn fetch(
         &self,
         client: &Client,
+        request: Request,
+        document: Option<&Url>,
+        policy: Option<FetchOptions>,
+    ) -> Result<FetchResponse> {
+        use tracing::Instrument;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let span = tracing::debug_span!(target: "pyv8c.network", "request", request_id);
+        async move {
+            let started = Instant::now();
+            let result = self
+                .fetch_inner(client, request, document, policy, request_id)
+                .await;
+            match &result {
+                Ok(response) => tracing::debug!(target: "pyv8c.network", status=response.response.status, bytes=response.response.body.len(), response_type=response.kind, elapsed_us=started.elapsed().as_micros() as u64, "network.request.finished"),
+                Err(_) => tracing::trace!(target: "pyv8c.network", elapsed_us=started.elapsed().as_micros() as u64, "network.request.failed"),
+            }
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn fetch_inner(
+        &self,
+        client: &Client,
         mut request: Request,
         document: Option<&Url>,
         mut policy: Option<FetchOptions>,
+        request_id: u64,
     ) -> Result<FetchResponse> {
         request.validate()?;
+        let started = Instant::now();
+        tracing::debug!(target: "pyv8c.network", request_id, method = %request.method, url = %pyv8c_web::http::diagnostic_url(&request.url), "network.request.started");
         let mut url = Url::parse(&request.url)?;
         for hop in 0..=20 {
             ensure!(
@@ -349,6 +407,7 @@ impl Session {
                 .send(client, http_url.as_str(), headers, self.0.hooks.as_ref())
                 .await?;
             let status = response.status().as_u16();
+            tracing::trace!(target: "pyv8c.network", request_id, hop, status, elapsed_us = started.elapsed().as_micros() as u64, "network.response.headers");
             let headers = response.headers();
             if credentials {
                 for value in headers.get_all(SET_COOKIE) {
@@ -372,6 +431,7 @@ impl Session {
                 {
                     return Ok(FetchResponse::filtered(Some(http_url)));
                 }
+                tracing::debug!(target: "pyv8c.network", request_id, hop, status, url = %pyv8c_web::http::diagnostic_url(next.as_str()), "network.request.redirect");
                 request.redirect(status, url.origin() != next.origin());
                 url = next;
                 continue;
@@ -383,6 +443,7 @@ impl Session {
             let mut bytes = Vec::new();
             while let Some(frame) = response.frame().await {
                 let frame = frame.map_err(|error| {
+                    tracing::debug!(target: "pyv8c.network", timed_out=error.is_timeout(), "network.response.body_failed");
                     if error.is_timeout() {
                         anyhow::Error::new(error).context("timed out reading response body")
                     } else {

@@ -997,7 +997,7 @@ def check_logging():
         root = Path(tmp)
         text_path = root / "text.log"
         json_path = root / "events.jsonl"
-        with Browser(log=LogConfig(output=text_path, level="TRACE")) as browser:
+        with Browser(log=LogConfig(output=text_path, level="INFO")) as browser:
             assert browser.logs is not None
             stats = browser.logs.stats()
             assert stats.state == "open" and stats.writer_pid > 0
@@ -1010,16 +1010,16 @@ def check_logging():
             assert stats.published == stats.written == stats.durable == 1
             assert stats.pending_records == 0
         text = text_path.read_text(encoding="utf-8")
-        assert " | INFO     | __main__:check_logging:" in text
+        assert " | INFO     | Thread-" in text
+        assert " | app | __main__:check_logging:" in text
         assert text.endswith(" - runtime ready pages=2\n")
         with Browser(log=LogConfig(output=root / "stub.log", level="TRACE")) as browser:
             page = browser.new_page()
             page.evaluate("try { new AudioContext() } catch {}")
             assert browser.logs.flush() >= 1
         stub_text = (root / "stub.log").read_text(encoding="utf-8")
-        assert (
-            " | WARNING  | pyv8c.bindings:unimplemented:- - AudioContext.constructor" in stub_text
-        )
+        assert " | WARNING  | Thread-" in stub_text
+        assert " | web_api | pyv8c.bindings:unimplemented:- - AudioContext.constructor" in stub_text
         assert "AudioContext.constructor" in stub_text
         with Browser(log=LogConfig(output=json_path, format="jsonl")) as browser:
             assert browser.logs is not None
@@ -1033,7 +1033,7 @@ def check_logging():
 from pathlib import Path
 from pyv8c import Browser, LogConfig
 path = Path(os.environ['PYV8C_LOG_CRASH_PATH'])
-browser = Browser(log=LogConfig(output=path, console=True, level='TRACE'))
+browser = Browser(log=LogConfig(output=path, console=True, level='INFO'))
 receipt = browser.logs.write('app.before_crash', fields={'value': 7})
 print(json.dumps({'writer': browser.logs.stats().writer_pid, 'sequence': receipt.publish_sequence}), flush=True)
 ctypes.windll.kernel32.TerminateProcess(ctypes.windll.kernel32.GetCurrentProcess(), 0)

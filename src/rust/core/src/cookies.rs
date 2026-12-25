@@ -39,7 +39,10 @@ impl CookieJar {
             })
             .collect();
         selected.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        let count = selected.len();
         if selected.is_empty() {
+            drop(jar);
+            tracing::trace!(target: "pyv8c.cookie", count, script_access, local, "cookie.selected");
             return None;
         }
         let mut header = String::new();
@@ -51,18 +54,28 @@ impl CookieJar {
             header.push('=');
             header.push_str(c.value());
         }
+        drop(jar);
+        tracing::trace!(target: "pyv8c.cookie", count, script_access, local, "cookie.selected");
         Some(header)
     }
     pub(super) fn store(&self, url: &Url, local: bool, line: &str) {
-        if line.len() > 4096
-            || line
-                .split(';')
-                .skip(1)
-                .any(|v| v.trim().eq_ignore_ascii_case("partitioned"))
+        let reject = |reason: &'static str| {
+            tracing::trace!(target: "pyv8c.cookie", reason, "cookie.rejected");
+        };
+        if line.len() > 4096 {
+            reject("size_limit");
+            return;
+        }
+        if line
+            .split(';')
+            .skip(1)
+            .any(|v| v.trim().eq_ignore_ascii_case("partitioned"))
         {
+            reject("partitioned_not_supported");
             return;
         }
         let Ok(c) = Cookie::parse(line, url) else {
+            reject("invalid_cookie");
             return;
         };
         let secure = c.secure() == Some(true);
@@ -75,30 +88,55 @@ impl CookieJar {
             || (name.starts_with("__host-") && (c.domain().is_some() || c.path() != Some("/")))
             || matches!(&c.domain,CookieDomain::Suffix(d) if psl::domain_str(d).is_none() || d.parse::<std::net::IpAddr>().is_ok())
         {
+            reject("cookie_policy");
             return;
         }
+        // Metadata only; snapshot before moving the cookie, publish after unlocking.
+        let metadata =
+            tracing::enabled!(target: "pyv8c.cookie", tracing::Level::DEBUG).then(|| {
+                (
+                    c.name().to_owned(),
+                    c.value().to_owned(),
+                    c.domain.as_cow().map(|value| value.into_owned()),
+                    c.path.to_string(),
+                    c.http_only() == Some(true),
+                    format!("{:?}", c.same_site()),
+                )
+            });
         let mut jar = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let before = jar.len();
         jar.retain(|v| !v.is_expired());
-        if url.scheme() != "https"
+        let expired = before - jar.len();
+        let mut evicted = false;
+        let action = if url.scheme() != "https"
             && jar
                 .iter()
                 .any(|v| v.secure() == Some(true) && v.name() == c.name() && v.domain.matches(url))
         {
-            return;
-        }
-        if let Some(i) = jar.iter().position(|v| {
+            "rejected_secure_overwrite"
+        } else if let Some(i) = jar.iter().position(|v| {
             v.name() == c.name() && v.domain.as_cow() == c.domain.as_cow() && *v.path == *c.path
         }) {
             if c.is_expired() {
                 jar.remove(i);
+                "delete"
             } else {
                 jar[i] = c.into_owned();
+                "replace"
             }
         } else if !c.is_expired() {
             if jar.len() == 3000 {
                 jar.remove(0);
+                evicted = true;
             }
             jar.push(c.into_owned());
+            "insert"
+        } else {
+            "expired_noop"
+        };
+        drop(jar);
+        if let Some((name, value, domain, path, http_only, same_site)) = metadata {
+            tracing::debug!(target: "pyv8c.cookie", action, name, value, domain, path, secure, http_only, same_site, expired, evicted, "cookie.store.result");
         }
     }
 }

@@ -12,5 +12,6 @@ pub use document::{Document, DocumentResource, Node};
 pub use fetch::{FetchOptions, FetchResponse};
 pub use network::{Cancel, Session};
 pub use pyv8c_web::environment::Environment;
+pub use pyv8c_web::http::diagnostic_url;
 pub use request::{Hook, Request, Response};
 pub use transport::TransportConfig;

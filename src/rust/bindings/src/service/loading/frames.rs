@@ -1,5 +1,6 @@
 //! Frame identity survives document replacement, but not DOM removal.
 use super::*;
+use crate::diagnostics::{Reporter, runtime_log};
 use pyv8c_web::exception::DomException;
 
 pub(super) struct Child {
@@ -44,6 +45,7 @@ impl Loading {
 }
 impl Session {
     pub(super) fn prepare_frame(&mut self, realm: Realm, node: NodeId, run: &mut Run) {
+        let reporter = Reporter::for_session(self);
         let tree = &self.services.tree;
         let load = &self.services.loading;
         let Some(doc) = load.documents.get(&realm) else {
@@ -57,6 +59,7 @@ impl Session {
             let mut cursor = realm;
             for depth in 0..=32 {
                 if depth == 32 || load.frames.len() >= 1000 {
+                    runtime_log!(reporter, 1, "iframe.creation.rejected", {"realm":realm,"reason":"frame_limit","depth":depth});
                     return;
                 }
                 let Some((parent, _)) = load.documents.get(&cursor).and_then(|d| d.parent) else {
@@ -64,6 +67,7 @@ impl Session {
                 };
                 cursor = parent;
             }
+            runtime_log!(reporter, 1, "iframe.create.requested", {"parent_realm":realm,"node":format!("{node:?}")});
             run.push(Operation::Navigate(realm, node, true));
             run.push(Operation::Create(
                 Mount {
@@ -84,6 +88,7 @@ impl Session {
         initial: bool,
         run: &mut Run,
     ) {
+        let reporter = Reporter::for_session(self);
         let id = self.allocate_id();
         let load = &mut self.services.loading;
         let tree = &self.services.tree;
@@ -110,6 +115,7 @@ impl Session {
             run.push(Operation::Dispatch(realm, node, c"load"));
             return;
         }
+        runtime_log!(reporter, 1, "iframe.navigation.started", {"parent_realm":realm,"node":format!("{node:?}"),"ticket":id,"source":if srcdoc.is_some(){"srcdoc"}else{"src"},"url":pyv8c_web::http::diagnostic_url(&url),"initial":initial});
         let frame = load.frames.get_mut(&node).unwrap();
         frame.waiting = true;
         frame.ticket = Some(id);

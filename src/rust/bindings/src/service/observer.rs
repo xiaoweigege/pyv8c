@@ -2,6 +2,7 @@
 //! Rust. Object links keep their referenced wrappers alive only as long as V8
 //! can still reach the queue, a delivered record or a returned static list.
 use super::{Kind, Output, Session, Value, graph::Edge};
+use crate::diagnostics::{Reporter, runtime_log};
 use crate::events::{Kind as Effect, Output as Action};
 use pyv8c_web::{
     Object,
@@ -283,15 +284,18 @@ impl Session {
 // Slices are copied to local handles by the adapter before re-entering JS.
 #[unsafe(no_mangle)]
 extern "C" fn bindings_observer_batch(s: &mut Session, realm: u32, out: *mut Action) -> bool {
+    let reporter = Reporter::for_session(s);
     crate::reply(out, || {
         let state = &mut s.services.mutations;
         state.ids = state.observers.begin(realm);
+        runtime_log!(reporter, 0, "mutation_observer.batch", {"realm":realm,"observers":state.ids.len()});
         Some(Action::slice(Effect::Sequence, &state.ids))
     })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_observer_deliver(s: &mut Session, observer: u64, out: *mut Action) -> bool {
+    runtime_log!(Reporter::for_session(s), 0, "mutation_observer.deliver", {"observer":observer});
     crate::reply(out, || {
         let state = &mut s.services.mutations;
         state.ids = state.observers.deliver(observer);

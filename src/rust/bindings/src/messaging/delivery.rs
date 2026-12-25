@@ -43,6 +43,7 @@ impl State {
 pub(crate) fn take_message(s: &mut Session, target: u64, realm: u32) -> Option<Delivery> {
     let binding = s.messages.take_endpoint(target, realm)?;
     let mut packet = broker().receive(binding.endpoint)?;
+    crate::diagnostics::runtime_log!(crate::diagnostics::Reporter::for_session(s), 0, "message.delivery", {"realm":realm,"target":target,"bytes":packet.bytes.len(),"ports":packet.ports.len()});
     let failed = packet.finish == Some(true);
     let event_name = if failed { "error" } else { "message" };
     let brand = match s

@@ -1,6 +1,7 @@
 //! Classic script preparation. Parser blocking, defer, explicitly ordered
 //! dynamic scripts and completion-order scripts have distinct eligibility.
 use super::*;
+use crate::diagnostics::{Reporter, runtime_log};
 
 #[derive(Default)]
 pub(super) struct Scripts {
@@ -93,6 +94,7 @@ impl Session {
         parser: bool,
         run: &mut Run,
     ) {
+        let reporter = Reporter::for_session(self);
         let id = self.allocate_id();
         let service = &mut self.services;
         let tree = &mut service.tree;
@@ -127,6 +129,7 @@ impl Session {
         } else {
             String::new()
         };
+        runtime_log!(reporter, 1, "script.prepared", {"realm":realm,"node":format!("{node:?}"),"ticket":id,"external":src.is_some(),"parser":parser,"async":tree.script_async(node),"defer":tree[node].attr("defer").is_some(),"allowed":doc.allow_scripts});
         tree.mark_script_started(node);
         // This runtime does not load module scripts, so classic nomodule
         // scripts are its fallback path rather than something to suppress.

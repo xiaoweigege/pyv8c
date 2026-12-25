@@ -48,11 +48,19 @@ impl Clock {
         if color {
             write!(
                 out,
-                ".{millis:03}\x1b[0m | {level}{:<8}\x1b[0m | \x1b[36m",
-                event.level
+                ".{millis:03}\x1b[0m | {level}{:<8}\x1b[0m | {thread}\x1b[0m | \x1b[35m{tag}\x1b[0m | \x1b[36m",
+                event.level,
+                thread = event.thread,
+                tag = operation_tag(&event.name),
             )?;
         } else {
-            write!(out, ".{millis:03} | {:<8} | ", event.level)?;
+            write!(
+                out,
+                ".{millis:03} | {:<8} | {} | {} | ",
+                event.level,
+                event.thread,
+                operation_tag(&event.name)
+            )?;
         }
         write_module(out, &event.module);
         if event.line == 0 {
@@ -60,17 +68,40 @@ impl Clock {
         } else {
             write!(out, ":{}:{}", event.function, event.line)?;
         }
-        if color {
-            write!(out, "\x1b[0m - {level}")?;
+        // Automatic runtime events historically used the tag as their
+        // message. Once the tag has its own column, suppress that duplicate.
+        let message = if event.name == "web_api.trace" || event.message == event.name {
+            None
+        } else if event.message.is_empty() && !event.name.is_empty() {
+            Some(event.name.as_str())
         } else {
-            out.extend_from_slice(b" - ");
+            (!event.message.is_empty()).then_some(event.message.as_str())
+        };
+        let has_body = event.name == "web_api.trace"
+            || message.is_some_and(|value| !value.is_empty())
+            || !event.fields.is_empty();
+        let body_needs_leading_space = event.name == "web_api.trace" || message.is_some();
+        if color {
+            if has_body {
+                write!(out, "\x1b[0m - {level}")?;
+                if body_needs_leading_space {
+                    out.push(b' ');
+                }
+            } else {
+                write!(out, "\x1b[0m |")?;
+            }
+        } else if has_body {
+            out.extend_from_slice(b" -");
+            if body_needs_leading_space {
+                out.push(b' ');
+            }
+        } else {
+            out.extend_from_slice(b" |");
         }
         if event.name == "web_api.trace" {
             write_trace(out, &event.fields)?;
-        } else if event.message.is_empty() {
-            out.extend_from_slice(event.name.as_bytes());
-        } else {
-            out.extend_from_slice(event.message.as_bytes());
+        } else if let Some(message) = message {
+            out.extend_from_slice(message.as_bytes());
         }
         if event.name != "web_api.trace" {
             for (key, value) in &event.fields {
@@ -96,6 +127,13 @@ fn write_module(out: &mut Vec<u8>, module: &str) {
         remaining = &remaining[index + 2..];
     }
     out.extend_from_slice(remaining.as_bytes());
+}
+
+fn operation_tag(name: &str) -> &str {
+    name.split('.')
+        .next()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(name)
 }
 
 pub(super) fn jsonl(out: &mut Vec<u8>, event: &Event) -> io::Result<()> {
@@ -201,6 +239,7 @@ mod tests {
             local: 3,
             ts_us: 1_735_000_000_007_000,
             level: "INFO".into(),
+            thread: "Thread-3".into(),
             module: "pyv8c.network".into(),
             function: "request".into(),
             line: 86,
@@ -236,7 +275,7 @@ mod tests {
         Clock::default().loguru(&mut text, &event, false).unwrap();
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains(
-            r##" | INFO     | pyv8c.network:request:86 - network.response count=3 language="zh-CN""##
+            r##" | INFO     | Thread-3 | network | pyv8c.network:request:86 - network.response count=3 language="zh-CN""##
         ));
         assert_eq!(text.as_bytes().last(), Some(&10));
     }

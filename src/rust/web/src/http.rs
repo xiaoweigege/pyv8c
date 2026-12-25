@@ -5,6 +5,34 @@ use crate::{Object, binary::Blob};
 pub use headers::{Guard, Headers, cursor, next, token};
 use url::Url;
 
+/// Diagnostic form: no credentials, query values, fragment, or embedded source.
+pub fn diagnostic_url(input: &str) -> String {
+    let Ok(mut url) = Url::parse(input) else {
+        return "<invalid-url>".into();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return format!("{}:<redacted>", url.scheme());
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let query = url.query().is_some();
+    url.set_query(None);
+    url.set_fragment(None);
+    let mut text = url.to_string();
+    if text.len() > 2048 {
+        let mut end = 2048;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("<truncated>");
+    }
+    if query {
+        text.push_str("?<redacted>");
+    }
+    text
+}
+
 pub fn resolve(input: &str, base: Option<&str>) -> Result<Url, &'static str> {
     let base = base.and_then(|s| Url::parse(s).ok());
     Url::options()

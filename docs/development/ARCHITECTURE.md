@@ -173,3 +173,8 @@ Browser 选择并固定 IDL 包；BrowserEnvironment 是可共享默认值，Pro
 普通 V8 → C++ → Rust 调用是同一 owner 线程中的同步函数调用，不为每个成员排队。环境不可变值继续使用现有快速路径；普通 Service 调用保留统一对象关系收尾、外部内存比较和资源收集。纯值成员额外分类的原型没有得到可复测收益，因此未保留。接收者校验仍早于可能执行 JS 的参数转换。
 
 跨 Isolate 的消息通知使用弱 owner 通道和合并标记。同 owner 正在同步执行时不向自身发送空 Wake，下一次任务检查直接发现工作；远端通知在前一个 Wake 尚未消费时合并，消费后先清除标记再检查任务，防止丢失唤醒。通知不持有强 sender，关闭仍可解除空闲等待。网络完成消息及各个 JS 任务不合并，任务之间的微任务检查点和源间公平性保持不变。较大的资源完成负载间接持有，不扩大所有脚本命令在 owner channel 中的槽位。
+
+
+## 框架运行诊断
+
+Rust 在网络、Cookie、事件、文档、iframe、Worker 和 owner 的实际处理位置记录 DEBUG/TRACE。Python 公开封装只记录 Browser、Profile 和 Page 自身的创建与关闭。两侧复用 Browser 的共享日志环和独立 writer。Tokio Future 与 loader 工作项显式携带订阅器和请求上下文。bindings 通过原有 LogSink 同步交付普通数据，不添加 C++ 业务分支或 Python 回调。纯 Rust web 算法仍不依赖日志 writer。配置、内容截断、背压与异常退出保证见 [日志文档](../LOGGING.md#框架-debug--trace)。

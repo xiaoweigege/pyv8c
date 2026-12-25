@@ -1,5 +1,6 @@
 //! Active Window time domains. A replacement may coexist with its predecessor
 //! until commit. Dropping either Realm cancels precisely its own pending work.
+use crate::diagnostics::{Reporter, runtime_log};
 use crate::{
     call::Session,
     data::result::{DataReply, Read},
@@ -50,6 +51,7 @@ extern "C" fn bindings_open_timeline(session: &mut Session, elapsed_ns: u64) -> 
 
 #[unsafe(no_mangle)]
 extern "C" fn bindings_close_timeline(session: &mut Session, realm: u32) {
+    runtime_log!(Reporter::for_session(session), 1, "realm.retiring", {"realm":realm});
     session.messages.retire(realm);
     session.storage.retire(realm, &mut session.objects);
     crate::events::retire(session, realm);
@@ -129,6 +131,7 @@ extern "C" fn bindings_begin_task(
     output: &mut DataReply,
     task: *mut Task,
 ) -> bool {
+    let reporter = Reporter::for_session(session);
     crate::reply(task, || {
         let now = Instant::now();
         let load = &session.services.loading;
@@ -200,6 +203,7 @@ extern "C" fn bindings_begin_task(
                     *output = DataReply::deadline(id);
                 }
             }
+            runtime_log!(reporter, 0, "task.selected", {"realm":realm,"source":source,"timer":selected.timer,"ticket":selected.resolver});
             session.timelines.get_mut(&realm)?.next_source = (source + 1) % SOURCES;
             return Some(selected);
         }

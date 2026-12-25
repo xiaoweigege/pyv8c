@@ -42,11 +42,15 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
             }
             continue;
         }
+        tracing::debug!(ticket = cmd.ticket, kind = cmd.kind, "resource.submitted");
         let ticket = cmd.ticket;
         #[cfg(feature = "navigation")]
         if let Some(net) = &settings.network
             && let Some(work) = decode(cmd)
         {
+            let span =
+                tracing::debug_span!("resource", ticket, owner_thread=?std::thread::current().id());
+            let _span = span.enter();
             let id = ticket;
             let cancel = Cancel::new();
             let (generation, deadline) = {
@@ -99,6 +103,9 @@ pub(super) fn drain(session: &Session, shared: &Shared, settings: &Settings) -> 
                     && let Some(pending) = &state.pending
                 {
                     let _ = pending.send(Message::Resource(Box::new(delivery)));
+                } else {
+                    drop(state);
+                    tracing::debug!(ticket = id, generation, "resource.late_result_discarded");
                 }
             };
             let submitted = match work {
@@ -263,9 +270,20 @@ impl Delivery {
             return false;
         }
         if state.generation != self.generation || state.resources.remove(&self.id).is_none() {
+            drop(state);
+            tracing::debug!(
+                ticket = self.id,
+                generation = self.generation,
+                "resource.delivery.discarded"
+            );
             return true;
         }
         drop(state);
+        tracing::debug!(
+            ticket = self.id,
+            generation = self.generation,
+            "resource.delivered"
+        );
         session.resource_complete(self.id, self.response)
     }
 }

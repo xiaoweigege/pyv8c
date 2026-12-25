@@ -310,13 +310,20 @@ class Logs(_Logger[LogReceipt]):
         _pyv8c.guard()
         if not isinstance(config, LogConfig):
             raise TypeError("log must be a LogConfig or None")
-        self._paths = [] if config.output is None else [Path(config.output)]
         if executor is None:
             self._opening = Future()
             self._publisher = self._open(config)
             self._opening.set_result(self._publisher)
         else:
             self._opening = executor.submit(self._open, config)
+
+    def _automatic(self, name: str, **fields: JsonValue) -> None:
+        # Reuse the startup Future when called during async Browser construction.
+        def publish(done):
+            if not done.cancelled() and done.exception() is None:
+                done.result().automatic(name, json.dumps(fields))
+
+        self._opening.add_done_callback(publish)
 
     @staticmethod
     def _open(config: LogConfig) -> _pyv8c.NativeLogs:

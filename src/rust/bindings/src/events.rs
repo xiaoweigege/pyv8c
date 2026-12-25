@@ -1,5 +1,6 @@
 //! Effect adapters own no V8 values: callbacks and wrapper associations stay in V8.
 mod signals;
+use crate::diagnostics::{Reporter, runtime_log};
 use pyv8c_web::{
     Action,
     events::{Dispatch, Source, Step},
@@ -154,6 +155,7 @@ fn begin(
     text: &[u16],
     values: &[u64],
 ) -> Option<Output> {
+    let reporter = Reporter::for_session(session);
     let plan = session.plan.clone();
     let index = plan.slots.get(slot as usize)?;
     if index.kind != crate::plan::CALLBACK {
@@ -216,6 +218,7 @@ fn begin(
     }
     if matches!(owner, "Window" | "WorkerGlobalScope") {
         if key == "queueMicrotask" {
+            runtime_log!(reporter, 0, "microtask.enqueued", {"realm":args.argument});
             return Some(Output::new(Kind::Enqueue, 0));
         }
         let timeline = session
@@ -231,9 +234,11 @@ fn begin(
                     key == "setInterval",
                     std::time::Instant::now(),
                 )?;
+                runtime_log!(reporter, 0, "timer.scheduled", {"realm":args.argument,"timer":id,"delay_ms":args.bits as i32,"repeat":key == "setInterval"});
                 Some(Output::new(Kind::Schedule, id.into()))
             }
             "clearTimeout" | "clearInterval" if timeline.timers.cancel(args.bits) => {
+                runtime_log!(reporter, 0, "timer.cancelled", {"realm":args.argument,"timer":args.bits});
                 Some(Output::new(Kind::Cancel, args.bits.into()))
             }
             "clearTimeout" | "clearInterval" => Some(Output::default()),
@@ -266,6 +271,7 @@ fn begin(
                 handler: false,
             };
             if events::add(target, text, listener) {
+                runtime_log!(reporter, 0, "event.listener.added", {"target":receiver,"event_type":String::from_utf16_lossy(text),"callback":callback,"capture":flag(0),"once":flag(1),"passive":flag(2)});
                 let mut out = if args.callback == 0 {
                     Output::new(Kind::Retain, callback)
                 } else {
@@ -281,6 +287,7 @@ fn begin(
         } else if callback != 0
             && let Some(l) = events::remove(target, text, callback, flag(0))
         {
+            runtime_log!(reporter, 0, "event.listener.removed", {"target":receiver,"event_type":String::from_utf16_lossy(text),"callback":callback});
             let mut out = if events::retained(target, callback) {
                 Output::default()
             } else {
@@ -368,7 +375,26 @@ fn begin(
     })
 }
 
+fn dispatch_log_level(kind: &[u16]) -> u8 {
+    if [
+        "progress",
+        "mousemove",
+        "pointermove",
+        "touchmove",
+        "wheel",
+        "scroll",
+    ]
+    .iter()
+    .any(|name| kind.iter().copied().eq(name.encode_utf16()))
+    {
+        0
+    } else {
+        1
+    }
+}
+
 fn dispatch(session: &mut Session, receiver: u64, event: u64, source: Source) -> Option<Output> {
+    let reporter = Reporter::for_session(session);
     let path = session.event_path(receiver)?;
     let window_document = session.window_document(*path.last()?);
     let is_node = session.is_node(receiver);
@@ -379,6 +405,9 @@ fn dispatch(session: &mut Session, receiver: u64, event: u64, source: Source) ->
         source,
         window_document,
     )?;
+    if let Some(state) = session.objects.get(&event).and_then(events::state) {
+        runtime_log!(reporter, 0, "event.dispatch.started", {"event":event,"target":receiver,"event_type":String::from_utf16_lossy(&state.kind),"bubbles":state.bubbles,"cancelable":state.cancelable,"path_length":dispatch.path().len()});
+    }
     session.effects.dispatches.insert(event, dispatch);
     Some(Output::new(Kind::Associate, event))
 }
@@ -424,6 +453,7 @@ extern "C" fn bindings_handler_result(session: &mut Session, event: u64, returne
 }
 
 fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> Option<Output> {
+    let reporter = Reporter::for_session(session);
     let calls = &mut session.effects.dispatches;
     let dispatch = calls.get_mut(&argument)?;
     if dispatch.path()[0] != receiver {
@@ -435,7 +465,8 @@ fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> 
             let current = dispatch.path()[index];
             let [target, event] = session.objects.get_disjoint_mut([&current, &argument]);
             let target = target?;
-            match dispatch.next(target, event?)? {
+            let event = event?;
+            match dispatch.next(target, event)? {
                 Step::Invoke {
                     callback,
                     release,
@@ -443,6 +474,7 @@ fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> 
                     handler,
                     detached,
                 } => {
+                    runtime_log!(reporter, 0, "event.listener.invoke", {"event":argument,"target":current,"callback":callback,"path_index":index,"phase":events::state(event).map(|e|e.phase),"once_released":release});
                     if detached != 0 {
                         session.effects.signals.unwatch(current, detached);
                     }
@@ -464,7 +496,12 @@ fn resume(session: &mut Session, receiver: u64, argument: u64, cancel: bool) -> 
         }
     }
     let event = session.objects.get_mut(&argument)?;
-    Some(Output::boolean(calls.remove(&argument)?.finish(event)))
+    let result = calls.remove(&argument)?.finish(event);
+    if let Some(state) = events::state(event) {
+        let level = dispatch_log_level(&state.kind);
+        runtime_log!(reporter, level, "event.dispatch.finished", {"event":argument,"target":receiver,"event_type":String::from_utf16_lossy(&state.kind),"interrupted":cancel,"default_prevented":state.default_prevented});
+    }
+    Some(Output::boolean(result))
 }
 
 #[unsafe(no_mangle)]

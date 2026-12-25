@@ -136,6 +136,21 @@ impl NativeLogs {
             })
     }
 
+    fn automatic(&self, py: Python<'_>, name: &str, fields: &str) -> PyResult<()> {
+        guard()?;
+        if !self.context.enabled(Level::Debug) {
+            return Ok(());
+        }
+        let fields = serde_json::from_str(fields)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let event = Event::new(Level::Debug, "pyv8c.lifecycle", "", 0, name, name, fields);
+        // Failure is latched by publish_auto and visible through stats/flush/close.
+        py.detach(|| {
+            let _ = self.context.publish_auto(event, Duration::from_secs(30));
+        });
+        Ok(())
+    }
+
     fn flush(&self, py: Python<'_>, timeout: f64) -> PyResult<u64> {
         guard()?;
         let timeout = duration(timeout)?;

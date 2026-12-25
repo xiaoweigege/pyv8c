@@ -81,6 +81,7 @@ fn load_realm(bytes: &[u8], target: plan::Realm) -> Result<Arc<Plan>> {
 
 pub(crate) struct Session {
     pub(crate) plan: Arc<Plan>,
+    pub(crate) diagnostic_id: u64,
     pub(crate) objects: HashMap<u64, Object>,
     pub(crate) timelines: HashMap<u32, crate::timing::Timeline>,
     pub(crate) effects: crate::events::Effects,
@@ -94,6 +95,7 @@ pub(crate) struct Session {
     next: u64,
     pub(crate) log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize) -> bool>,
     pub(crate) log_data: *mut c_void,
+    pub(crate) log_levels: u8,
 }
 impl Plan {
     pub(crate) fn inherits(&self, mut id: u32, base: u32) -> bool {
@@ -225,6 +227,10 @@ unsafe extern "C" fn bindings_open(
         } else {
             Some(unsafe { CStr::from_ptr(worker_url) }.to_str()?)
         };
+        let log_levels = log.map_or(0, |sink| unsafe {
+            u8::from(sink(log_data, 7, ptr::null(), 0))
+                | (u8::from(sink(log_data, 8, ptr::null(), 0)) << 1)
+        });
         let p = load_realm(unsafe { std::slice::from_raw_parts(archive, size) }, target)
             .with_context(|| format!("{} binding plan", target.name()))?;
         let messages = crate::messaging::State::new(worker_id, url, wake, wake_data)
@@ -242,7 +248,9 @@ unsafe extern "C" fn bindings_open(
             strings: p.strings.as_ptr(),
         };
         unsafe { out.write(view) };
+        static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Box::into_raw(Box::new(Session {
+            diagnostic_id: NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             services: crate::service::Services::new(p.dom_rules),
             plan: p,
             objects: HashMap::new(),
@@ -257,6 +265,7 @@ unsafe extern "C" fn bindings_open(
             next: 0,
             log,
             log_data,
+            log_levels,
         })))
     });
     let reason = match result {

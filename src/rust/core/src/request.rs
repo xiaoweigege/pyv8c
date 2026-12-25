@@ -26,6 +26,8 @@ pub type Hook = Arc<dyn Fn(&Request) -> Result<Option<Response>> + Send + Sync>;
 
 struct Work {
     request: Request,
+    dispatch: tracing::Dispatch,
+    span: tracing::Span,
     sender: oneshot::Sender<Result<Option<Response>>>,
 }
 
@@ -35,7 +37,10 @@ pub(crate) struct Hooks(Mutex<Option<mpsc::SyncSender<Work>>>);
 
 impl Hooks {
     pub(crate) fn new(interceptor: Option<Hook>, loader: Option<Hook>) -> Result<Option<Self>> {
-        let chain: Vec<_> = [interceptor, loader].into_iter().flatten().collect();
+        let chain: Vec<_> = [("interceptor", interceptor), ("loader", loader)]
+            .into_iter()
+            .filter_map(|(name, hook)| hook.map(|hook| (name, hook)))
+            .collect();
         if chain.is_empty() {
             return Ok(None);
         }
@@ -49,23 +54,35 @@ impl Hooks {
                 .spawn(move || {
                     loop {
                         let item = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok(Work { request, sender }) = item else {
+                        let Ok(Work { request, sender, dispatch, span }) = item else {
                             break;
                         };
+                        let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                        let _span = span.enter();
                         let mut out = Ok(None);
-                        for hook in &chain {
+                        for (kind, hook) in &chain {
                             if sender.is_closed() {
+                                tracing::debug!(target: "pyv8c.network", kind, "network.hook.cancelled_before_start");
                                 break;
                             }
+                            let started = std::time::Instant::now();
+                            tracing::trace!(target: "pyv8c.network", kind, url = %pyv8c_web::http::diagnostic_url(&request.url), "network.hook.started");
                             out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 hook(&request)
                             }))
                             .unwrap_or_else(|_| Err(anyhow::anyhow!("network callback panicked")));
+                            if out.is_err() {
+                                tracing::debug!(target: "pyv8c.network", kind, elapsed_us = started.elapsed().as_micros() as u64, "network.hook.failed");
+                            } else {
+                                tracing::trace!(target: "pyv8c.network", kind, supplied = matches!(out, Ok(Some(_))), elapsed_us = started.elapsed().as_micros() as u64, "network.hook.finished");
+                            }
                             if !matches!(out, Ok(None)) {
                                 break;
                             }
                         }
-                        let _ = sender.send(out);
+                        if sender.send(out).is_err() {
+                            tracing::debug!(target: "pyv8c.network", "network.hook.late_result_discarded");
+                        }
                     }
                 })?;
         }
@@ -84,7 +101,12 @@ impl Hooks {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .context("profile closed")?
-            .try_send(Work { request, sender })
+            .try_send(Work {
+                request,
+                sender,
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
+                span: tracing::Span::current(),
+            })
             .map_err(|_| anyhow::anyhow!("network callback queue unavailable"))?;
         let Some(result) = reply.await.context("network callback closed")?? else {
             return Ok(None);
@@ -192,6 +214,7 @@ impl Request {
                 (false, true) => "connection failed",
                 (false, false) => "request failed",
             };
+            tracing::debug!(target: "pyv8c.network", phase, "network.request.send_failed");
             anyhow::Error::new(error).context(format!("{} {url}: {phase}", self.method))
         })
     }

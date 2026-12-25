@@ -94,20 +94,28 @@ pub struct Network {
 #[pymethods]
 impl Network {
     #[new]
-    #[pyo3(signature=(env,config,interceptor=None,loader=None))]
+    #[pyo3(signature=(env,config,interceptor=None,loader=None,logs=None))]
     fn new(
         py: Python<'_>,
         env: &crate::Environment,
         config: &Transport,
         interceptor: Option<Py<PyAny>>,
         loader: Option<Py<PyAny>>,
+        logs: Option<&crate::logging::NativeLogs>,
     ) -> PyResult<Self> {
         let env = env.0.clone();
         let config = config.0.clone();
         let interceptor = interceptor.map(hook).transpose()?;
         let loader = loader.map(hook).transpose()?;
+        let dispatch = logs
+            .map(|logs| logs.context().dispatch())
+            .unwrap_or_default();
         let transport = py
-            .detach(move || Session::with_transport(env, config, interceptor, loader))
+            .detach(move || {
+                Session::with_log_dispatch(&dispatch, || {
+                    Session::with_transport(env, config, interceptor, loader)
+                })
+            })
             .map_err(|e| NativeError::new_err(e.to_string()))?;
         let profile = crate::host::ProfileState::new(&transport).map_err(NativeError::new_err)?;
         Ok(Self { transport, profile })
