@@ -43,7 +43,9 @@ def _request_init(options):
         elif name == 'method':
             value = byte_string(value)
         elif name == 'headers':
-            value = Headers(value)
+            # A literal header init keeps its author casing on the wire, while a
+            # Headers object has already normalised its names to lower case.
+            value = Headers(value, _preserve_names=not isinstance(value, Headers))
         values[name] = value
     return values
 
@@ -131,17 +133,18 @@ class Request:
         if isinstance(body, Blob):
             declared = body.get_type()
             if declared:
-                self._headers.fn_set("Content-Type", declared)
+                self._headers._append_with_author_name("Content-Type", declared)
             return
         if isinstance(body, (bytes, bytearray, memoryview)):
             return
         if isinstance(body, URLSearchParams):
-            self._headers.fn_set("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+            self._headers._append_with_author_name(
+                "Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
             return
         if isinstance(body, FormData):
             #: The multipart boundary is chosen when the body is serialized.
             return
-        self._headers.fn_set("Content-Type", "text/plain;charset=UTF-8")
+        self._headers._append_with_author_name("Content-Type", "text/plain;charset=UTF-8")
 
     def get_url(self): return self._url
     def _read_signal(self, options, original):

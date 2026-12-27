@@ -204,14 +204,12 @@ class NavigationController:
         if response is not None:
             from .resources.response import response_resource_facts
             facts = response_resource_facts(response)
-            if self.page.parent_page is not None and self.page.origin != self.page.top_page.origin:
-                from .resources.timing import cross_origin_frame_facts
-                facts = cross_origin_frame_facts(facts)
         self.page.services.realm_services.performance.begin_navigation(
             url, redirects=counted,
             # A chain that reports nothing reports no window either, as Chrome does.
             redirects_span=float(getattr(response, "_redirect_span", 0.0) or 0.0) if counted else 0.0,
             started_at=getattr(response, "_navigation_started", None),
+            connection_reused=getattr(response, "_connection_reused", False),
             facts=facts)
         #: A document's referrer is the URL that asked for it: the parent's for a frame,
         #: and none for a navigation the host started.

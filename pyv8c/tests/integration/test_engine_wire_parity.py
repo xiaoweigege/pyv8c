@@ -1,4 +1,4 @@
-"""The two built-in HTTP engines, measured on the same local wire.
+"""The built-in HTTP engines, measured on the same local wire.
 
 Chrome's absolute header baselines belong to ``test_request_headers_on_the_wire.py``
 and the repros harness.  Here the question is narrower and complementary: does
@@ -14,6 +14,7 @@ addresses in the loopback /8 block and the TLS listener never answers.
 import asyncio
 import json
 import os
+import ssl
 import threading
 import time
 from concurrent.futures import Future
@@ -38,6 +39,7 @@ from pyv8c.network.async_delivery import AsyncTransport
 from pyv8c.network.http_scheduler import HttpScheduler
 from pyv8c.network.models import NetworkRequest, NetworkResponse
 from pyv8c.platform.resources.cache import ResourceCache
+from pyv8c.platform.resources.response import response_resource_facts
 from pyv8c.platform.resources.session import ResourceRequestSession
 from pyv8c.platform.services import _TaskCapability
 from pyv8c.web.fetch.xhr import XMLHttpRequest
@@ -49,7 +51,7 @@ from wire_parity_harness import (
     framework_headers,
 )
 
-ENGINES = ("curl_cffi", "cronet")
+ENGINES = ("curl_cffi", "cronet", "wreq")
 
 #: Framework headers a navigation must put on the wire, regardless of engine.
 NAVIGATION_HEADERS = frozenset({
@@ -64,6 +66,8 @@ def _require(name):
     """Skip just this engine's cases when its optional client is absent."""
     if name == "cronet":
         pytest.importorskip("cycronet", reason="the Cronet transport is optional")
+    elif name == "wreq":
+        pytest.importorskip("wreq", reason="the wreq transport needs the wreq package")
     else:
         pytest.importorskip("curl_cffi", reason="the curl_cffi engine is optional")
 
@@ -136,7 +140,7 @@ async def _page(engine_name, origins, **options):
         await browser.close()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=len(ENGINES))
 def _hello_for(name):
     """One real ClientHello per engine; the frozen result is safe to reuse."""
     _require(name)
@@ -183,8 +187,10 @@ async def test_both_engines_agree_on_framework_headers(origins):
             framework_headers(origins.same.sent("/page")),
             framework_headers(origins.same.sent("/echo")),
         )
-    assert snapshots["curl_cffi"] == snapshots["cronet"], (
-        "the two engines must not change the headers the framework owns")
+    baseline = snapshots["curl_cffi"]
+    for name, snapshot in snapshots.items():
+        assert snapshot == baseline, (
+            f"{name} must not change the headers the framework owns")
 
 
 async def test_the_context_cookie_jar_is_the_only_truth(engine_name, origins):
@@ -226,6 +232,113 @@ async def test_compressed_and_empty_bodies_are_readable(engine_name, origins):
     assert compressed.text == "compressed body", "gzip stays decoded"
     assert empty.status == 204
     assert empty.content == b""
+
+
+async def test_wreq_reports_compressed_encoding_and_wire_sizes(origins):
+    _require("wreq")
+    body = b"compress me " * 500
+    async with _page("wreq", origins) as page:
+        response = await page.net.get("/gzip-large")
+    assert response.body == body
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.download_size == int(response.headers["content-length"])
+    assert response.download_size < len(body)
+    assert response.header_size > 0
+    assert response.response_size == response.download_size + response.header_size
+    facts = response_resource_facts(response)
+    assert facts["contentEncoding"] == "gzip"
+    assert facts["encodedBodySize"] == response.download_size
+    assert facts["decodedBodySize"] == len(body)
+    assert facts["decodedBodySize"] - facts["encodedBodySize"] > 0
+    assert facts["transferSize"] == response.response_size
+    assert facts["nextHopProtocol"] == response.http_version == "http/1.0"
+
+
+def _tls_h1_context(directory):
+    """A self-signed server context with no ALPN: the origin only speaks HTTP/1.1."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1)).sign(key, hashes.SHA256()))
+    cert_path, key_path = directory / "cert.pem", directory / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
+    return context
+
+
+async def test_wreq_uses_chromium_host_and_content_length_headers_on_http1(origins):
+    _require("wreq")
+    async with _page("wreq", origins) as page:
+        await page.net.post("/echo", json={"a": 1})
+    record = origins.same.sent("/echo", "POST")
+    names = [str(name) for name, _ in record.headers]
+    assert names[:3] == ["Host", "Connection", "Content-Length"]
+    assert "host" not in names and "content-length" not in names
+
+
+async def test_wreq_learns_http11_and_switches_later_headers(tmp_path):
+    _require("wreq")
+    context = _tls_h1_context(tmp_path)
+    records = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            records[self.path] = {name.lower(): value
+                                  for name, value in self.headers.items()}
+            body = (b"<!doctype html><body>ok</body>" if self.path == "/page"
+                    else b'{"ok":true}')
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/html" if self.path == "/page" else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        browser = await Browser(
+            stub_logging="off", http_engine="wreq",
+            http_options={"tls_verify": False, "timeout": 10},
+        ).__aenter__()
+        try:
+            page = browser.new_profile().new_page()
+            await page.goto(f"https://127.0.0.1:{server.server_port}/page",
+                            wait_until="load")
+            response = await page.net.get("/echo")
+        finally:
+            await browser.close()
+    finally:
+        server.shutdown()
+        await asyncio.to_thread(thread.join)
+        server.server_close()
+
+    assert "priority" in records["/page"] and "connection" not in records["/page"]
+    assert "connection" in records["/echo"] and "priority" not in records["/echo"]
+    assert response.http_version == "http/1.1"
 
 
 async def test_post_bodies_and_redirect_chains(engine_name, origins, monkeypatch):

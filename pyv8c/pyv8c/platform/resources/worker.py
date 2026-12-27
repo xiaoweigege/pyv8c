@@ -83,7 +83,12 @@ class WorkerResourceCapability:
         options = dict(request or {})
         options.setdefault('initiator_url', self.worker.script_url)
         headers = options.get('headers')
-        options['headers'] = dict(getattr(headers, '_data', headers) or {})
+        network_headers = getattr(headers, 'network_headers', None)
+        if callable(network_headers):
+            headers = network_headers()
+        else:
+            headers = getattr(headers, '_data', headers)
+        options['headers'] = dict(headers or {})
         body = options.get('body')
         binary = _array_buffer_bytes(body)
         options['body'] = (None if is_nullish(body) else binary if binary is not None

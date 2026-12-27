@@ -183,3 +183,17 @@ def test_the_trailing_space_is_not_counted(face):
 
 def test_a_shaped_run_is_reused(face):
     assert shaped("cache me", face) is shaped("cache me", face)
+
+
+def test_spaces_do_not_take_part_in_kerning():
+    """Blink shapes each space apart, so a space never kerns with a neighbour."""
+    record = system_fonts.match_family("Times New Roman")
+    if record is None or system_fonts.file_for(record) is None:
+        pytest.skip("Times New Roman is not installed")
+    face = (system_fonts.file_for(record), record.index)
+    space = shaped(" ", face).width
+    for text in (" W", " T", " A", " V"):
+        assert shaped(text, face).width == pytest.approx(
+            space + shaped(text[1], face).width, abs=1e-9), text
+    # A real cursive pair in the same face still kerns.
+    assert shaped("AV", face).width < shaped("A", face).width + shaped("V", face).width

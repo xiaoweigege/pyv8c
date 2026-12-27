@@ -154,7 +154,7 @@ assert values["viewport.width"] == 1280
 | 选项 | 默认值及含义 |
 | --- | --- |
 | `real_network` | True；是否装配真实网络引擎 |
-| `http_engine` / `ws_engine` | `curl_cffi` / `websockets`；引擎名、实例、工厂或 None。HTTP 可选 `cronet`，WebSocket 只有 `websockets` 一个内建名字 |
+| `http_engine` / `ws_engine` | `curl_cffi` / `websockets`；引擎名、实例、工厂或 None。HTTP 内建还有 `wreq` 与可选 `cronet`，WebSocket 只有 `websockets` 一个内建名字 |
 | `http_options` / `ws_options` | 各引擎配置，创建 Profile 时校验 |
 | `proxy` | None；未设置时直连，Profile 可覆盖 |
 | `geoip` | None；`True` 在第一次 `new_profile()` 用该 Profile 的 HTTP session 查询出口 IP，并覆盖时区、语言、经纬度和 WebRTC IP。之后的 Profile 不再查。IP 字符串在构造时查库、不发请求。没有 HTTP 引擎时报错。失败即报错。调用方显式字段优先 |

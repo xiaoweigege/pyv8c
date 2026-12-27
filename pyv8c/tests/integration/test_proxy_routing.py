@@ -447,6 +447,51 @@ async def test_cronet_carries_its_traffic_through_the_proxy(proxy, origin):
     assert carried and all(url in line for line in carried)
 
 
+async def test_wreq_carries_its_traffic_through_the_proxy(proxy, origin):
+    """wreq is handed the context's proxy at construction, so its loads leave by it."""
+    url, _hits = origin
+    browser = (await Browser(stub_logging="off", http_engine="wreq", proxy=proxy.url).__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        (await page.goto(f"{url}/page", wait_until="load"))
+        assert page.evaluate("document.querySelector('#pixel') !== null")
+    finally:
+        (await browser.close())
+    carried = proxy.carried()
+    assert carried and all(url in line for line in carried)
+
+
+async def test_wreq_credentials_in_the_url_are_sent_to_the_proxy(proxy, origin):
+    url, _hits = origin
+    browser = (await Browser(
+        stub_logging="off", http_engine="wreq", proxy=proxy.authenticated_url).__aenter__())
+    try:
+        (await browser.new_profile().new_page().net.get(f"{url}/data"))
+    finally:
+        (await browser.close())
+    assert proxy.authorizations, proxy.carried()
+    scheme, _, payload = proxy.authorizations[0].partition(" ")
+    assert scheme.lower() == "basic"
+    assert base64.b64decode(payload).decode() == "user:secret"
+
+
+async def test_an_unconfigured_wreq_browser_ignores_the_environment_proxy(
+        proxy, origin, monkeypatch):
+    url, hits = origin
+    monkeypatch.setenv("HTTP_PROXY", proxy.url)
+    monkeypatch.setenv("HTTPS_PROXY", proxy.url)
+    monkeypatch.setenv("ALL_PROXY", proxy.url)
+    monkeypatch.setenv("http_proxy", proxy.url)
+    browser = (await Browser(stub_logging="off", http_engine="wreq").__aenter__())
+    try:
+        response = await browser.new_profile().new_page().net.get(f"{url}/data")
+        assert response.status == 200
+    finally:
+        (await browser.close())
+    assert proxy.carried() == []
+    assert hits == ["/data"]
+
+
 async def test_a_proxy_and_the_engines_own_proxy_option_are_refused_together():
     browser = (await Browser(
         stub_logging="off",

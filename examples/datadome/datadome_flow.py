@@ -10,6 +10,7 @@ Cookie 和同样的浏览器模拟。宿主只在传输层被动记录每次提�
 import argparse
 import asyncio
 import functools
+import random
 import re
 import sys
 import time
@@ -22,11 +23,13 @@ sys.path.insert(0, str(ROOT))
 
 from loguru import logger
 
-from examples.datadome.neimanmarcus import  drag_slider, frame_shows_blocked_page
+from examples.datadome.neimanmarcus import drag_slider, frame_shows_blocked_page, slider_ready
 from pyv8c import pyv8, register_transport
 from pyv8c.async_api import Browser
 from pyv8c.foundation import profile_path
-from pyv8c.network.curl_cffi import CurlCffiTransport
+from pyv8c.network.wreq import WreqTransport
+from wreq import Emulation, Profile
+from wreq.emulation import Platform
 
 # URL = 'https://www.canlii.org/'
 # URL = 'https://www.neimanmarcus.com/'
@@ -89,7 +92,11 @@ def is_homepage(request_url, url):
 
 #: 放行脚本、样式、字体等资源的域：DataDome 自己的静态资源和 captcha 页自带的 Adobe Launch。
 #: ``None``/``True`` 表示正常加载，``False`` 表示以空 200 拦截，与 ``resource_interceptor`` 一致。
-_ALLOWED_HOSTS = ('captcha-delivery.com', 'datadome.co', 'adobedtm.com')
+_ALLOWED_HOSTS = (
+    'captcha-delivery.com',
+    'datadome.co',
+    # 'adobedtm.com'
+)
 
 
 def allow_request(request_url, request, *, url, seen):
@@ -101,11 +108,14 @@ def allow_request(request_url, request, *, url, seen):
     if request.get('method', 'GET').upper() == 'GET' and is_homepage(request_url, url):
         return None
     host = target.hostname or ''
+
+    if target.path.startswith('/common') or target.path.startswith('/captcha/assets'):
+        return False
+
     # 先认 DataDome 自己的域：它的静态资源路径也可能以 /common 或 /captcha/assets 开头。
     if host.endswith(_ALLOWED_HOSTS):
         return None
-    if target.path.startswith('/common') or target.path.startswith('/captcha/assets'):
-        return False
+
     if submission_kind(request.get('method', 'GET'), request_url, request.get('body')):
         return None
     if seen['tags'] is not None:
@@ -129,7 +139,7 @@ def homepage_verdict(status, text):
     return None
 
 
-class Transport(CurlCffiTransport):
+class Transport(WreqTransport):
     """只观察，不改变任何请求：记下每次首页响应和每次挑战提交的结果。"""
 
     def __init__(self, *args, url, seen, **options):
@@ -224,9 +234,10 @@ def _slider_pages(page):
 async def _answer_captcha(page, seen, before, timeout=30.0):
     """把滑块拖到底，直到 captcha 的 ``check`` 提交。"""
     started = checked = time.monotonic()
-    # 滑块一出现就拖，之后没拖成才隔几秒重试。无感脚本提交 5 秒后还没跳转会重新检查一次设备，
-    # 那次检查可能把验证码换成封禁页，所以第一次不能等。
-    attempted = dragged = None
+    # 滑块出现后先等 captcha 脚本挂好指针监听再拖：太早的拖动会被忽略，
+    # 只能等 6 秒后重拖，把 check 推迟到 8 秒左右。控件就绪后再停 1.4~1.8 秒，
+    # 让第一次拖动就落在真实用户的反应时间里。
+    attempted = dragged = ready_at = None
     while len(_answers(seen, 'captcha')) <= before:
         now = time.monotonic()
         if now - started > timeout:
@@ -237,11 +248,20 @@ async def _answer_captcha(page, seen, before, timeout=30.0):
             if any(frame_shows_blocked_page(frame) for frame in _slider_pages(page)):
                 raise RuntimeError('captcha 页面没有给出验证码，直接是封禁状态：'
                                    '出口 IP 或会话被 DataDome 拒绝，换出口后再试')
+        frames = _slider_pages(page)
+        if ready_at is None:
+            if any(slider_ready(frame) for frame in frames):
+                ready_at = now + random.uniform(1.4, 1.8)
+            await page.sleep(.1)
+            continue
+        if now < ready_at:
+            await page.sleep(.1)
+            continue
         # 拖完迟迟没有提交就再拖一次：没拖成的滑块弹回原位，拖成的停在右端，
         # 行程不足 20 像素，drag_slider 自己会跳过它。
         if attempted is None or now - attempted > (6 if dragged else .5):
             attempted = now
-            for frame in _slider_pages(page):
+            for frame in frames:
                 if await drag_slider(frame):
                     dragged = True
                     break
@@ -261,10 +281,20 @@ async def run(*, url=URL, proxy=DEFAULT_PROXY, timeout=90, max_rounds=5):
     async with asyncio.timeout(timeout), Browser(
             environment=profile_path("darwin"),
             webgl_backend='angle',
+            gpu_enabled=True,
             geoip=True,
             proxy=proxy, cache=False, resource_interceptor=intercept,
             http_engine='datadome-flow',
-            http_options={'impersonate': 'chrome152_macos', 'timeout': 20, 'verify': False},
+            http_options={
+                'emulation': Emulation(
+                    profile=Profile.Chrome154,
+                    platform=Platform.MacOS,
+                    http2=True,
+                    headers=False,
+                ),
+                'timeout': 20,
+                'tls_verify': False,
+            },
     ) as browser:
         profile = await browser.new_profile_async()
         page = profile.new_page()

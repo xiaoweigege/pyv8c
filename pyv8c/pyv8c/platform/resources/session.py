@@ -81,7 +81,7 @@ class ResourceRequestSession:
             browser_initiated=bool(options.get('browser_initiated')),
             user_activated=bool(options.get('user_activated')),
             content_type=options.get('content_type'),
-            http_version=2 if urlsplit(url).scheme == 'https' else 1,
+            http_version=self.profile.http_version_for(url),
             extra=extra, accepted_hints=accepted, third_party=third_party,
             credentials=options.get('credentials'),
         )}
@@ -90,7 +90,8 @@ class ResourceRequestSession:
         options = dict(options or {})
         remaining = request_clock(options.get('timeout'))
         headers = options.get('headers')
-        headers = getattr(headers, '_data', headers)
+        network_headers = getattr(headers, 'network_headers', None)
+        headers = network_headers() if callable(network_headers) else getattr(headers, '_data', headers)
         options['headers'] = {str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}
         initiator = str(options.get('initiator_url') or initiator_url or self.base_url)
         # referrer_url changes only the Referer. initiator_url would also replace the
@@ -188,6 +189,7 @@ class ResourceRequestSession:
             raise LoadFailure(f'this engine follows redirects by itself, so redirect: {redirect!r} cannot be honoured')
 
         hops = 0
+        reused = False
         redirect_crossed = False
         started = redirected_at = perf_counter()
         while True:
@@ -223,6 +225,7 @@ class ResourceRequestSession:
             else:
                 request = dict(load.prepared)
             active()
+            reused = self.profile.has_origin_connection(target)
             if loader:
                 value = yield HostWork(partial(loader, target, request))
                 response = loader_response(value, target, allow_stream=self.owner_streams)
@@ -269,7 +272,10 @@ class ResourceRequestSession:
                 response.redirect_span = (redirected_at - started) * 1000
             if mode == 'no-cors':
                 response = self._response_policy(response, load, response.redirect_crossed)
+            response._connection_reused = reused
             self.profile.remember_client_hints(response.url or target, response.headers)
+            self.profile.remember_http_version(response.url or target,
+                                               getattr(response, 'http_version', ''))
             if key is not None and isinstance(response.body, (str, bytes)):
                 yield HostWork(partial(cache.put, key, {
                     'body': response.body, 'status': response.status, 'statusText': response.status_text,

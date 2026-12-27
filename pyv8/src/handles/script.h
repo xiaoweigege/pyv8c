@@ -28,10 +28,11 @@ class DeadlineScope;
 PyObject* script_from_source(PyTypeObject* type, context_c* context,
                              PyObject* source, PyObject* filename,
                              DeadlineScope* inherited_budget = nullptr,
-                             PyObject* compile_cache = nullptr, bool opaque = false);
+                             PyObject* compile_cache = nullptr, bool opaque = false,
+                             int line_offset = 0);
 void script_dealloc(script_c *self);
 
 // cache_used reports whether a supplied code cache was accepted.
 v8::MaybeLocal<v8::UnboundScript> script_compile(v8::Local<v8::Context> context, PyObject *source, PyObject *filename,
                                                   PyObject* compile_cache = nullptr, bool* cache_used = nullptr,
-                                                  bool opaque = false);
+                                                  bool opaque = false, int line_offset = 0);

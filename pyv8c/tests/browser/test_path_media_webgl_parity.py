@@ -321,3 +321,109 @@ async def test_unmasked_renderer_query_matches_chrome_cost():
     assert sample["renderer"]
     assert 8 <= sample["slow"] < 100
     assert sample["fast"] > sample["slow"] * 10
+
+
+async def test_arc_close_path_continuation_matches_blink_evenodd_paths():
+    result = await evaluate("""(() => {
+      const fnv = data => {
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < data.length; i++) {
+          h ^= data[i]; h = Math.imul(h, 16777619) >>> 0;
+        }
+        return h.toString(16);
+      };
+      const draw = fn => {
+        const c = document.createElement('canvas');
+        c.width = 131; c.height = 115;
+        const o = c.getContext('2d', {willReadFrequently: true});
+        fn(o);
+        const d = o.getImageData(0, 0, 131, 115).data;
+        let alpha = 0;
+        for (let i = 3; i < d.length; i += 4) alpha += d[i];
+        return {hash: fnv(d), alpha};
+      };
+      return {
+        firstNoSpecial: draw(o => {
+          o.fillStyle = '#EE3'; o.beginPath(); o.moveTo(10, 10);
+          o.arc(70, 90, 45, 0, 2 * Math.PI, true); o.closePath(); o.fill();
+        }),
+        oneThenRing: draw(o => {
+          o.globalCompositeOperation = 'multiply';
+          o.fillStyle = '#EE3'; o.beginPath(); o.arc(70, 90, 45, 0, 2 * Math.PI, true);
+          o.closePath(); o.fill();
+          o.fillStyle = '#EA3'; o.arc(65, 65, 65, 0, 2 * Math.PI, true);
+          o.arc(65, 65, 30, 0, 2 * Math.PI, true); o.fill('evenodd');
+        }),
+        oneThenRingBegin: draw(o => {
+          o.globalCompositeOperation = 'multiply';
+          o.fillStyle = '#EE3'; o.beginPath(); o.arc(70, 90, 45, 0, 2 * Math.PI, true);
+          o.closePath(); o.fill();
+          o.fillStyle = '#EA3'; o.beginPath(); o.arc(65, 65, 65, 0, 2 * Math.PI, true);
+          o.arc(65, 65, 30, 0, 2 * Math.PI, true); o.fill('evenodd');
+        }),
+        oneThenRingMoveStart: draw(o => {
+          o.globalCompositeOperation = 'multiply';
+          o.fillStyle = '#EE3'; o.beginPath(); o.arc(70, 90, 45, 0, 2 * Math.PI, true);
+          o.closePath(); o.fill();
+          o.fillStyle = '#EA3'; o.moveTo(130, 65);
+          o.arc(65, 65, 65, 0, 2 * Math.PI, true);
+          o.arc(65, 65, 30, 0, 2 * Math.PI, true); o.fill('evenodd');
+        }),
+        oneNoSpecialThenRing: draw(o => {
+          o.globalCompositeOperation = 'multiply';
+          o.fillStyle = '#EE3'; o.beginPath(); o.moveTo(10, 10);
+          o.arc(70, 90, 45, 0, 2 * Math.PI, true); o.closePath(); o.fill();
+          o.fillStyle = '#EA3'; o.arc(65, 65, 65, 0, 2 * Math.PI, true);
+          o.arc(65, 65, 30, 0, 2 * Math.PI, true); o.fill('evenodd');
+        }),
+      };
+    })()""")
+    assert result == {
+        "firstNoSpecial": {"hash": "4125b1f3", "alpha": 1350969},
+        "oneThenRing": {"hash": "6e3ae7ae", "alpha": 2979970},
+        "oneThenRingBegin": {"hash": "2c3c620e", "alpha": 3044204},
+        "oneThenRingMoveStart": {"hash": "bf28a6b0", "alpha": 3041521},
+        "oneNoSpecialThenRing": {"hash": "3d2e2135", "alpha": 2990181},
+    }
+
+
+async def test_worker_multiply_evenodd_path_keeps_earlier_closed_arcs():
+    result = await evaluate("""(() => {
+      const fnv = data => {
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < data.length; i++) {
+          h ^= data[i]; h = Math.imul(h, 16777619) >>> 0;
+        }
+        return h.toString(16);
+      };
+      const draw = (composite, reset) => {
+        const c = document.createElement('canvas');
+        c.width = 131; c.height = 115;
+        const o = c.getContext('2d', {willReadFrequently: true});
+        if (composite === 'multiply') o.globalCompositeOperation = 'multiply';
+        for (const [color, x, y] of [['#E3E', 55, 55], ['#3EE', 95, 55], ['#EE3', 70, 90]]) {
+          o.fillStyle = color; o.beginPath();
+          o.arc(x, y, 45, 0, 2 * Math.PI, true);
+          o.closePath(); o.fill();
+        }
+        if (reset) o.beginPath();
+        o.fillStyle = '#EA3';
+        o.arc(65, 65, 65, 0, 2 * Math.PI, true);
+        o.arc(65, 65, 30, 0, 2 * Math.PI, true);
+        o.fill('evenodd');
+        const d = o.getImageData(0, 0, 131, 115).data;
+        let alpha = 0;
+        for (let i = 3; i < d.length; i += 4) alpha += d[i];
+        return {hash: fnv(d), alpha};
+      };
+      return {
+        normal: draw('normal', false),
+        multiply: draw('multiply', false),
+        beginPath: draw('multiply', true),
+      };
+    })()""")
+    assert result["normal"] == {"hash": "b8dc5c9c", "alpha": 3261522}
+    # Chrome CPU differs only on four circle-tangent antialias pixels; the
+    # closed-arc contour geometry itself must match (and differ from reset).
+    assert result["multiply"] == {"hash": "8cbfa34b", "alpha": 3261588}
+    assert result["multiply"] != result["beginPath"]

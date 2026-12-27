@@ -104,7 +104,8 @@ def test_approach_points_stay_short_and_land_on_the_handle(example, seed):
     points = example._approach_points(400.0, 300.0, 220.0,
                                       random.Random(seed), 1280.0, 720.0)
 
-    assert 32 <= len(points) <= 48
+    assert 60 <= len(points) <= 84
+    assert len(points) >= 50
     assert abs(points[-1][0] - 400.0) <= 2.0
     assert abs(points[-1][1] - 300.0) <= 2.0
     assert all(0.0 <= x <= 1280.0 and 0.0 <= y <= 720.0 for x, y in points)

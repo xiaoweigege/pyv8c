@@ -68,7 +68,7 @@ await page.close() includes its host HTTP, loader callbacks, frames and Workers.
 Profile closure then disposes shared network sessions. Browser closure finally
 joins the internal Runtime and shared loader pool. Closure is idempotent;
 cancelling an observer does not cancel cleanup. Failures retain ownership and
-allow retry; both built-in HTTP engines attempt a real interrupt by cancelling
+allow retry; the built-in HTTP engines attempt a real interrupt by cancelling
 the request coroutine (a stalled connect, a header wait and a body-less call are
 covered too), but an exhausted in-flight network wait budget
 raises `HostStateError`, keeps the count and leaves the Page owned for another

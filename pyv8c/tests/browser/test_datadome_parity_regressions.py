@@ -282,6 +282,33 @@ def test_datadome_resources_are_allowed_before_path_filtering():
     assert allowed("https://www.norauto.fr/?dd_referrer=https%3A%2F%2Fexample.test") is None
 
 
+async def test_a_learned_http1_origin_drops_h2_only_headers():
+    from pyv8c import NetworkResponse
+
+    seen = []
+
+    def loader(url, request):
+        seen.append(dict(request.get("headers", {})))
+        return NetworkResponse(str(url), 200, "OK", {"content-type": "text/html"},
+                               "<html><body>captcha</body></html>", http_version="http/1.1")
+
+    browser = await Browser(real_network=False, stub_logging="off",
+                            resource_loader=loader).__aenter__()
+    try:
+        page = browser.new_profile().new_page()
+        await page.goto("https://geo.captcha-delivery.com/captcha/")
+        await page.goto("https://geo.captcha-delivery.com/captcha/check")
+        first, second = seen[-2:]
+        # Before the first answer only the scheme can guide the guess.
+        assert first.get("Priority") == "u=0, i"
+        assert "Connection" not in first
+        # Once the origin answers over HTTP/1.1 the next request is written for it.
+        assert "Priority" not in second
+        assert second.get("Connection") == "keep-alive"
+    finally:
+        await browser.close()
+
+
 async def test_reload_and_script_navigation_send_chrome_fetch_metadata():
     from urllib.parse import urlsplit
 
@@ -338,3 +365,54 @@ async def test_reload_and_script_navigation_send_chrome_fetch_metadata():
         assert "cache-control" not in headers
     finally:
         await browser.close()
+
+
+async def test_leading_css_comment_does_not_discard_following_rule(page):
+    await page.set_content("""<!doctype html><html><head><style>
+    /* General font handling */
+    *, *::before, *::after
+    {
+        font-family : Roboto, Verdana, Arial;
+        font-weight : 400;
+        color       : #000000;
+    }
+    </style></head><body><input id="range" type="range"></body></html>""",
+                           wait_until="commit")
+    out = json.loads(page.evaluate("""JSON.stringify((() => {
+      const style = getComputedStyle(document.getElementById('range'));
+      return { color: style.color, background: style.backgroundColor };
+    })())"""))
+    assert out == {'color': 'rgb(0, 0, 0)', 'background': 'rgb(255, 255, 255)'}
+
+
+async def test_form_control_default_backgrounds_match_chrome(page):
+    await page.set_content("<!doctype html><html><body></body></html>", wait_until="commit")
+    out = json.loads(page.evaluate("""JSON.stringify((() => {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'position:fixed;left:-10000px;top:0';
+      document.documentElement.appendChild(wrap);
+      const read = (tag, type) => {
+        const el = document.createElement(tag);
+        if (type) el.type = type;
+        wrap.appendChild(el);
+        const value = getComputedStyle(el).backgroundColor;
+        el.remove();
+        return value;
+      };
+      const result = {
+        text: read('input', 'text'), range: read('input', 'range'),
+        date: read('input', 'date'), number: read('input', 'number'),
+        file: read('input', 'file'), checkbox: read('input', 'checkbox'),
+        button: read('input', 'button'), select: read('select'),
+        textarea: read('textarea'), control: read('button'),
+      };
+      wrap.remove();
+      return result;
+    })())"""))
+    assert out == {
+        'text': 'rgb(255, 255, 255)', 'range': 'rgb(255, 255, 255)',
+        'date': 'rgb(255, 255, 255)', 'number': 'rgb(255, 255, 255)',
+        'file': 'rgba(0, 0, 0, 0)', 'checkbox': 'rgba(0, 0, 0, 0)',
+        'button': 'rgb(239, 239, 239)', 'select': 'rgb(255, 255, 255)',
+        'textarea': 'rgb(255, 255, 255)', 'control': 'rgb(239, 239, 239)',
+    }

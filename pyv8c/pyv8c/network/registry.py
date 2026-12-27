@@ -225,6 +225,12 @@ def _curl_cffi(*, options=None):
     return CurlCffiTransport(options=options)
 
 
+def _wreq(*, options=None):
+    from .wreq import WreqTransport
+
+    return WreqTransport(options=options)
+
+
 def _websockets(*, options=None):
     from .websockets import WebSocketsTransport
 
@@ -243,6 +249,12 @@ def _curl_cffi_keys():
     return CurlCffiTransport.accepted_option_keys()
 
 
+def _wreq_keys():
+    from .wreq import WreqTransport
+
+    return WreqTransport.accepted_option_keys()
+
+
 def _websockets_keys():
     from .websockets import WebSocketsTransport
 
@@ -250,6 +262,7 @@ def _websockets_keys():
 
 
 register_transport("curl_cffi", _curl_cffi, option_keys=_curl_cffi_keys, proxy=True)
+register_transport("wreq", _wreq, option_keys=_wreq_keys, proxy=True)
 # cycronet names its proxy option ``proxies``.
 register_transport("cronet", _cronet, option_keys=_cronet_keys, proxy=True)
 register_ws_transport("websockets", _websockets, option_keys=_websockets_keys, proxy=True)

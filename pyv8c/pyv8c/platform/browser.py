@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pyv8c import pyv8  # patch target for native V8Context instrumentation
 
@@ -281,6 +282,8 @@ class Profile:
         self.preflight_cache = PreflightCache()
         self._client_hints_lock = threading.Lock()
         self._accept_ch_hints = {}
+        self._protocol_lock = threading.Lock()
+        self._origin_http_versions = {}
         token = _engine_token if _engine_token is not None else object()
         self.network_backend = assemble_backend(browser, proxy=self.proxy)
         if self.network_backend is not None:
@@ -362,6 +365,48 @@ class Profile:
         hints = frozenset(name.strip().lower() for name in str(entry).split(',') if name.strip())
         with self._client_hints_lock:
             self._accept_ch_hints[origin] = hints
+
+    def http_version_for(self, url):
+        """The protocol a new request to *url* is written for.
+
+        Chromium writes HTTP/2+ headers (no ``Connection``, with ``Priority``) only once a
+        connection to the origin negotiates one.  The negotiated protocol is learned from
+        earlier responses to that origin; before the first answer the URL scheme is the
+        only hint available.
+        """
+        origin = origin_string(url)
+        if origin != 'null':
+            with self._protocol_lock:
+                known = self._origin_http_versions.get(origin)
+            if known is not None:
+                return known
+        return 2 if urlsplit(str(url)).scheme.lower() == 'https' else 1
+
+    def has_origin_connection(self, url):
+        """Whether this profile has already connected to *url*'s origin.
+
+        Any response that pinned a protocol used a connection, so a later navigation
+        to the same origin reuses it instead of opening a new one.
+        """
+        origin = origin_string(url)
+        if origin == 'null':
+            return False
+        with self._protocol_lock:
+            return origin in self._origin_http_versions
+
+    def remember_http_version(self, url, protocol):
+        protocol = str(protocol or '').lower()
+        if protocol.startswith(('h2', 'h3')):
+            version = 2
+        elif protocol.startswith('http/1'):
+            version = 1
+        else:
+            return
+        origin = origin_string(url)
+        if origin == 'null':
+            return
+        with self._protocol_lock:
+            self._origin_http_versions[origin] = version
 
     def new_page(self,
                  *,
@@ -556,7 +601,7 @@ class Browser:
                  threaded_loaders: bool = False,
                  threaded_pages: bool = False,
                  frame_rate: float = 60.0,
-                 http_engine: Literal["cronet", "curl_cffi"] | HttpEngineName | HttpTransport | Callable | None = "curl_cffi",
+                 http_engine: Literal["cronet", "curl_cffi", "wreq"] | HttpEngineName | HttpTransport | Callable | None = "curl_cffi",
                  http_options: dict | None = None,
                  ws_engine: Literal["websockets"] | WebSocketEngineName | WebSocketTransport | Callable | None = "websockets",
                  ws_options: dict | None = None,
@@ -615,7 +660,8 @@ class Browser:
             60. Iframes share their page tree's clock; workers drive their own.
         :param http_engine: the HTTP engine -- a registered name (built with
             ``http_options``), a ready object with ``submit_request``, or a factory
-            called once per profile; ``None`` leaves the role empty.  Further
+            called once per profile; ``None`` leaves the role empty.  Built-in
+            names are ``curl_cffi`` (the default), ``cronet`` and ``wreq``; further
             engines can be added with
             :func:`~pyv8c.network.registry.register_transport`.
         :param http_options: options handed to the HTTP engine; a key it does not

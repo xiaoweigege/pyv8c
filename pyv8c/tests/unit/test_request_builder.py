@@ -73,6 +73,12 @@ def test_finalising_copies_the_headers_and_options_it_was_given():
     assert request.options == {"verify": False}
 
 
+def test_a_generated_cookie_sits_before_priority():
+    request = finalize_request(url=URL, credentials="include", jar=_jar(),
+                               headers={"sec-ch-ua": "x", "Priority": "u=0, i"})
+    assert list(request.headers) == ["sec-ch-ua", "Cookie", "Priority"]
+
+
 def test_an_engine_cannot_recompute_an_already_finalised_cookie():
     """Preparing the first hop preserves the header chosen by the caller."""
     jar = _jar()

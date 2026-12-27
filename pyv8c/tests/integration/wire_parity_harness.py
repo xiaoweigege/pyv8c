@@ -184,6 +184,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         content_type="text/plain; charset=utf-8",
                         extra_headers=[("Content-Encoding", "gzip")])
             return
+        if path == "/gzip-large":
+            self._reply(gzip.compress(b"compress me " * 500),
+                        content_type="text/plain; charset=utf-8",
+                        extra_headers=[("Content-Encoding", "gzip")])
+            return
         if path == "/nocontent":
             self._reply(b"", status=204)
             return

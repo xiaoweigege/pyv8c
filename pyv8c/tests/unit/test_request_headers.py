@@ -223,13 +223,19 @@ def test_storage_access_header_only_rides_cross_site_requests_with_credentials()
     cross_site_script = headers(destination="script", url="https://cdn.example.com/a.js",
                                 current_url="https://norauto.fr/")
     assert cross_site_script["Sec-Fetch-Site"] == "cross-site"
-    assert cross_site_script["Sec-Fetch-Storage-Access"] == "active"
-    # A same-origin fetch inside a third-party frame carries no storage-access hint.
+    assert cross_site_script["Sec-Fetch-Storage-Access"] == "none"
+    # A same-origin fetch inside a third-party frame carries no storage-access hint,
+    # even when its credentials mode is include (the captcha check request).
     same_origin_fetch = headers(destination="empty", mode="cors",
                                 url="https://geo.captcha-delivery.com/captcha/check",
                                 current_url="https://geo.captcha-delivery.com/captcha/",
                                 third_party=True)
     assert "Sec-Fetch-Storage-Access" not in same_origin_fetch
+    same_origin_with_credentials = headers(
+        destination="empty", mode="cors", credentials="include",
+        url="https://geo.captcha-delivery.com/captcha/check",
+        current_url="https://geo.captcha-delivery.com/captcha/", third_party=True)
+    assert "Sec-Fetch-Storage-Access" not in same_origin_with_credentials
     # Default fetch credentials are same-origin, so a cross-site fetch omits it too.
     cross_site_fetch = headers(destination="empty", mode="cors",
                                url="https://cdn.example.com/data",
@@ -238,7 +244,18 @@ def test_storage_access_header_only_rides_cross_site_requests_with_credentials()
     with_credentials = headers(destination="empty", mode="cors", credentials="include",
                                url="https://cdn.example.com/data",
                                current_url="https://norauto.fr/")
-    assert with_credentials["Sec-Fetch-Storage-Access"] == "active"
+    assert with_credentials["Sec-Fetch-Storage-Access"] == "none"
+
+
+def test_a_reload_keeps_chrome_header_slots_and_hint_order():
+    sent = headers(destination="document", browser_initiated=True, http_version=2,
+                   extra={"Cache-Control": "max-age=0"},
+                   accepted_hints=("sec-ch-device-memory", "sec-ch-ua-arch",
+                                   "sec-ch-ua-form-factors"))
+    names = order_of(sent)
+    assert names[0] == "Cache-Control"
+    assert names.index("sec-ch-device-memory") < names.index("sec-ch-ua")
+    assert names.index("sec-ch-ua") < names.index("sec-ch-ua-mobile") < names.index("sec-ch-ua-arch")
 
 
 def test_accepted_client_hints_include_device_memory_and_form_factors():

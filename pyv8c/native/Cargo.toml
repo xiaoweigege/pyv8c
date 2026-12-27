@@ -21,7 +21,7 @@ unicode-segmentation = "=1.13.3"
 skia-safe = { version = "=0.156.0", features = ["ganesh", "svg", "textlayout", "vulkan", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-skia-safe = { version = "=0.156.0", features = ["svg", "textlayout", "webp"] }
+skia-safe = { version = "=0.156.0", features = ["ganesh", "metal", "svg", "textlayout", "webp"] }
 
 [build-dependencies]
 cc = "1"

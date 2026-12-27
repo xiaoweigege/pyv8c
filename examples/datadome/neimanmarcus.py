@@ -75,7 +75,9 @@ def _approach_points(sx, sy, travel, rnd, width, height):
     cy1 = ay + (sy - ay) * rnd.uniform(0.25, 0.55) + rnd.uniform(-25.0, 25.0)
     cx2 = sx - (sx - ax) * rnd.uniform(0.08, 0.22) + rnd.uniform(-12.0, 12.0)
     cy2 = sy + rnd.uniform(-28.0, 28.0)
-    steps = rnd.randint(32, 48)
+    # DataDome splits the pre-drag coords into segments of 50: below that the
+    # pointer-move model gets fewer speed segments than a real approach.
+    steps = rnd.randint(60, 84)
     exponent = rnd.uniform(1.6, 2.3)
     points = []
     for index in range(1, steps + 1):
@@ -157,10 +159,10 @@ async def _scheduled_move(mouse, points, rnd, low, high, *, coalesced_ratio=1.0)
         previous = (x, y)
 
 
-async def drag_slider(frame):
-    """Drag the DataDome slider to its target; skip when absent or travel is under 20 px."""
+def _slider_geometry(frame):
+    """The slider's live geometry, or ``None`` while the widget is not ready."""
     if getattr(frame, 'closed', False):
-        return False
+        return None
     try:
         geometry = frame.evaluate("""(() => {
             const query = (selector) => Document.prototype.querySelector.call(document, selector);
@@ -178,7 +180,18 @@ async def drag_slider(frame):
                     to.x + to.width / 2, to.y + to.height / 2, innerWidth, innerHeight];
         })()""")
     except Exception:  # noqa: BLE001 - the frame may navigate while being polled
-        return False
+        return None
+    return geometry or None
+
+
+def slider_ready(frame):
+    """Whether the captcha's slider is laid out and hit-testable yet."""
+    return _slider_geometry(frame) is not None
+
+
+async def drag_slider(frame):
+    """Drag the DataDome slider to its target; skip when absent or travel is under 20 px."""
+    geometry = _slider_geometry(frame)
     if not geometry:
         return False
     start_x, start_y, end_x, end_y, width, height = geometry

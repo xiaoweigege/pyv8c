@@ -17,6 +17,12 @@ from .colors import (canvas_color, canvas_color_float, convert_rgba_space, numbe
                      parse_color, serialize_color)
 from .contexts import enum_error
 from .float_surface import Float16Surface
+
+
+def _raster_surface(width, height, settings):
+    """Chrome's 2D canvas is GPU-backed unless willReadFrequently opts into CPU."""
+    return RasterCanvas(width, height,
+                        gpu=not bool(settings.get("willReadFrequently", False)))
 from .gradient import CanvasGradient
 from .text import TextMetrics
 from ..path import Path as _CanvasPath
@@ -55,6 +61,28 @@ _SYSTEM_FONTS = {
     "small-caption": '12px "Microsoft YaHei UI"',
     "status-bar": '12px "Microsoft YaHei UI"',
 }
+
+def _quote_family_name(name):
+    return '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _serialize_families(families, *, chrome=False):
+    """Serialize parsed `(name, quoted)` families for storage or the `ctx.font` getter."""
+    parts = []
+    for name, quoted in families:
+        named = name.lower() in _GENERIC_FAMILIES
+        plain = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name) is not None
+        if chrome:
+            if named and not quoted:
+                parts.append(name)
+            elif plain and not (named and quoted):
+                parts.append(name)
+            else:
+                parts.append(_quote_family_name(name))
+        else:
+            parts.append(_quote_family_name(name) if quoted else name)
+    return ", ".join(parts)
+
 
 
 _COMPOSITE_OPERATIONS = frozenset((
@@ -186,7 +214,7 @@ class CanvasRenderingContext2D:
             if self._color_type() == "float16":
                 self._surface = Float16Surface(width, height)
             else:
-                self._surface = RasterCanvas(width, height)
+                self._surface = _raster_surface(width, height, self._creation)
         else:
             self._surface = None
 
@@ -239,6 +267,7 @@ class CanvasRenderingContext2D:
     def set_strokeStyle(self, v): self._stroke = v if isinstance(v, CanvasGradient) else str(v)
     def get_font(self):
         """Chrome's serialization: ``14px "Arial"`` reads back as ``14px Arial``."""
+        from ...dom.font_measurement import parse_family_list
         style = self._font_style()
         parts = []
         if style["font-style"] != "normal":
@@ -248,15 +277,8 @@ class CanvasRenderingContext2D:
         # Chrome keeps the full-precision size for shaping and prints six significant digits.
         size = float(str(style["font-size"])[:-2])
         parts.append(f"{size:.6g}px")
-        families = []
-        for name in str(style["font-family"]).split(","):
-            name = name.strip()
-            if not name:
-                continue
-            named = name.lower() in _GENERIC_FAMILIES
-            plain = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name) is not None
-            families.append(name if named or plain else '"%s"' % name)
-        parts.append(", ".join(families) or "sans-serif")
+        families = _serialize_families(parse_family_list(style["font-family"]), chrome=True)
+        parts.append(families or "sans-serif")
         return " ".join(parts)
     def set_font(self, v):
         """CSS's font shorthand: system keywords resolve, unparseable values are ignored."""
@@ -327,15 +349,17 @@ class CanvasRenderingContext2D:
         size = float(match.group(1)) if match else 10.0
         if match and (match.group(2) or "").lower() == "pt":
             size *= 96 / 72
+        from ...dom.font_measurement import parse_family_list
         words = [word.lower() for word in (text[:match.start()] if match else "").split()]
         names = text[match.end():] if match else ""
-        families = [name.strip().strip('"\'') for name in names.split(",")]
+        families = parse_family_list(names)
         # Chrome serializes the weight it was given: ``900`` stays ``900``, ``bold`` is 700.
         numeric = next((int(word) for word in words
                         if word.isdigit() and 1 <= int(word) <= 1000), None)
         return {
             "font-size": f"{size:.17g}px",
-            "font-family": ", ".join([name for name in families if name] or ["sans-serif"]),
+            "font-family": (_serialize_families(families)
+                            if families else "sans-serif"),
             "font-weight": (str(numeric) if numeric is not None
                             else ("700" if "bold" in words or "bolder" in words else "400")),
             "font-style": "italic" if ("italic" in words or "oblique" in words) else "normal",
@@ -465,39 +489,84 @@ class CanvasRenderingContext2D:
     def fn_clearRect(self, x=0, y=0, w=0, h=0, *_):
         self._draw_rectangle(x, y, w, h, "transparent", "clear")
 
-    def _draw_text(self, text, x, y, style, stroke=None):
+    def _draw_text(self, text, x, y, style, stroke=None, max_width=MISSING):
         if self._surface is None:
             return
         text, x, y = str(text), float(x), float(y)
+        if max_width is MISSING or max_width is pyv8.Undefined:
+            limit = None
+        else:
+            limit = float(number(max_width))
+            if not math.isfinite(limit) or limit <= 0.0:
+                return
         if not text or not math.isfinite(x) or not math.isfinite(y):
             return
         from ...dom import font_measurement
         from ....foundation.environment import environment_of
         font_style = self._font_style()
         environment = environment_of(getattr(self._canvas, "_services", None))
-        run, record = font_measurement._shaped(text, font_style, environment)
-        size = font_measurement._font_size(font_style)
+        size = font_measurement._canvas_font_size(font_style)
+        run, record = font_measurement._shaped(text, font_style, environment, size=size)
         path = font_measurement._face_path(record) if record is not None else None
         index = getattr(record, "index", 0)
         shaped = None
         if run is not None and run.faces:
+            from ....foundation import text as text_engine
             pen, positions = 0.0, []
             for advance, (offset_x, offset_y) in zip(run.advances, run.offsets):
                 positions.append((pen + offset_x, -offset_y))
                 pen += advance
             spans = run.face_spans or ((0, len(run.glyphs), run.faces[0]),)
-            shaped = (pen, [(face, run.glyphs[start:end], positions[start:end])
-                            for start, end, face in spans])
+            draw_runs = []
+            for start, end, face in spans:
+                span_glyphs = run.glyphs[start:end]
+                span_positions = positions[start:end]
+                if not text_engine.bitmap_face(face[0], face[1]):
+                    draw_runs.append((face, list(span_glyphs), list(span_positions), size))
+                    continue
+                for glyph, (pos_x, pos_y) in zip(span_glyphs, span_positions):
+                    glyph_size = size
+                    if glyph:
+                        rect = text_engine.bitmap_glyph_rect(face[0], face[1], size, glyph)
+                        if rect is not None:
+                            origin_x, origin_y, width, _height = rect
+                            effective = math.floor(width + 0.5)
+                            if effective > 0:
+                                glyph_size = float(effective)
+                            pos_x += math.floor(origin_x + 0.5)
+                            pos_y -= math.floor(origin_y + 0.5)
+                    if (draw_runs and draw_runs[-1][0] == face
+                            and draw_runs[-1][3] == glyph_size):
+                        draw_runs[-1][1].append(glyph)
+                        draw_runs[-1][2].append((pos_x, pos_y))
+                    else:
+                        draw_runs.append((face, [glyph], [(pos_x, pos_y)], glyph_size))
+            shaped = (pen, draw_runs)
+        transform = self._transform
+        if limit is not None and run is not None:
+            total = sum(_glyph_advance_raw(advance) for advance in run.advances)
+            width = _float32(_float32(max(total, 0)) / 65536.0)
+            if width > limit:
+                scale = limit / width
+                scaled_x = x / scale
+                if (not math.isfinite(scale) or scale <= 0.0
+                        or not math.isfinite(scaled_x)):
+                    return
+                # Blink scales the canvas around the origin, then compensates the
+                # text position so the alignment anchor stays fixed.
+                x = scaled_x
+                transform = _multiply_2d(transform, (scale, 0.0, 0.0, 1.0, 0.0, 0.0))
         rgba, gradient = self._brush(style)
-        self._surface.draw_text(text, (x, y), self._transform, (str(path or ""), index, size),
+        self._surface.draw_text(text, (x, y), transform, (str(path or ""), index, size),
                                 tuple(self._text_anchor()), rgba, gradient, self._composite,
                                 stroke, shaped, self._shadow_state(), self._global_alpha)
 
-    def fn_fillText(self, text='', x=0, y=0, *_):
-        self._draw_text(text, x, y, self._fill)
+    def fn_fillText(self, text='', x=0, y=0, max_width=MISSING, *_extra):
+        self._draw_text(text, x, y, self._fill, max_width=max_width)
 
-    def fn_strokeText(self, text='', x=0, y=0, *_):
-        self._draw_text(text, x, y, self._stroke, self._stroke_state())
+    def fn_strokeText(self, text='', x=0, y=0, max_width=MISSING, *_extra):
+        self._draw_text(text, x, y, self._stroke, self._stroke_state(),
+                        max_width=max_width)
 
     def fn_rect(self, x=MISSING, y=MISSING, width=MISSING, height=MISSING, *_extra):
         x, y, width, height = self._path_numbers('rect', (x, y, width, height))
@@ -836,7 +905,8 @@ class CanvasRenderingContext2D:
         from ...dom import font_measurement
         from ....foundation import text as text_engine
         boxes = {}
-        found = font_measurement._font_metrics(style, environment)
+        size = font_measurement._canvas_font_size(style)
+        found = font_measurement._font_metrics(style, environment, size=size)
         if found is not None:
             boxes["font_ascent"] = found.ascent
             boxes["font_descent"] = found.descent
@@ -844,10 +914,9 @@ class CanvasRenderingContext2D:
             boxes["ideographic"] = (found.ideographic_baseline
                                     if found.ideographic_baseline is not None
                                     else -found.descent)
-        run, _record = font_measurement._shaped(text, style, environment)
+        run, _record = font_measurement._shaped(text, style, environment, size=size)
         if run is None or not text:
             return boxes
-        size = font_measurement._font_size(style)
         faces = getattr(run, "faces", ())
         spans = getattr(run, "face_spans", ())
         glyphs = getattr(run, "glyphs", ())
@@ -918,14 +987,15 @@ class CanvasRenderingContext2D:
         from ...dom import font_measurement
         from ....foundation.environment import environment_of
         environment = environment_of(getattr(self._canvas, "_services", None))
-        run, _ = font_measurement._shaped(text, style, environment)
+        size = font_measurement._canvas_font_size(style)
+        run, _ = font_measurement._shaped(text, style, environment, size=size)
         if run is not None:
             advance = 0
             for value in run.advances:
                 advance += _glyph_advance_raw(value)
             width = _float32(_float32(max(advance, 0)) / 65536.0)
         else:
-            width = _float32(font_measurement.text_width(text, style, environment))
+            width = _float32(font_measurement.text_width(text, style, environment, size=size))
         return TextMetrics(width, **self._text_boxes(text, style, environment))
     def fn_save(self, *_):
         self._stack.append((self._fill, self._stroke, self._font, self._baseline,

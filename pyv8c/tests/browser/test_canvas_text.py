@@ -97,6 +97,40 @@ async def test_canvas_default_font_uses_chrome_fractional_advance_precision():
         (await browser.close())
 
 
+async def test_canvas_truncates_a_fractional_font_size_to_hundredths():
+    """Chrome's canvas quantizes the computed size to 1/100 px before shaping."""
+    if not any(record.family == 'Noto Sans SC' and record.path for record in system_fonts.records()):
+        pytest.skip('Noto Sans SC is not installed')
+    browser = (await Browser(
+        real_network=False, stub_logging='off',
+        environment=BrowserEnvironment.from_file(PROFILE),
+    ).__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        assert page.evaluate('''(() => {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          const measure = size => {
+            ctx.font = size + 'px "Noto Sans SC"';
+            return ctx.measureText('mmmmmmmmmm').width;
+          };
+          const draw = size => {
+            canvas.width = 400; canvas.height = 80;
+            ctx.font = size + 'px "Noto Sans SC"';
+            ctx.fillText('mmmmmmmmmm', 0, 40);
+            return canvas.toDataURL();
+          };
+          return {
+            same: measure(22.127) === measure(22.12),
+            other: measure(22.16) !== measure(22.12),
+            draw: draw(22.127) === draw(22.12),
+            drawOther: draw(22.16) !== draw(22.12),
+          };
+        })()''') == {"same": True, "other": True, "draw": True, "drawOther": True}
+    finally:
+        (await browser.close())
+
+
 async def test_a_point_size_is_read_as_pixels_at_96_dpi():
     """``12pt`` is 16px, which is the conversion the layout uses as well."""
     assert (await _measure(font='12pt "Arial"')) == pytest.approx(
@@ -271,3 +305,259 @@ def test_font_subfamily_matches_weight_slant_and_normal_stretch(styles, weight, 
     selected = font_measurement._face_in(table, 'Example', weight, slant)
     assert selected.style == expected
     assert font_measurement._face_in(tuple(reversed(table)), 'Example', weight, slant) == selected
+
+
+def _installed_family(family):
+    record = system_fonts.match_family(family)
+    return record is not None and system_fonts.file_for(record) is not None
+
+
+async def _canvas_eval(script):
+    import json
+
+    browser = (await Browser(environment=profile_path("darwin"),
+                             cache=False, stub_logging="off",
+                             real_network=False).__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        (await page.set_content("<body></body>", url="http://canvas.test/",
+                                wait_until="commit"))
+        return json.loads(page.evaluate(script))
+    finally:
+        (await browser.close())
+
+
+async def test_fill_and_stroke_text_honour_max_width_like_chrome():
+    if not (_installed_family("PingFang SC") and _installed_family("Arial")):
+        pytest.skip("the darwin default fallback face is not installed")
+    out = await _canvas_eval(r"""
+(() => {
+  const fnv = data => {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < data.length; i++) {
+      h ^= data[i]; h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  };
+  const stats = (align, fill, stroke, mode, mw) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 300; canvas.height = 300;
+    const ctx = canvas.getContext('2d', {willReadFrequently: true});
+    ctx.textAlign = align;
+    ctx.font = '200px aafakefontaa';
+    if (fill === 'gradient') {
+      const g = ctx.createRadialGradient(0, 269, 76, 149, 80, 275);
+      g.addColorStop(0, '#66991A'); g.addColorStop(1, '#9900B3');
+      ctx.fillStyle = g;
+    } else {
+      ctx.fillStyle = fill;
+    }
+    ctx.shadowBlur = 17; ctx.shadowColor = '#FFB399';
+    if (stroke) { ctx.lineWidth = 3; ctx.strokeStyle = '#123456'; }
+    const draw = d => {
+      if (stroke) {
+        if (mode === 'omitted') ctx.strokeText('IuZu', 150, 158);
+        else ctx.strokeText('IuZu', 150, 158, d);
+      } else {
+        if (mode === 'omitted') ctx.fillText('IuZu', 150, 158);
+        else ctx.fillText('IuZu', 150, 158, d);
+      }
+    };
+    if (mode === 'omitted') draw();
+    else draw(mw);
+    const data = ctx.getImageData(0, 0, 300, 300).data;
+    let alpha = 0, minX = 300, minY = 300, maxX = -1, maxY = -1;
+    for (let y = 0; y < 300; y++) for (let x = 0; x < 300; x++) {
+      const i = (y * 300 + x) * 4, a = data[i + 3];
+      if (a) {
+        alpha += a;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      }
+    }
+    return {hash: fnv(data), alpha, bbox: [minX, minY, maxX, maxY]};
+  };
+  const out = {
+    omitted: stats('left', '#123456', false, 'omitted'),
+    undefined: stats('left', '#123456', false, 'value', undefined),
+    zero: stats('left', '#123456', false, 'value', 0),
+    negative: stats('left', '#123456', false, 'value', -1),
+    nan: stats('left', '#123456', false, 'value', NaN),
+    infinity: stats('left', '#123456', false, 'value', Infinity),
+    left: stats('left', '#123456', false, 'value', 91),
+    center: stats('center', '#123456', false, 'value', 91),
+    right: stats('right', '#123456', false, 'value', 91),
+    leftGradient: stats('left', 'gradient', false, 'value', 91),
+    centerGradient: stats('center', 'gradient', false, 'value', 91),
+    rightGradient: stats('right', 'gradient', false, 'value', 91),
+    stroke: stats('left', '#123456', true, 'value', 91),
+  };
+  return JSON.stringify(out);
+})()
+""")
+    assert out["undefined"] == out["omitted"]
+    assert out["omitted"] == {
+        "hash": "74097dc7", "alpha": 2322139, "bbox": [144, 0, 299, 180]}
+    empty = {"hash": "2ba02c5", "alpha": 0, "bbox": [300, 300, -1, -1]}
+    for key in ("zero", "negative", "nan", "infinity"):
+        assert out[key] == empty, key
+    assert out["left"] == {
+        "hash": "fb8272c1", "alpha": 1734581, "bbox": [132, 0, 258, 179]}
+    assert out["center"] == {
+        "hash": "496231b6", "alpha": 1734483, "bbox": [87, 0, 213, 179]}
+    assert out["right"] == {
+        "hash": "efb1e81", "alpha": 1734581, "bbox": [41, 0, 167, 179]}
+    assert out["leftGradient"] == {
+        "hash": "3bdef349", "alpha": 1756225, "bbox": [132, 0, 258, 179]}
+    assert out["centerGradient"] == {
+        "hash": "d3e6a269", "alpha": 1755771, "bbox": [87, 0, 213, 179]}
+    assert out["rightGradient"] == {
+        "hash": "1b4a84a9", "alpha": 1756225, "bbox": [41, 0, 167, 179]}
+    assert out["stroke"] == {
+        "hash": "9a94ea1f", "alpha": 589528, "bbox": [134, 0, 257, 180]}
+
+
+async def test_quoted_generic_family_stays_a_literal_family():
+    if not all(_installed_family(name) for name in
+               ("PingFang SC", "Songti SC", "Menlo", "Times New Roman")):
+        pytest.skip("the darwin family set is not installed")
+    out = await _canvas_eval(r"""
+(() => {
+  const ctx = document.createElement('canvas').getContext('2d');
+  const fonts = [
+    '16px serif', '16px "serif"',
+    '16px monospace', '16px "monospace"',
+    '16px sans-serif', '16px "sans-serif"',
+    '16px "Times New Roman"', '16px Times New Roman',
+  ];
+  const read = [], widths = {};
+  for (const font of fonts) {
+    ctx.font = font;
+    read.push(ctx.font);
+    widths[font] = ctx.measureText('mmmmmmmmmmlli WAVE ava').width;
+  }
+  return JSON.stringify({read, widths});
+})()
+""")
+    assert out["read"] == [
+        "16px serif", '16px "serif"',
+        "16px monospace", '16px "monospace"',
+        "16px sans-serif", '16px "sans-serif"',
+        '16px "Times New Roman"', '16px "Times New Roman"',
+    ]
+    widths = out["widths"]
+    assert widths['16px "serif"'] == widths["16px sans-serif"]
+    assert widths['16px "monospace"'] == widths["16px sans-serif"]
+    assert widths["16px serif"] != widths['16px "serif"']
+    assert widths["16px monospace"] != widths['16px "monospace"']
+    assert widths['16px "Times New Roman"'] == widths["16px Times New Roman"]
+
+
+async def test_canvas_measure_text_does_not_kern_across_spaces():
+    if not _installed_family("Times New Roman"):
+        pytest.skip("Times New Roman is not installed")
+    out = await _canvas_eval(r"""
+(() => {
+  const ctx = document.createElement('canvas').getContext('2d');
+  ctx.font = '16px "Times New Roman"';
+  const width = text => ctx.measureText(text).width;
+  return JSON.stringify({
+    space: width(' '), W: width('W'), T: width('T'), A: width('A'), V: width('V'),
+    spacedW: width(' W'), trailingT: width('T '), spacedA: width('A '),
+    av: width('AV'),
+  });
+})()
+""")
+    assert out["spacedW"] == pytest.approx(out["space"] + out["W"], abs=1e-6)
+    assert out["trailingT"] == pytest.approx(out["T"] + out["space"], abs=1e-6)
+    assert out["spacedA"] == pytest.approx(out["A"] + out["space"], abs=1e-6)
+    assert out["av"] < out["A"] + out["V"]
+
+
+async def test_color_emoji_uses_coretext_glyph_rect_size_and_baseline():
+    if not (_installed_family("Apple Color Emoji") and
+            _installed_family("PingFang SC")):
+        pytest.skip("Apple Color Emoji is not installed")
+    out = await _canvas_eval(r"""
+(() => {
+  const fnv = data => {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < data.length; i++) {
+      h ^= data[i]; h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  };
+  const result = {};
+  for (const size of [12, 16, 20, 26, 32, 64]) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 120; canvas.height = 120;
+    const ctx = canvas.getContext('2d', {willReadFrequently: true});
+    ctx.font = size + 'px sans-serif';
+    ctx.fillText('😃', 20, 80);
+    const data = ctx.getImageData(0, 0, 120, 120).data;
+    let alpha = 0, minX = 120, minY = 120, maxX = -1, maxY = -1;
+    for (let y = 0; y < 120; y++) for (let x = 0; x < 120; x++) {
+      const i = (y * 120 + x) * 4, a = data[i + 3];
+      if (a) {
+        alpha += a;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      }
+    }
+    result[size] = {hash: fnv(data), alpha, bbox: [minX, minY, maxX, maxY]};
+  }
+  return JSON.stringify(result);
+})()
+""")
+    assert out == {
+        "12": {"hash": "b5cce13b", "alpha": 35991, "bbox": [20, 68, 34, 82]},
+        "16": {"hash": "b8d494c3", "alpha": 66360, "bbox": [20, 64, 39, 83]},
+        "20": {"hash": "9083234b", "alpha": 79022, "bbox": [20, 61, 41, 82]},
+        "26": {"hash": "a34992e6", "alpha": 112076, "bbox": [21, 58, 44, 82]},
+        "32": {"hash": "debcc0b7", "alpha": 169771, "bbox": [20, 52, 51, 83]},
+        "64": {"hash": "8558134f", "alpha": 678893, "bbox": [20, 24, 83, 87]},
+    }
+
+
+async def test_worker_canvas_text_fingerprint_uses_gpu_unless_will_read_frequently():
+    if not all(_installed_family(name) for name in
+               ("Apple Color Emoji", "Times New Roman", "Arial", "PingFang SC")):
+        pytest.skip("the darwin text faces are not installed")
+    out = await _canvas_eval(r"""
+(() => {
+  const fnv = data => {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < data.length; i++) {
+      h ^= data[i]; h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  };
+  const run = (makeCanvas, wrf) => {
+    const canvas = makeCanvas();
+    canvas.width = 380; canvas.height = 55;
+    const ctx = canvas.getContext('2d', wrf ? {willReadFrequently: true} : undefined);
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#F0A'; ctx.fillRect(49, 1, 73, 25);
+    const text = 'Quartz glyph job vexd cwm finks' + String.fromCharCode(55357, 56898);
+    ctx.fillStyle = '#3A1';
+    ctx.font = '13pt "Times New Roman"';
+    ctx.fillText(text, 5, 17);
+    ctx.fillStyle = 'rgba(49, 40, 223, 0.33)';
+    ctx.font = '17pt Arial';
+    ctx.fillText(text, 7, 25);
+    return fnv(ctx.getImageData(0, 0, 380, 55).data);
+  };
+  return JSON.stringify({
+    html_gpu: run(() => document.createElement('canvas'), false),
+    offscreen_gpu: run(() => new OffscreenCanvas(1, 1), false),
+    html_cpu: run(() => document.createElement('canvas'), true),
+    offscreen_cpu: run(() => new OffscreenCanvas(1, 1), true),
+  });
+})()
+""")
+    # Default canvases render on the Metal GPU surface; willReadFrequently keeps
+    # the CPU raster path that matches Chrome's CPU canvas exactly.
+    assert out["html_gpu"] == "ba5fc201"
+    assert out["offscreen_gpu"] == "ba5fc201"
+    assert out["html_cpu"] == "f1852b48"
+    assert out["offscreen_cpu"] == "f1852b48"

@@ -109,7 +109,16 @@ def with_cookie_header(request, jar):
         value = "; ".join(explicit + kept)
     if not value:
         return request
-    headers["Cookie"] = value
+    if any(str(name).lower() == "priority" for name in headers):
+        # Chromium's HTTP/2 header list puts Cookie before Priority.
+        ordered = {}
+        for name, item in headers.items():
+            if str(name).lower() == "priority" and "Cookie" not in ordered:
+                ordered["Cookie"] = value
+            ordered[name] = item
+        headers = ordered
+    else:
+        headers["Cookie"] = value
     return replace(request, headers=headers, generated_cookie=True)
 
 

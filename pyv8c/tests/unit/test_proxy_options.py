@@ -162,6 +162,8 @@ async def test_engines_declare_whether_they_can_be_sent_through_a_proxy():
     assert accepts_proxy("websockets", "ws") is True
     assert accepts_proxy("cronet", "http") is True
     assert accepts_proxy("cronet", "ws") is False
+    assert accepts_proxy("wreq", "http") is True
+    assert accepts_proxy("wreq", "ws") is False
     assert accepts_proxy("not-registered", "http") is False
     assert accepts_proxy("curl_cffi", "ws") is False
 

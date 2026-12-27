@@ -319,8 +319,22 @@ _RAW_END = {tag: re.compile(r"</\s*" + re.escape(tag) + r"\s*>", re.I)
 
 
 def _iter_tokens(source):
-    """Yield tokens with start-tag attributes decoded once, without suffix copies."""
+    """Yield tokens with start-tag attributes decoded once, without suffix copies.
+
+    Each token carries a third value: its 1-based source line. For a start tag
+    that is the line its content begins on, which is where an inline script's
+    V8 line numbering starts.
+    """
     pos, size, raw = 0, len(source), None
+    line, line_pos = 1, 0
+
+    def line_at(end):
+        nonlocal line, line_pos
+        if end > line_pos:
+            line += source.count("\n", line_pos, end)
+            line_pos = end
+        return line
+
     # Use HTMLParser's tolerant attribute tokenizer. A quote
     # inside an attribute name or an unquoted value does not open a quoted
     # value; toggling on every quote can swallow subsequent scripts and tags.
@@ -330,35 +344,35 @@ def _iter_tokens(source):
         if raw:
             match = _RAW_END[raw].search(source, pos)
             if not match:
-                yield ("data", source[pos:]); return
+                yield ("data", source[pos:], line_at(pos)); return
             end = match.start()
-            if end > pos: yield ("data", source[pos:end])
-            yield ("end", raw); pos = match.end(); raw = None; continue
+            if end > pos: yield ("data", source[pos:end], line_at(pos))
+            yield ("end", raw, line_at(end)); pos = match.end(); raw = None; continue
         if source.startswith("<!--", pos):
             end = source.find("-->", pos + 4)
-            if end < 0: yield ("comment", source[pos + 4:]); return
-            yield ("comment", source[pos + 4:end]); pos = end + 3; continue
+            if end < 0: yield ("comment", source[pos + 4:], line_at(pos)); return
+            yield ("comment", source[pos + 4:end], line_at(pos)); pos = end + 3; continue
         if source[pos] != "<":
             end = source.find("<", pos)
             end = size if end < 0 else end
-            yield ("data", source[pos:end]); pos = end; continue
+            yield ("data", source[pos:end], line_at(pos)); pos = end; continue
         if _DOCTYPE_START.match(source, pos):
             end = source.find(">", pos + 2)
-            if end < 0: yield ("data", source[pos:]); return
-            yield ("decl", source[pos + 2:end]); pos = end + 1; continue
+            if end < 0: yield ("data", source[pos:], line_at(pos)); return
+            yield ("decl", source[pos + 2:end], line_at(pos)); pos = end + 1; continue
         close = _END_TAG.match(source, pos)
         if close:
-            yield ("end", close.group(1)); pos = close.end(); continue
+            yield ("end", close.group(1), line_at(pos)); pos = close.end(); continue
         opening = _START_TAG.match(source, pos)
         if not opening:
-            yield ("data", "<"); pos += 1; continue
+            yield ("data", "<", line_at(pos)); pos += 1; continue
         tag_tokenizer.tag = None
         tag_tokenizer.attrs = []
         end = tag_tokenizer.parse_starttag(pos)
-        if end < 0: yield ("data", source[pos:]); return
+        if end < 0: yield ("data", source[pos:], line_at(pos)); return
         closed = source[end - 2:end] == '/>'
         tag = opening.group(1).lower()
-        yield ("start", (tag_tokenizer.tag, tag_tokenizer.attrs, closed)); pos = end
+        yield ("start", (tag_tokenizer.tag, tag_tokenizer.attrs, closed), line_at(end)); pos = end
         if tag in _TreeBuilderMixin.raw_text_tags and not closed: raw = tag
 
 
@@ -377,7 +391,9 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         #: A parse outside a browsing context (``DOMParser``) runs no script and
         #: fetches nothing, which is how Chrome reads one.
         self.active = active
-        self.tokens = list(_iter_tokens(str(source)))
+        items = list(_iter_tokens(str(source)))
+        self.tokens = [(kind, value) for kind, value, _line in items]
+        self.token_lines = [line for _kind, _value, line in items]
         self.index, self.stack, self.done = 0, [root], False
         #: A document parse builds html/head/body as it reads; a fragment parse has no modes.
         self.building = getattr(root, "nodeType", None) == 9
@@ -488,7 +504,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
             self.body = self._make(self.html, "body")
         self.mode = "in-body"
 
-    def _start(self, token):
+    def _start(self, token, line=None):
         tag, attrs, closed = token
         if not tag: return
         if self._ignores_table_tag(tag):
@@ -496,6 +512,9 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         self._pop_auto_closing(tag)
         self._table_wrappers(tag)
         node = self._create_element(tag, attrs)
+        if tag == "script":
+            # Chrome reports inline script stack lines against the document.
+            node._script_line_offset = max(0, int(line or 1) - 1)
         if self.active:
             if (tag == 'meta' and self.building and self.mode == 'in-head' and
                     str(node.attributes.get('http-equiv', '')).lower() == 'content-security-policy'):
@@ -527,7 +546,9 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         text = str(markup)
         if not text or self.done:
             return False
-        self.tokens[self.index:self.index] = list(_iter_tokens(text))
+        items = list(_iter_tokens(text))
+        self.tokens[self.index:self.index] = [(kind, value) for kind, value, _line in items]
+        self.token_lines[self.index:self.index] = [line for _kind, _value, line in items]
         return True
 
     def run(self):
@@ -541,11 +562,12 @@ class IncrementalDOMParser(_TreeBuilderMixin):
                 if self.services.document_services.parser_is_blocked(): return False
                 continue
             kind, value = self.tokens[self.index]
+            line = self.token_lines[self.index]
             self.tokens[self.index] = None
             self.index += 1
             if self.building:
                 self._enter()
-            if kind == "start": self._start(value)
+            if kind == "start": self._start(value, line)
             elif kind == "end": self._end(value)
             elif kind == "data":
                 if self._is_raw_text_container(self.current):
@@ -563,6 +585,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
             self._open_body()
         self.done = True
         self.tokens.clear()
+        self.token_lines.clear()
         self.index = 0
         return True
 

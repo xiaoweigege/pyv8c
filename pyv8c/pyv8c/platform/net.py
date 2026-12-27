@@ -62,7 +62,7 @@ class PageNet:
             url=target,
             current_url=self._page.window.location.href,
             referrer_policy=self._page.navigation.referrer_policy,
-            http_version=2 if urlsplit(str(target)).scheme == "https" else 1,
+            http_version=self._page.profile.http_version_for(target),
         )
 
     def _resolved_url(self, url, params):

@@ -245,7 +245,7 @@ class XMLHttpRequest(XMLHttpRequestEventTarget):
         if not is_header_value(value):
             raise dom_exception(
                 "SyntaxError", f"{_SET_REQUEST_HEADER}'{value}' is not a valid HTTP header field value.")
-        self._request_headers.fn_append(key, value)
+        self._request_headers._append_with_author_name(key, value)
 
     def fn_getResponseHeader(self, name=MISSING, *_extra):
         if name is MISSING:

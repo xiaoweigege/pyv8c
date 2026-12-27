@@ -156,7 +156,7 @@ The current time control estimates internal field dimensions using a 24-hour clo
 | Option | Default value and meaning |
 | --- | --- |
 | `real_network` | True; whether to install the real network engine |
-| `http_engine` / `ws_engine` | `curl_cffi` / `websockets`; engine name, instance, factory, or None. `cronet` is the other HTTP name; `websockets` is the only built-in WebSocket name |
+| `http_engine` / `ws_engine` | `curl_cffi` / `websockets`; engine name, instance, factory, or None. Built-in HTTP names are `curl_cffi`, `wreq` and optional `cronet`; `websockets` is the only built-in WebSocket name |
 | `http_options` / `ws_options` | Per-engine configuration, validated when a Profile is created |
 | `proxy` | None; direct connection when unset, overridable by Profile |
 | `geoip` | None; `True` looks up the exit IP on the first `await browser.new_profile_async()` through that profile's HTTP session, and overlays time zone, languages, coordinates and the WebRTC IP. Later profiles do not look it up. An IP string is resolved at construction and sends no request. No HTTP engine raises. Failure raises. Caller keys win |

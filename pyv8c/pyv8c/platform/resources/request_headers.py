@@ -52,6 +52,7 @@ _HINT_TAIL = (
 _NAVIGATION_ORDER = (
     "Connection",
     "Cache-Control",
+    "sec-ch-device-memory",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
     "sec-ch-ua-full-version",
@@ -62,7 +63,6 @@ _NAVIGATION_ORDER = (
     "sec-ch-ua-bitness",
     "sec-ch-ua-wow64",
     "sec-ch-ua-full-version-list",
-    "sec-ch-device-memory",
     "sec-ch-ua-form-factors",
     "Upgrade-Insecure-Requests",
     "Content-Type",
@@ -326,11 +326,12 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
             priority = "u=1, i"
         elif destination == "image":
             priority = "i"
-    # Chrome sends Sec-Fetch-Storage-Access only for cross-origin requests whose
-    # credentials mode includes cookies, and only when the request is cross-site
-    # or made inside a third-party (cross-site) frame.
+    # Chrome sends ``Sec-Fetch-Storage-Access: none`` for cross-site requests in a
+    # third-party context whose credentials mode includes cookies.  The value is
+    # ``active`` only after the Storage Access API grants access, which pyv8c does
+    # not yet implement.
     cross_origin = bool(origin_string(url)) and origin_string(url) != origin
-    storage_access = ("active" if cross_origin and (third_party or site == "cross-site")
+    storage_access = ("none" if cross_origin and (third_party or site == "cross-site")
                       and includes_credentials(destination, resolved_mode, credentials) else "")
     values = {
         "Accept": ACCEPT_BY_DESTINATION.get(destination, DEFAULT_ACCEPT),
@@ -364,12 +365,20 @@ def browser_headers(environment, *, destination="empty", mode=None, method="GET"
     else:
         family = "media" if media else "resource"
     order = {"navigation": _NAVIGATION_ORDER, "media": _MEDIA_ORDER}.get(family, _RESOURCE_ORDER)
+    slots = {name.lower() for name in order}
+    extra_at = {name.lower(): name for name in extra if name.lower() in slots}
     ordered: dict[str, str] = {}
     for name in order:
-        if values.get(name):
+        picked = extra_at.get(name.lower())
+        if picked is not None:
+            if extra[picked]:
+                ordered[picked] = extra[picked]
+        elif values.get(name):
             ordered[name] = values[name]
         if name == _SPLICE_AFTER[family]:
-            ordered.update(extra)
+            for extra_name, extra_value in extra.items():
+                if extra_name.lower() not in slots and extra_value:
+                    ordered[extra_name] = extra_value
     for name, value in list(extra.items()) + list(values.items()):
         if name not in ordered and value:
             ordered[name] = value

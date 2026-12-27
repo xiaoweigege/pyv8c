@@ -119,3 +119,48 @@ async def test_a_new_url_replaces_the_load_in_flight():
     assert [name for name in asked if name.endswith(".png")] == ["first.png", "second.png"], asked
     assert events == ["load"], events
     assert complete is True, complete
+
+
+async def test_preload_none_media_loads_only_when_chrome_would():
+    """A preload hint of none defers media loading; only load() or a hint that loads fetches."""
+    asked = []
+    browser = (await Browser(resource_loader=load_into(asked), stub_logging="off").__aenter__())
+    try:
+        page = browser.new_profile().new_page()
+        (await page.set_content(
+            "<body><audio preload=\"none\" src=\"markup-none.mp3\"></audio>"
+            "<audio src=\"markup-default.mp3\"></audio><script>"
+            " window.__preload = [];"
+            " const note = (name) => __preload.push([name, document.getElementById(name).preload,"
+            "   document.getElementById(name).getAttribute('preload')]);"
+            " const make = (name, setup) => {"
+            "   const a = document.createElement('audio'); a.id = name; setup(a);"
+            "   document.body.appendChild(a); return a; };"
+            " make('before', a => { a.preload = 'none'; a.src = '/before.mp3'; });"
+            " make('after', a => { a.src = '/after.mp3'; a.preload = 'none'; });"
+            " make('later', a => { a.src = '/later.mp3'; a.preload = 'none';" 
+            "   setTimeout(() => { a.preload = 'metadata'; }, 20); });"
+            " make('explicit', a => { a.src = '/load.mp3'; a.preload = 'none'; a.load(); });"
+            " make('metadata', a => { a.src = '/metadata.mp3'; a.preload = 'metadata'; });"
+            " make('default', a => { a.src = '/default.mp3'; });"
+            " for (const name of ['before', 'after', 'later', 'explicit', 'metadata', 'default'])"
+            "   note(name);"
+            "</script></body>", url=PAGE, wait_until="commit"))
+        (await page.run_until_idle(timeout=2))
+        preload = json.loads(page.evaluate("JSON.stringify(__preload)"))
+        await asyncio.sleep(0.05)
+        (await page.run_until_idle(timeout=2))
+        later_preload = page.evaluate("document.getElementById('later').preload")
+    finally:
+        (await browser.close())
+    assert set(name for name in asked if name.endswith(".mp3")) == {
+        "markup-default.mp3", "load.mp3", "metadata.mp3", "default.mp3"}, asked
+    assert preload == [
+        ["before", "none", "none"],
+        ["after", "none", "none"],
+        ["later", "none", "none"],
+        ["explicit", "none", "none"],
+        ["metadata", "metadata", "metadata"],
+        ["default", "metadata", None],
+    ], preload
+    assert later_preload == "metadata", later_preload

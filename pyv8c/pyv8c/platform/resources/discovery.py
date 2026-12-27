@@ -13,6 +13,7 @@ class NodeSnapshot:
     script_src: str
     async_script: bool
     sandbox_tokens: frozenset | None
+    preload: str = ""
 
     @classmethod
     def capture(cls, node, sandbox_tokens):
@@ -20,7 +21,14 @@ class NodeSnapshot:
         tag = getattr(node, "localName", "")
         src = node.get_src() if tag == "script" and hasattr(node, "get_src") else attributes.get("src", "")
         asynchronous = bool(node.get_async()) if tag == "script" and hasattr(node, "get_async") else "async" in attributes
-        return cls(tag, attributes, src, asynchronous, sandbox_tokens)
+        preload = ""
+        if tag in ("audio", "video"):
+            preload = str(attributes.get("preload", ""))
+        elif tag == "source":
+            parent = getattr(node, "parentNode", None)
+            if getattr(parent, "localName", "") in ("audio", "video"):
+                preload = str(getattr(parent, "attributes", {}).get("preload", ""))
+        return cls(tag, attributes, src, asynchronous, sandbox_tokens, preload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,8 +39,10 @@ class ResourceSpec:
     async_script: bool = False
 
 
-def discover(snapshot):
+def discover(snapshot, *, force=False):
     tag, attrs = snapshot.tag, snapshot.attributes
+    if not force and tag in ("audio", "video", "source") and snapshot.preload.strip().lower() == "none":
+        return None
     if tag == "script":
         if snapshot.sandbox_tokens is not None and "allow-scripts" not in snapshot.sandbox_tokens:
             return None

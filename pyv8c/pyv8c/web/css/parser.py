@@ -538,6 +538,45 @@ def _color_declaration(name, value):
     return value
 
 
+def strip_comments(text):
+    """Remove CSS comments outside strings, leaving a space where one stood."""
+    out, index, length = [], 0, len(text)
+    quote = None
+    escaped = False
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if escaped:
+            escaped = False
+            out.append(char)
+        elif char == '\\':
+            escaped = True
+            out.append(char)
+        elif char in ('"', "'"):
+            quote = char
+            out.append(char)
+        elif text.startswith('/*', index):
+            end = text.find('*/', index + 2)
+            out.append(' ')
+            if end < 0:
+                break
+            index = end + 2
+            continue
+        else:
+            out.append(char)
+        index += 1
+    return ''.join(out)
+
+
 def parse_declarations(raw):
     """Parse ``a: b; c: d !important`` into a declaration list.
 
@@ -545,7 +584,7 @@ def parse_declarations(raw):
     of its last; this is the single parser for ``cssText`` and the cascade reader.
     """
     declarations, positions = [], {}
-    raw, start = str(raw), 0
+    raw, start = strip_comments(str(raw)), 0
     for end in (*_top_level_delimiters(raw, ';'), len(raw)):
         chunk, start = raw[start:end], end + 1
         if ":" not in chunk:

@@ -1,4 +1,4 @@
-"""The cancellable delivery path shared by both built-in HTTP engines."""
+"""The cancellable delivery path shared by the built-in HTTP engines."""
 import asyncio
 import threading
 import time

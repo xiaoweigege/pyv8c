@@ -75,7 +75,7 @@ Page 关闭仍会派发卸载事件，但这些回调不能启动新的同步资
 关闭阶段耗时记录在带 `close_timing` 字段的日志中；超过 250 ms 的阶段记为警告。
 Page 关闭等待自己的加载回调、宿主 HTTP 和 Worker，不等待兄弟 Page 的工作。
 Profile 关闭先等待其全部 Page，再释放共享网络会话；Browser 最后等待内部
-Runtime 和共享加载池。两个内建 HTTP 引擎（`curl_cffi` 与 `cronet`）的宿主与
+Runtime 和共享加载池。内建 HTTP 引擎（`curl_cffi`、`wreq` 与 `cronet`）的宿主与
 资源请求都通过取消专用事件循环上的整个请求协程来尝试真实中断，连接阶段、
 等待响应头与零数据体同样可停止；自定义 HTTP 引擎须执行请求截止时间，同步加载回调须自行控制耗时。
 传输层通过 `RequestHandle.cancel()` 请求中断。传输完成清理并结算 Future 后，调度器才释放在途计数。

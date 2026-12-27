@@ -162,6 +162,8 @@ def web_response(raw, services):
     response._redirect_crossed = raw.redirect_crossed
     response._redirect_hops = raw.redirect_hops
     response._redirect_span = raw.redirect_span
+    if hasattr(raw, "_connection_reused"):
+        response._connection_reused = raw._connection_reused
     response._local_extension = isinstance(raw, LocalExtensionResponse)
     for field in ("download_size", "header_size", "response_size", "http_version"):
         if hasattr(raw, field):

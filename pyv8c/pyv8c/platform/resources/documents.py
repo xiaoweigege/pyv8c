@@ -74,17 +74,24 @@ class DocumentResourceController:
             self.tracker.take(token)
             self._cancel(item)
 
-    def restart_element_resource(self, node):
+    def restart_element_resource(self, node, *, force=False):
         """A load-bearing write replaced the URL: drop the load in flight, then discover."""
         self.cancel_node(node)
         node._resource_started = False
-        self.discover_element_resource(node)
+        if not force and getattr(node, "localName", "") in ("audio", "video"):
+            # Chromium's media load algorithm runs in its own task, so a preload hint
+            # written right after src is already in place when resource selection runs.
+            page = self.page
+            if not page.closed:
+                page.tasks.post(lambda: self.discover_element_resource(node))
+            return
+        self.discover_element_resource(node, force=force)
 
-    def discover_element_resource(self, node):
+    def discover_element_resource(self, node, *, force=False):
         page = self.page
         if page.closed or getattr(node, "_resource_started", False):
             return
-        spec = discover(NodeSnapshot.capture(node, page.services.sandbox_tokens))
+        spec = discover(NodeSnapshot.capture(node, page.services.sandbox_tokens), force=force)
         if spec is None:
             return
         node._resource_started = True

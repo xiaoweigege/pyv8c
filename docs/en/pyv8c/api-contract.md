@@ -110,7 +110,7 @@ cannot start synchronous resource loads. Close phase timings carry the
 Page close waits for its own load callbacks, host HTTP, and
 Workers, but not for sibling Pages. Profile close waits for all its Pages, then
 releases the shared network session; Browser waits last for the internal
-Runtime and shared loading pool. Both built-in HTTP engines (`curl_cffi` and
+Runtime and shared loading pool. The built-in HTTP engines (`curl_cffi`, `wreq` and
 `cronet`) attempt a real interrupt by cancelling the whole request coroutine on
 their dedicated event loop, so a stalled connect, a wait for response headers
 and a body-less call can all be stopped; custom HTTP engines must enforce request deadlines, and synchronous loader callbacks must bound their own execution time. The transport receives interruption through `RequestHandle.cancel()`. The scheduler releases the in-flight count after transport cleanup settles the Future. Shutdown waits for them to exit and does not claim

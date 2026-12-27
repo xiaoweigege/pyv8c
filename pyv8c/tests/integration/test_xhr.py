@@ -35,6 +35,38 @@ async def _page(loader):
     return browser, page
 
 
+async def test_request_header_names_keep_the_author_casing_on_the_wire():
+    seen = []
+
+    def loader(url, request):
+        seen.append(dict(request['headers']))
+        return {'status': 200, 'url': str(url), 'body': 'ok', 'headers': HEADERS}
+
+    browser, page = (await _page(loader))
+    try:
+        page.evaluate('''window.__sent = 0;
+            const mark = () => { window.__sent += 1; };
+            const xhr = new XMLHttpRequest(); xhr.open('POST', '/xhr');
+            xhr.setRequestHeader('Content-Type', 'text/plain');
+            xhr.onloadend = mark; xhr.send('a');
+            fetch('/fetch-dict', {method: 'POST', headers: {'Content-Type': 'text/plain'},
+                                  body: 'a'}).then(mark);
+            fetch('/fetch-lower', {method: 'POST', headers: {'content-type': 'text/plain'},
+                                   body: 'a'}).then(mark);
+            const headers = new Headers({'Content-Type': 'text/plain'});
+            fetch('/fetch-headers', {method: 'POST', headers, body: 'a'}).then(mark);''')
+        (await page.wait_for('window.__sent === 4', timeout=5))
+        names = {url: [name for name in headers if name.lower() == 'content-type']
+                 for url, headers in zip(('/xhr', '/fetch-dict', '/fetch-lower', '/fetch-headers'),
+                                         seen[-4:])}
+        assert names['/xhr'] == ['Content-Type']
+        assert names['/fetch-dict'] == ['Content-Type']
+        assert names['/fetch-lower'] == ['content-type']
+        assert names['/fetch-headers'] == ['content-type']
+    finally:
+        (await browser.close())
+
+
 async def test_fetch_cache_round_trip_preserves_header_filter_and_immutability():
     def loader(url, request):
         return {'body': 'ok', 'headers': {

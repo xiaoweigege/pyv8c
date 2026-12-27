@@ -16,7 +16,7 @@ type Gradient = (Vec<f32>, Vec<(f32, Rgba)>, Transform);
 type Stroke = (String, String, Vec<f32>, f32, f32, f32);
 type Shadow = (Rgba, f32, f32, f32);
 type Face = (String, u32);
-type GlyphRun = (Face, Vec<u16>, Vec<(f32, f32)>);
+type GlyphRun = (Face, Vec<u16>, Vec<(f32, f32)>, f32);
 
 fn color((r, g, b, a): Rgba) -> Color {
     Color::from_argb(a, r, g, b)
@@ -434,25 +434,94 @@ fn subdivide_conic(conic: Conic, level: u32, quads: &mut Vec<((f32, f32), (f32, 
 // resulting quadratics through the transform. Skia's prebuilt conic path
 // rounds those quads differently, changing antialiasing coverage; reproduce
 // Chrome's quads here so canvas fingerprints match.
+#[derive(Clone, Copy)]
+struct AppendCursor {
+    empty: bool,
+    closed: bool,
+    current: (f32, f32),
+    contour_start: (f32, f32),
+}
+
+impl AppendCursor {
+    fn new() -> Self {
+        Self {
+            empty: true,
+            closed: false,
+            current: (0.0, 0.0),
+            contour_start: (0.0, 0.0),
+        }
+    }
+}
+
+fn points_nearly_equal(first: (f32, f32), second: (f32, f32)) -> bool {
+    // SkScalarNearlyEqual's default tolerance is SK_ScalarNearlyZero = 1/4096.
+    const TOLERANCE: f32 = 1.0 / 4096.0;
+    (first.0 - second.0).abs() <= TOLERANCE && (first.1 - second.1).abs() <= TOLERANCE
+}
+
 fn append_mapped_path(path: &mut PathBuilder, local: &skia_safe::Path, transform: Transform) {
+    let mut cursor = AppendCursor::new();
+    append_mapped_path_with_cursor(path, local, transform, &mut cursor, false);
+}
+
+fn append_mapped_path_with_cursor(
+    path: &mut PathBuilder,
+    local: &skia_safe::Path,
+    transform: Transform,
+    cursor: &mut AppendCursor,
+    keep_conics: bool,
+) {
     let points = local.points();
     let weights = local.conic_weights();
     let mut point_index = 0;
     let mut weight_index = 0;
     let mut contour_start = (0.0, 0.0);
     let mut current = contour_start;
+    let mut first_verb = true;
     for verb in local.verbs() {
         match *verb {
             PathVerb::Move => {
                 current = (points[point_index].x, points[point_index].y);
                 point_index += 1;
                 contour_start = current;
-                path.move_to(map_point(transform, current));
+                let mapped = map_point(transform, current);
+                if first_verb && !cursor.empty {
+                    // Blink adds an ellipse with SkPathBuilder::arcTo(...,
+                    // forceMoveTo=false) on the shared path: closed contours
+                    // first get a moveTo back to their start, and a line is
+                    // added only when the arc start differs from the last point.
+                    if cursor.closed {
+                        let add_line = !points_nearly_equal(cursor.current, mapped);
+                        let start = cursor.contour_start;
+                        path.move_to(start);
+                        if add_line {
+                            path.line_to(mapped);
+                            cursor.current = mapped;
+                        } else {
+                            cursor.current = start;
+                        }
+                        cursor.contour_start = start;
+                        cursor.closed = false;
+                    } else if !points_nearly_equal(cursor.current, mapped) {
+                        path.line_to(mapped);
+                        cursor.current = mapped;
+                    }
+                } else {
+                    path.move_to(mapped);
+                    cursor.empty = false;
+                    cursor.closed = false;
+                    cursor.current = mapped;
+                    cursor.contour_start = mapped;
+                }
             }
             PathVerb::Line => {
                 current = (points[point_index].x, points[point_index].y);
                 point_index += 1;
-                path.line_to(map_point(transform, current));
+                let mapped = map_point(transform, current);
+                path.line_to(mapped);
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = mapped;
             }
             PathVerb::Quad => {
                 let control = (points[point_index].x, points[point_index].y);
@@ -460,6 +529,9 @@ fn append_mapped_path(path: &mut PathBuilder, local: &skia_safe::Path, transform
                 point_index += 2;
                 path.quad_to(map_point(transform, control), map_point(transform, end));
                 current = end;
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = map_point(transform, end);
             }
             PathVerb::Conic => {
                 let control = (points[point_index].x, points[point_index].y);
@@ -470,16 +542,27 @@ fn append_mapped_path(path: &mut PathBuilder, local: &skia_safe::Path, transform
                     weight: weights[weight_index],
                 };
                 weight_index += 1;
-                let level = conic_quad_level(conic, transform);
-                let mut quads = Vec::with_capacity(1usize << level);
-                subdivide_conic(conic, level, &mut quads);
-                for (quad_control, quad_end) in quads {
-                    path.quad_to(
-                        map_point(transform, quad_control),
-                        map_point(transform, quad_end),
+                if keep_conics {
+                    path.conic_to(
+                        map_point(transform, control),
+                        map_point(transform, end),
+                        conic.weight,
                     );
+                } else {
+                    let level = conic_quad_level(conic, transform);
+                    let mut quads = Vec::with_capacity(1usize << level);
+                    subdivide_conic(conic, level, &mut quads);
+                    for (quad_control, quad_end) in quads {
+                        path.quad_to(
+                            map_point(transform, quad_control),
+                            map_point(transform, quad_end),
+                        );
+                    }
                 }
                 current = end;
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = map_point(transform, end);
             }
             PathVerb::Cubic => {
                 let first = (points[point_index].x, points[point_index].y);
@@ -492,12 +575,17 @@ fn append_mapped_path(path: &mut PathBuilder, local: &skia_safe::Path, transform
                     map_point(transform, end),
                 );
                 current = end;
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = map_point(transform, end);
             }
             PathVerb::Close => {
                 path.close();
                 current = contour_start;
+                cursor.closed = true;
             }
         }
+        first_verb = false;
     }
 }
 
@@ -575,6 +663,7 @@ fn draw_arc_op(
     paint: &Paint,
     shadow: Option<Shadow>,
     plain_fill: bool,
+    gpu: bool,
     nums: &[f32],
 ) -> PyResult<()> {
     if nums.len() < 7 || !nums[..7].iter().all(|value| value.is_finite()) {
@@ -590,7 +679,7 @@ fn draw_arc_op(
     let start_degrees = start * RAD_TO_DEG_F32;
     let sweep_degrees = (end - start) * RAD_TO_DEG_F32;
     let oval = Rect::new(x - radius, y - radius, x + radius, y + radius);
-    if plain_fill && closed && nearly_equal(sweep_degrees.abs(), 360.0) && axis_aligned(transform) {
+    if !gpu && plain_fill && closed && nearly_equal(sweep_degrees.abs(), 360.0) && axis_aligned(transform) {
         // cc::DrawArcImpl paints a closed full circle with drawOval, which is
         // SkPath::Oval: four clockwise conics starting at the rightmost point.
         let mut local = PathBuilder::new();
@@ -776,9 +865,14 @@ fn read_rgba<'py>(
     })
 }
 
+struct RasterSurface {
+    surface: Sendable<Surface>,
+    gpu: bool,
+}
+
 #[pyclass(module = "pyv8c._native._native")]
 pub struct RasterCanvas {
-    surface: Mutex<Option<Sendable<Surface>>>,
+    surface: Mutex<Option<RasterSurface>>,
     fonts: HashMap<(Face, u32), Font>,
 }
 
@@ -789,21 +883,49 @@ fn send_raster_surface(surface: Surface) -> PyResult<Sendable<Surface>> {
 }
 
 impl RasterCanvas {
-    fn with_surface<T>(&mut self, draw: impl FnOnce(&mut Surface) -> T) -> PyResult<T> {
-        // Only CPU raster surfaces enter this slot. No operation exposes or clones the
-        // Surface handle. A snapshot shares pixels with copy-on-write, not the handle.
-        // PyO3's exclusive borrow serializes access; the mutex makes storage Sync.
+    fn with_raster_surface<T>(
+        &mut self,
+        draw: impl FnOnce(&mut Surface, Option<&mut crate::gpu::GpuRuntime>) -> T,
+    ) -> PyResult<T> {
+        // No operation exposes or clones the Surface handle. A snapshot shares pixels
+        // with copy-on-write for CPU surfaces, not the handle. PyO3's exclusive borrow
+        // serializes access; the mutex makes storage Sync.
         let slot = self
             .surface
             .get_mut()
             .expect("surface mutex is never locked");
-        let mut surface = slot
+        let state = slot
             .take()
-            .ok_or_else(|| PyValueError::new_err("Skia raster surface is unavailable"))?
-            .into_inner();
-        let result = draw(&mut surface);
-        *slot = Some(send_raster_surface(surface)?);
+            .ok_or_else(|| PyValueError::new_err("Skia raster surface is unavailable"))?;
+        let gpu = state.gpu;
+        let mut surface = state.surface.into_inner();
+        let result = if gpu {
+            let runtime = crate::gpu::runtime()
+                .ok_or_else(|| PyValueError::new_err("Skia GPU context is unavailable"))?;
+            let mut runtime = runtime
+                .lock()
+                .map_err(|_| PyValueError::new_err("Skia GPU context is unavailable"))?;
+            draw(&mut surface, Some(&mut runtime))
+        } else {
+            draw(&mut surface, None)
+        };
+        *slot = Some(RasterSurface {
+            surface: send_raster_surface(surface)?,
+            gpu,
+        });
         Ok(result)
+    }
+
+    fn with_surface<T>(&mut self, draw: impl FnOnce(&mut Surface) -> T) -> PyResult<T> {
+        self.with_raster_surface(|surface, _| draw(surface))
+    }
+
+    fn is_gpu_surface(&mut self) -> bool {
+        self.surface
+            .get_mut()
+            .expect("surface mutex is never locked")
+            .as_ref()
+            .is_some_and(|state| state.gpu)
     }
 
     fn font(&mut self, face: Face, size: f32) -> &Font {
@@ -830,30 +952,54 @@ impl RasterCanvas {
     }
 }
 
-fn append_verbs(path: &mut PathBuilder, verbs: &[(String, Vec<f32>)], mapped_blinks: bool) {
+fn append_verbs(
+    path: &mut PathBuilder,
+    verbs: &[(String, Vec<f32>)],
+    mapped_blinks: bool,
+    keep_conics: bool,
+) {
+    let mut cursor = AppendCursor::new();
     for (op, nums) in verbs {
         match op.as_str() {
             "M" if nums.len() >= 2 => {
-                path.move_to((nums[0], nums[1]));
+                let point = (nums[0], nums[1]);
+                path.move_to(point);
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = point;
+                cursor.contour_start = point;
             }
             "L" if nums.len() >= 2 => {
-                path.line_to((nums[0], nums[1]));
+                let point = (nums[0], nums[1]);
+                path.line_to(point);
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = point;
             }
             "Q" if nums.len() >= 4 => {
-                path.quad_to((nums[0], nums[1]), (nums[2], nums[3]));
+                let end = (nums[2], nums[3]);
+                path.quad_to((nums[0], nums[1]), end);
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = end;
             }
             "C" if nums.len() >= 6 => {
-                path.cubic_to((nums[0], nums[1]), (nums[2], nums[3]), (nums[4], nums[5]));
+                let end = (nums[4], nums[5]);
+                path.cubic_to((nums[0], nums[1]), (nums[2], nums[3]), end);
+                cursor.empty = false;
+                cursor.closed = false;
+                cursor.current = end;
             }
             "E" => add_ellipse_arc(path, nums),
             "B" if mapped_blinks => {
                 if let Some((local, ctm)) = blink_local_path(nums) {
-                    append_mapped_path(path, &local, ctm);
+                    append_mapped_path_with_cursor(path, &local, ctm, &mut cursor, keep_conics);
                 }
             }
             "B" => add_blink_ellipse(path, nums),
             "Z" => {
                 path.close();
+                cursor.closed = true;
             }
             _ => {}
         }
@@ -893,15 +1039,50 @@ fn single_blink_convexity(verbs: &[(String, Vec<f32>)]) -> Option<i32> {
 #[pymethods]
 impl RasterCanvas {
     #[new]
-    fn new(width: i32, height: i32) -> PyResult<Self> {
+    #[pyo3(signature = (width, height, gpu = false))]
+    fn new(width: i32, height: i32, gpu: bool) -> PyResult<Self> {
+        row_bytes(width, height)?;
+        let (surface, gpu) = if gpu {
+            match crate::gpu::create_surface(width, height) {
+                Some(surface) => (surface, true),
+                None => (make_surface(width, height)?, false),
+            }
+        } else {
+            (make_surface(width, height)?, false)
+        };
         Ok(Self {
-            surface: Mutex::new(Some(send_raster_surface(make_surface(width, height)?)?)),
+            surface: Mutex::new(Some(RasterSurface {
+                surface: send_raster_surface(surface)?,
+                gpu,
+            })),
             fonts: HashMap::new(),
         })
     }
 
     fn snapshot(&mut self) -> PyResult<RasterImage> {
-        self.with_surface(|surface| RasterImage(surface.image_snapshot()))
+        self.with_raster_surface(|surface, runtime| -> PyResult<RasterImage> {
+            let Some(runtime) = runtime else {
+                return Ok(RasterImage(surface.image_snapshot()));
+            };
+            if !runtime.flush() {
+                return Err(PyValueError::new_err("Skia could not flush the GPU canvas"));
+            }
+            let (width, height) = (surface.width(), surface.height());
+            let (stride, length) = row_bytes(width, height)?;
+            let info = ImageInfo::new(
+                (width, height),
+                ColorType::RGBA8888,
+                AlphaType::Premul,
+                None,
+            );
+            let mut pixels = vec![0u8; length];
+            if !surface.read_pixels(&info, &mut pixels, stride, (0, 0)) {
+                return Err(PyValueError::new_err("Skia could not read the GPU canvas"));
+            }
+            let image = images::raster_from_data(&info, Data::new_copy(&pixels), stride)
+                .ok_or_else(invalid_size)?;
+            Ok(RasterImage(image))
+        })?
     }
 
     fn draw_rect(
@@ -967,9 +1148,10 @@ impl RasterCanvas {
     ) -> PyResult<()> {
         let plain_fill = gradient.is_none() && stroke.is_none() && shadow.is_none();
         let paint = with_alpha(brush(rgba, gradient, blend, stroke), alpha);
+        let gpu = self.is_gpu_surface();
         if verbs.len() == 1 && verbs[0].0 == "A" {
             return self.with_surface(|surface| {
-                draw_arc_op(surface, transform, &paint, shadow, plain_fill, &verbs[0].1)
+                draw_arc_op(surface, transform, &paint, shadow, plain_fill, gpu, &verbs[0].1)
             })?;
         }
         let conic_fill = plain_fill && verbs.iter().any(|(op, _)| op == "B");
@@ -977,12 +1159,16 @@ impl RasterCanvas {
         if even_odd {
             path.set_fill_type(PathFillType::EvenOdd);
         }
-        append_verbs(&mut path, &verbs, conic_fill);
+        append_verbs(&mut path, &verbs, conic_fill, gpu);
         let path = path.detach();
         if conic_fill {
-            let path = match single_blink_convexity(&verbs) {
-                Some(convexity) => force_convexity(&path, convexity),
-                None => path,
+            let path = if gpu {
+                path
+            } else {
+                match single_blink_convexity(&verbs) {
+                    Some(convexity) => force_convexity(&path, convexity),
+                    None => path,
+                }
             };
             return self.with_surface(|surface| {
                 render(surface, IDENTITY, &paint, None, |canvas, paint| {
@@ -1044,12 +1230,12 @@ impl RasterCanvas {
             };
         if let Some((_, runs)) = shaped {
             let mut builder = skia_safe::TextBlobBuilder::new();
-            for (face, glyphs, positions) in runs {
+            for (face, glyphs, positions, run_size) in runs {
                 if glyphs.is_empty() || glyphs.len() != positions.len() {
                     continue;
                 }
                 let (dst_glyphs, dst_positions) =
-                    builder.alloc_run_pos(self.font(face, size), glyphs.len(), None);
+                    builder.alloc_run_pos(self.font(face, run_size), glyphs.len(), None);
                 dst_glyphs.copy_from_slice(&glyphs);
                 for (output, point) in dst_positions.iter_mut().zip(positions) {
                     *output = Point::from(point);
@@ -1090,21 +1276,23 @@ impl RasterCanvas {
         let paint = with_alpha(paint, alpha);
         if smoothing && shadow.is_none() && blend == "source-over" {
             let alpha = paint.alpha();
-            let sampled = if gpu_surface {
-                self.with_surface(|surface| {
+            let sampled = self.with_raster_surface(|surface, runtime| {
+                if runtime.is_some() {
+                    // A GPU target samples with Skia's GPU pipeline below.
+                    return false;
+                }
+                if gpu_surface {
                     crate::canvas_image::draw_image_gpu(
                         surface, &image.0, source, destination, transform, alpha,
                     )
-                })?
-            } else if legacy_cpu {
-                self.with_surface(|surface| {
+                } else if legacy_cpu {
                     crate::canvas_image::draw_image(
                         surface, &image.0, source, destination, transform, alpha,
                     )
-                })?
-            } else {
-                false
-            };
+                } else {
+                    false
+                }
+            })?;
             if sampled {
                 return Ok(());
             }
@@ -1131,9 +1319,42 @@ impl RasterCanvas {
         width: i32,
         height: i32,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.with_surface(|surface| {
+        self.with_raster_surface(|surface, runtime| -> PyResult<Bound<'py, PyBytes>> {
+            let gpu = runtime.is_some();
+            if let Some(runtime) = runtime {
+                if !runtime.flush() {
+                    return Err(PyValueError::new_err("Skia could not flush the GPU canvas"));
+                }
+            }
             read_rgba(py, width, height, |info, pixels, stride| {
-                surface.read_pixels(info, pixels, stride, (x, y));
+                if !gpu {
+                    surface.read_pixels(info, pixels, stride, (x, y));
+                    return;
+                }
+                // GPU readback to unpremul truncates; read premul and convert
+                // through the same Skia path as a CPU raster image.
+                let premul_info = ImageInfo::new(
+                    (width, height),
+                    ColorType::RGBA8888,
+                    AlphaType::Premul,
+                    None,
+                );
+                let mut premul = vec![0u8; pixels.len()];
+                if !surface.read_pixels(&premul_info, &mut premul, stride, (x, y)) {
+                    return;
+                }
+                let Some(image) =
+                    images::raster_from_data(&premul_info, Data::new_copy(&premul), stride)
+                else {
+                    return;
+                };
+                image.read_pixels(
+                    info,
+                    pixels,
+                    stride,
+                    (0, 0),
+                    skia_safe::image::CachingHint::Allow,
+                );
             })
         })?
     }
@@ -1158,13 +1379,50 @@ impl RasterCanvas {
             return Err(invalid_size());
         }
         let start = top as usize * stride + left as usize * 4;
-        let written = self.with_surface(|surface| {
-            surface.canvas().write_pixels(
+        let written = self.with_raster_surface(|surface, runtime| {
+            if surface.canvas().write_pixels(
                 &rgba_info(right - left, bottom - top),
                 &pixels[start..],
                 stride,
                 offset,
-            )
+            ) {
+                return true;
+            }
+            if runtime.is_none() {
+                return false;
+            }
+            // GPU surfaces reject SkCanvas::writePixels: replace the clipped
+            // rectangle with a Src-blended 1:1 image draw instead.
+            let Some(image) = images::raster_from_data(
+                &rgba_info(size.0, size.1),
+                Data::new_copy(pixels),
+                stride,
+            ) else {
+                return false;
+            };
+            let mut paint = Paint::default();
+            paint.set_blend_mode(BlendMode::Src);
+            paint.set_anti_alias(false);
+            let canvas = surface.canvas();
+            let count = canvas.save();
+            canvas.reset_matrix();
+            canvas.draw_image_rect_with_sampling_options(
+                &image,
+                Some((
+                    &Rect::new(left as f32, top as f32, right as f32, bottom as f32),
+                    SrcRectConstraint::Fast,
+                )),
+                Rect::new(
+                    (offset.0 + left) as f32,
+                    (offset.1 + top) as f32,
+                    (offset.0 + right) as f32,
+                    (offset.1 + bottom) as f32,
+                ),
+                SamplingOptions::from(FilterMode::Nearest),
+                &paint,
+            );
+            canvas.restore_to_count(count);
+            true
         })?;
         if written {
             Ok(())

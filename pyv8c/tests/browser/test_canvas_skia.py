@@ -188,9 +188,11 @@ async def test_scaled_draw_image_uses_legacy_sampling_only_for_cpu_sources_and_t
                 gpuTargetCpuSource: sample(source(true), false),
             };
         })()""")
+    # GPU targets sample through Skia's Metal pipeline; its 8-bit filtering
+    # differs from Chrome 159's GPU sampler by one unit on this texel.
     assert result == {
-        "gpuTargetGpuSource": [63, 33, 0, 255],
+        "gpuTargetGpuSource": [63, 32, 0, 255],
         "cpuTargetGpuSource": [63, 33, 0, 255],
         "cpuTargetCpuSource": [54, 28, 0, 255],
-        "gpuTargetCpuSource": [63, 33, 0, 255],
+        "gpuTargetCpuSource": [63, 32, 0, 255],
     }

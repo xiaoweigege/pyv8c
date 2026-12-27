@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import struct
 import sys
 import threading
+import unicodedata
 from dataclasses import dataclass
 
 import uharfbuzz as hb
@@ -210,7 +212,54 @@ def shape(text, path, index=0, size=16.0, *, features=None, weight=None,
                              font, face, svg_units)
 
 
+_SPACE_PIECES = re.compile(r" |[^ ]+")
+
+
+def _is_rtl_text(text):
+    """Whether the first strong character runs right-to-left."""
+    for character in text:
+        direction = unicodedata.bidirectional(character)
+        if direction in ("R", "AL", "AN"):
+            return True
+        if direction == "L":
+            return False
+    return False
+
+
 def _shape_locked(text, key, path, index, size, features, layout_units, font, face,
+                  svg_units=False):
+    pieces = [(match.start(), match.group()) for match in _SPACE_PIECES.finditer(text)]
+    if len(pieces) > 1:
+        # Blink does not apply kerning across a space; shaping each piece on its
+        # own keeps pairs such as " W" and "T " at their unkerned advances.
+        run = _shape_pieces_locked(text, path, index, size, features, layout_units,
+                                   font, face, pieces, svg_units)
+    else:
+        run = _shape_buffer(text, path, index, size, features, layout_units,
+                            font, face, svg_units)
+    return _remember(_RUNS, key, run)
+
+
+def _shape_pieces_locked(text, path, index, size, features, layout_units, font, face,
+                         pieces, svg_units):
+    ordered = list(reversed(pieces)) if _is_rtl_text(text) else pieces
+    glyphs, clusters, advances, offsets, extents = [], [], [], [], []
+    for start, piece_text in ordered:
+        piece = _shape_buffer(piece_text, path, index, size, features, layout_units,
+                              font, face, svg_units)
+        glyphs.extend(piece.glyphs)
+        clusters.extend(start + cluster for cluster in piece.clusters)
+        advances.extend(piece.advances)
+        offsets.extend(piece.offsets)
+        extents.extend(piece.extents)
+    bitmap = bool(_table(face, "sbix")) and bool(glyphs)
+    return ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
+                     tuple(offsets), tuple(extents),
+                     _prefix_widths(clusters, advances, len(text)),
+                     ((str(path), int(index)),), (), bitmap)
+
+
+def _shape_buffer(text, path, index, size, features, layout_units, font, face,
                   svg_units=False):
     buffer = hb.Buffer()
     buffer.add_str(text)
@@ -242,12 +291,11 @@ def _shape_locked(text, key, path, index, size, features, layout_units, font, fa
                                size=None if (layout_units or svg_units) else size))
     # Layout reads extents from run.faces. This fast path is still one face;
     # leaving faces empty makes a profile family with no local file report none.
-    run = ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
-                    tuple(offsets), tuple(extents),
-                    _prefix_widths(clusters, advances, len(text)),
-                    ((str(path), int(index)),), (),
-                    bitmap_face and bool(glyphs))
-    return _remember(_RUNS, key, run)
+    return ShapedRun(text, sum(advances), tuple(glyphs), tuple(clusters), tuple(advances),
+                     tuple(offsets), tuple(extents),
+                     _prefix_widths(clusters, advances, len(text)),
+                     ((str(path), int(index)),), (),
+                     bitmap_face and bool(glyphs))
 
 
 def _has_glyph(face_key, char) -> bool:
@@ -616,17 +664,25 @@ def _coretext_metrics(path, index, size):
         cf.CFRelease(font)
 
 
-def bitmap_glyph_extent(path, index, size, glyph, advance):
-    """Chrome's measured ink box of a color bitmap glyph, or ``None`` for other faces.
+_BITMAP_RECTS: dict = {}
+_BITMAP_FACES: dict = {}
 
-    Skia measures Apple Color Emoji from its bitmap strike, whose raster is padded a
-    pixel beyond the glyph; the box is the CoreText glyph bounds expanded by one pixel.
-    """
-    face = _face(path, index)
-    if face is None or not _table(face, "sbix"):
-        return None
-    key = (str(path), int(index), round(float(size), 4), int(glyph), round(float(advance), 4))
-    known = _BITMAP_EXTENTS.get(key)
+
+def bitmap_face(path, index):
+    """Whether a face carries an ``sbix`` color-bitmap strike."""
+    key = (str(path), int(index))
+    known = _BITMAP_FACES.get(key)
+    if known is None:
+        face = _face(path, index)
+        known = bool(face is not None and _table(face, "sbix"))
+        _BITMAP_FACES[key] = known
+    return known
+
+
+def _coretext_glyph_bounds(path, index, size, glyph):
+    """CoreText's glyph rectangle ``(x, y, width, height)``, or ``None`` off macOS."""
+    key = (str(path), int(index), round(float(size), 4), int(glyph))
+    known = _BITMAP_RECTS.get(key)
     if known is not None:
         return known
     opened = _coretext_font(path, index, size)
@@ -634,6 +690,7 @@ def bitmap_glyph_extent(path, index, size, glyph, advance):
         return None
     import ctypes
     ct, cf, font = opened
+    rect_bounds = None
     try:
         class CGPoint(ctypes.Structure):
             _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -651,15 +708,44 @@ def bitmap_glyph_extent(path, index, size, glyph, advance):
         box = ctypes.c_uint16(int(glyph))
         rect = CGRect()
         ct.CTFontGetBoundingRectsForGlyphs(font, 0, ctypes.byref(box), ctypes.byref(rect), 1)
-        top = _rounded(rect.origin.y + rect.size.height) + 1.0
-        bottom = _rounded(max(0.0, -rect.origin.y)) + 1.0
-        extent = (-1.0, top, float(advance) + 2.0, -(top + bottom))
+        rect_bounds = (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
     except Exception:  # noqa: BLE001 - a face without CoreText bounds keeps its glyph box
-        extent = None
+        rect_bounds = None
     finally:
         cf.CFRelease(font)
-    if extent is not None:
-        _BITMAP_EXTENTS[key] = extent
+    if rect_bounds is not None:
+        _remember(_BITMAP_RECTS, key, rect_bounds)
+    return rect_bounds
+
+
+def bitmap_glyph_rect(path, index, size, glyph):
+    """The CoreText glyph rectangle for an sbix glyph, or ``None`` for other faces."""
+    if not bitmap_face(path, index):
+        return None
+    return _coretext_glyph_bounds(path, index, size, glyph)
+
+
+def bitmap_glyph_extent(path, index, size, glyph, advance):
+    """Chrome's measured ink box of a color bitmap glyph, or ``None`` for other faces.
+
+    Skia measures Apple Color Emoji from its bitmap strike, whose raster is padded a
+    pixel beyond the glyph; the box is the CoreText glyph bounds expanded by one pixel.
+    """
+    face = _face(path, index)
+    if face is None or not _table(face, "sbix"):
+        return None
+    key = (str(path), int(index), round(float(size), 4), int(glyph), round(float(advance), 4))
+    known = _BITMAP_EXTENTS.get(key)
+    if known is not None:
+        return known
+    bounds = _coretext_glyph_bounds(path, index, size, glyph)
+    if bounds is None:
+        return None
+    _origin_x, origin_y, _width, height = bounds
+    top = _rounded(origin_y + height) + 1.0
+    bottom = _rounded(max(0.0, -origin_y)) + 1.0
+    extent = (-1.0, top, float(advance) + 2.0, -(top + bottom))
+    _BITMAP_EXTENTS[key] = extent
     return extent
 
 

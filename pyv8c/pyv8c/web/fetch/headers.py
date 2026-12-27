@@ -96,8 +96,10 @@ class Headers:
 
 
 
-    def __init__(self, init=pyv8.Undefined, *_extra, **_):
+    def __init__(self, init=pyv8.Undefined, *_extra, _preserve_names=False, **_):
         self._data = {}
+        #: The first author casing seen per lower-case name, for the wire only.
+        self._names = {}
         self._request_guard = False
         self._no_cors_guard = False
         self._immutable = False
@@ -105,6 +107,7 @@ class Headers:
             return
         if isinstance(init, Headers):
             self._data.update(init._data)
+            self._names.update(getattr(init, '_names', None) or {})
             return
         # None is an internal absence marker; explicit JavaScript null is not.
         if init is None:
@@ -128,7 +131,23 @@ class Headers:
         else:
             converted = [(byte_string(key), byte_string(value)) for key, value in dictionary(init).items()]
         for key, value in converted:
-            self.fn_append(key, value)
+            if _preserve_names:
+                self._append_with_author_name(key, value)
+            else:
+                self.fn_append(key, value)
+
+    def network_headers(self):
+        """Header names as the wire carries them, with their author-provided casing."""
+        names = getattr(self, '_names', None) or {}
+        return {names.get(name, name): value for name, value in self._data.items()}
+
+    def _append_with_author_name(self, key, value):
+        lower = str(key).lower()
+        self.fn_append(key, value)
+        if lower in self._data:
+            if not hasattr(self, '_names'):
+                self._names = {}
+            self._names.setdefault(lower, str(key))
 
     def _set_request_guard(self):
         self._data = {name: value for name, value in self._data.items()
@@ -160,6 +179,8 @@ class Headers:
                 (self._no_cors_guard and (key not in NO_CORS_HEADER_NAMES or not safelisted_header(key, value)))):
             return
         self._data[key] = value
+        if hasattr(self, '_names'):
+            self._names.pop(key, None)
 
     def fn_append(self, key=MISSING, value=MISSING, *_extra):
         if key is MISSING:
@@ -187,6 +208,8 @@ class Headers:
         if ((not self._request_guard or not forbidden_request_header(key)) and
                 (not self._no_cors_guard or key in NO_CORS_HEADER_NAMES)):
             self._data.pop(key, None)
+            if hasattr(self, '_names'):
+                self._names.pop(key, None)
 
     def fn_has(self, key=MISSING, *_extra):
         if key is MISSING:

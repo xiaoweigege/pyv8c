@@ -16,7 +16,7 @@ from ...idl import interface
 from ...foundation.arguments import MISSING, dom_string, integer, missing_error
 from ..page_errors import IndexSizeError, dom_exception
 from .cssom import CSSStyleDeclaration
-from .parser import parse_declarations, _serialize_declarations
+from .parser import parse_declarations, strip_comments, _serialize_declarations
 from .serialization import serialize_selector
 from ..dom.mixins import ReadOnlyIndexedPropertyMixin
 
@@ -42,6 +42,7 @@ def parse_rules(text):
     The braces are matched rather than searched, so a rule whose body holds rules of
     its own is one entry with its body intact.
     """
+    text = strip_comments(str(text))
     rules, index, length = [], 0, len(text)
     while index < length:
         opening = text.find("{", index)

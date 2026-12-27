@@ -396,7 +396,7 @@ class Script:
     """V8 预编译脚本；构造时使用 Context 默认超时并继承外层操作预算。"""
     # 关键字名与实现一致:构造时接受的是 filename(见 src/handles/script.cpp 的
     # PyArg_ParseTupleAndKeywords)。
-    def __init__(self, context: Context, source: str, filename: Optional[str] = None, compile_cache: Optional[Any] = None, opaque: bool = False) -> None: ...
+    def __init__(self, context: Context, source: str, filename: Optional[str] = None, compile_cache: Optional[Any] = None, opaque: bool = False, line_offset: int = 0) -> None: ...
 
 class Debugger:
     """V8 JavaScript调试器"""

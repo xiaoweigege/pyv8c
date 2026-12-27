@@ -666,15 +666,22 @@ def profile_extensions(user_data_dir, profile="Default"):
     page with nothing, and one that exposes no resource to pages cannot answer a probe.
     """
     root = Path(user_data_dir).expanduser()
-    directory = root / profile if (root / profile / "Extensions").is_dir() else root
-    settings = _profile_settings(directory)
+    try:
+        directory = root / profile if (root / profile / "Extensions").is_dir() else root
+        settings = _profile_settings(directory)
+        extensions = sorted((directory / "Extensions").iterdir())
+    except OSError:
+        return {}
     declared = {}
-    for extension in sorted((directory / "Extensions").iterdir()):
+    for extension in extensions:
         if not extension.is_dir():
             continue
         if (settings.get(extension.name) or {}).get("disable_reasons"):
             continue
-        versions = sorted(item for item in extension.iterdir() if (item / "manifest.json").exists())
+        try:
+            versions = sorted(item for item in extension.iterdir() if (item / "manifest.json").exists())
+        except OSError:
+            continue
         if not versions:
             continue
         entries = extension_entries(_read_json(versions[-1] / "manifest.json")

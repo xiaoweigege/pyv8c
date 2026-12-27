@@ -83,12 +83,14 @@ class _PerformanceCapability:
         self._first_input_reported = False
 
     def begin_navigation(self, url, redirects=0, redirects_span=0.0, *, started_at=None,
-                         facts=None):
+                         connection_reused=False, facts=None):
         """Start a new document's timeline: its navigation record, and nothing else.
 
         *redirects* is how many hops the document's own request followed and
         *redirects_span* how long they took, which the record reports as the window
         before the document starts; the hops lie before this timeline's origin.
+        *connection_reused* says whether the request reused an open connection to its
+        origin; a redirect chain necessarily did.
         """
         from .resources.timing import network_phases
 
@@ -102,7 +104,7 @@ class _PerformanceCapability:
         fetch_start = min(redirect_end, received_at)
         phases = network_phases(fetch_start, received_at,
                                 secure=str(url).startswith("https:"),
-                                reused=bool(redirects))
+                                reused=bool(redirects) or bool(connection_reused))
         phases.update(redirectStart=redirect_start, redirectEnd=redirect_end)
         record = dict(name=str(url), start=0.0,
                       domLoading=received_at,
@@ -574,8 +576,8 @@ class _ResourceCapability:
     def discover_element_resource(self, node):
         return self._owner._document_resources.discover_element_resource(node)
 
-    def restart_element_resource(self, node):
-        return self._owner._document_resources.restart_element_resource(node)
+    def restart_element_resource(self, node, *, force=False):
+        return self._owner._document_resources.restart_element_resource(node, force=force)
 
 
 

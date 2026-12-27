@@ -169,16 +169,21 @@ class Path:
         self.position = None
 
     def _materialize_arc_op(self):
-        """Turn a pending ArcPaintOp into Blink's AddEllipse path before mutation."""
-        current = self.current
-        if current is None or len(current[1]) != 1:
-            return
-        arc = current[1][0]
-        if not isinstance(arc, _Ellipse) or arc.arc_op is None:
-            return
-        x, y, radius, start, end, anticlockwise, ctm = arc.arc_op
-        blink = (x, y, radius, radius, 0.0, start, end, anticlockwise, *ctm)
-        current[1][0] = _Ellipse(arc.center, arc.u, arc.v, arc.start, arc.sweep, blink)
+        """Turn pending ArcPaintOps into Blink's AddEllipse paths before mutation.
+
+        A closed lone arc leaves ``current`` empty but stays in ``contours``; it
+        must be materialized too, or a later arc/fill drops the earlier circle.
+        """
+        for contour in self.contours:
+            if len(contour[1]) != 1:
+                continue
+            arc = contour[1][0]
+            if not isinstance(arc, _Ellipse) or arc.arc_op is None:
+                continue
+            x, y, radius, start, end, anticlockwise, ctm = arc.arc_op
+            blink = (x, y, radius, radius, 0.0, start, end, anticlockwise, *ctm)
+            contour[1][0] = _Ellipse(arc.center, arc.u, arc.v, arc.start,
+                                     arc.sweep, blink)
 
     def materialize_arc_op(self):
         self._materialize_arc_op()

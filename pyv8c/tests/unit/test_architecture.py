@@ -532,6 +532,7 @@ async def test_web_capability_split_has_no_legacy_mixed_modules():
     assert "class AsyncTransport" in (ROOT / "network" / "async_delivery.py").read_text(encoding="utf-8")
     assert "class CookieJar" in (ROOT / "network" / "cookies.py").read_text(encoding="utf-8")
     assert "class CronetTransport" in (ROOT / "network" / "cronet.py").read_text(encoding="utf-8")
+    assert "class WreqTransport" in (ROOT / "network" / "wreq.py").read_text(encoding="utf-8")
     assert "class NetworkBackend" in (ROOT / "network" / "backend.py").read_text(encoding="utf-8")
     assert "def assemble_backend" in (ROOT / "network" / "assembly.py").read_text(encoding="utf-8")
     assert "class WebSocketsTransport" in (ROOT / "network" / "websockets.py").read_text(encoding="utf-8")
@@ -563,4 +564,4 @@ def test_the_registry_registers_one_name_per_built_in_role():
                 and isinstance(node.args[0].value, str)):
             role = "ws" if node.func.id == "register_ws_transport" else "http"
             built_in[role].add(node.args[0].value)
-    assert built_in == {"http": {"curl_cffi", "cronet"}, "ws": {"websockets"}}
+    assert built_in == {"http": {"curl_cffi", "cronet", "wreq"}, "ws": {"websockets"}}

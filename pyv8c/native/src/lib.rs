@@ -3,6 +3,7 @@ use pyo3::{ffi, prelude::*};
 mod audio;
 mod canvas;
 mod canvas_image;
+mod gpu;
 mod layout_document;
 mod png;
 

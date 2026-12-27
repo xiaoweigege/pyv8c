@@ -60,10 +60,66 @@ def _environment_for(element):
     return environment_of(getattr(element, "_services", None))
 
 
+def parse_family_list(value):
+    """A CSS family list as ``((name, quoted), ...)``; quoted names stay literal."""
+    text = "" if value is None else str(value)
+    families = []
+    index, length = 0, len(text)
+    while index < length:
+        while index < length and (text[index].isspace() or text[index] == ","):
+            index += 1
+        if index >= length:
+            break
+        if text[index] in "\"'":
+            quote = text[index]
+            index += 1
+            characters = []
+            while index < length and text[index] != quote:
+                if text[index] == "\\" and index + 1 < length:
+                    following = text[index + 1]
+                    if following in "\r\n\f":
+                        index += 2
+                        if following == "\r" and index < length and text[index] == "\n":
+                            index += 1
+                        continue
+                    characters.append(following)
+                    index += 2
+                    continue
+                characters.append(text[index])
+                index += 1
+            if index < length and text[index] == quote:
+                index += 1
+            name = "".join(characters)
+            if name:
+                families.append((name, True))
+            while index < length and text[index] != ",":
+                index += 1
+        else:
+            start = index
+            while index < length and text[index] != ",":
+                index += 1
+            name = text[start:index].strip()
+            if name:
+                families.append((name, False))
+        if index < length and text[index] == ",":
+            index += 1
+    return tuple(families)
+
+
+def _family_entry(family):
+    """Normalize either a parsed ``(name, quoted)`` or a plain CSS family string."""
+    if isinstance(family, tuple) and len(family) == 2:
+        return str(family[0]), bool(family[1])
+    parsed = parse_family_list(family)
+    if len(parsed) == 1:
+        return parsed[0]
+    return str(family).strip(), False
+
+
 def _families(style):
-    """The family list a style asks for, with any quoting taken off."""
-    return [name.strip().strip('"\'')
-            for name in str(style.get("font-family", "sans-serif")).split(",")]
+    """The family list a style asks for, preserving whether each name was quoted."""
+    families = parse_family_list(style.get("font-family", "sans-serif"))
+    return list(families) or [("sans-serif", False)]
 
 
 def _weight_axis(weight):
@@ -142,18 +198,20 @@ def _face_in(table, family, weight, style, families=None):
 
 
 def _family_candidates(family, environment):
-    key = normalize(family)
-    candidates = _GENERIC_FAMILIES.get(key, (family,))
+    name, quoted = _family_entry(family)
+    key = normalize(name)
+    # A quoted generic name such as "serif" is a literal family name, not the keyword.
+    candidates = (name,) if quoted else _GENERIC_FAMILIES.get(key, (name,))
     macintosh = 'Macintosh' in str(getattr(environment, 'user_agent', ''))
-    if macintosh and key == 'serif':
+    if not quoted and macintosh and key == 'serif':
         candidates = ('Songti SC', *candidates)
-    elif macintosh and key == 'monospace':
+    elif not quoted and macintosh and key == 'monospace':
         candidates = ('Menlo', *candidates)
-    elif macintosh and key == 'system-ui':
+    elif not quoted and macintosh and key == 'system-ui':
         candidates = ('.SF NS', *candidates)
-    elif macintosh and key in ('-apple-system', 'blinkmacsystemfont'):
+    elif not quoted and macintosh and key in ('-apple-system', 'blinkmacsystemfont'):
         candidates = ('.SF NS', *candidates)
-    if key == 'sans-serif':
+    if not quoted and key == 'sans-serif':
         preferred = getattr(getattr(environment, 'fonts', None), 'default_family', None)
         if preferred and normalize(preferred) != 'sans-serif':
             return (preferred, *candidates)
@@ -167,7 +225,7 @@ def _face_for(families, environment=None, weight="400", style="normal"):
     here" and "measuring text works" stay in step.
     """
     table, index, _chains = _indexed_font_table(environment)
-    for family in families:
+    for family in map(_family_entry, families):
         for name in _family_candidates(family, environment):
             record = _face_in(table, name, weight, style, index)
             if record is not None:
@@ -199,6 +257,12 @@ def _font_size(style):
     return _effective_font_size(_computed_font_size(style))
 
 
+def _canvas_font_size(style):
+    """Canvas text truncates the computed size to 1/100 px before shaping."""
+    scaled = _float32(_float32(_computed_font_size(style)) * 100.0)
+    return _float32(math.floor(scaled) / 100.0)
+
+
 def _scaled_font_size(style, scale):
     """The effective size after an SVG transform scale, truncated after scaling."""
     scaled = _float32(_computed_font_size(style) * _float32(scale))
@@ -218,8 +282,9 @@ def _cached_face_path(record):
 def _face_chain(families, environment, weight, style, *, text_presentation=False):
     """The faces a family list names, then this platform's fallbacks, in tried order."""
     table, index, chains = _indexed_font_table(environment)
+    families = tuple(_family_entry(family) for family in families)
     preferred = getattr(getattr(environment, 'fonts', None), 'default_family', None)
-    key = (tuple(families), str(weight), str(style), text_presentation,
+    key = (families, str(weight), str(style), text_presentation,
            normalize(preferred) if preferred else None)
     known = chains.get(key)
     if known is not None:
@@ -305,16 +370,16 @@ def _spacing(text, style, size):
     return extra
 
 
-def text_width(text, style, environment=None):
+def text_width(text, style, environment=None, *, size=None):
     """Return the shaped or estimated advance with CSS letter and word spacing."""
     text = "" if text is None else str(text)
-    size = _font_size(style)
-    run, _record = _shaped(text, style, environment)
+    size = _font_size(style) if size is None else size
+    run, _record = _shaped(text, style, environment, size=size)
     width = run.width if run is not None else text_engine.estimate(text, size)
     return width + _spacing(text, style, size)
 
 
-def _font_metrics(style, environment=None, *, half_pixels=False):
+def _font_metrics(style, environment=None, *, half_pixels=False, size=None):
     """The face's own extents for a style, or ``None`` when no face can be read.
 
     A catalog record whose file is not on this machine is not a face. The Windows
@@ -323,7 +388,7 @@ def _font_metrics(style, environment=None, *, half_pixels=False):
     """
     chain = _face_chain(_families(style), environment, style.get("font-weight", "400"),
                         style.get("font-style", "normal"))
-    size = _font_size(style)
+    size = _font_size(style) if size is None else size
     for record in chain:
         path = _face_path(record)
         if path is None:

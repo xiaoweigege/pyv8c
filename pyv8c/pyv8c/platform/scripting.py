@@ -108,11 +108,12 @@ class ScriptController:
         """Queue *callback* as a microtask, in FIFO with promise reactions."""
         return self._realm.enqueue_microtask(callback)
 
-    def evaluate(self, script, filename=None, *, opaque=False):
-        return self.run(self._evaluate_script, script, filename, opaque)
+    def evaluate(self, script, filename=None, *, opaque=False, line_offset=0):
+        return self.run(self._evaluate_script, script, filename, opaque, line_offset)
 
-    def _evaluate_script(self, script, filename, opaque=False):
-        return self.page.v8_context.exec_js(self._compiled_script(script, filename, opaque))
+    def _evaluate_script(self, script, filename, opaque=False, line_offset=0):
+        return self.page.v8_context.exec_js(
+            self._compiled_script(script, filename, opaque, line_offset))
 
     def run(self, operation, *args):
         try:
@@ -129,17 +130,17 @@ class ScriptController:
         finally:
             self.page.executor.after_callback()
 
-    def _compiled_script(self, script, filename, opaque=False):
-        key = (str(script), filename, opaque)
+    def _compiled_script(self, script, filename, opaque=False, line_offset=0):
+        key = (str(script), filename, opaque, line_offset)
         compiled = self._compiled.get(key)
         if compiled is not None:
             self._compiled[key] = compiled
             return compiled
-        # The source alone keys the shared cache. V8 checks the source against it.
-        shared_key = (str(script), opaque)
+        # The source alone keys the shared cache; line offset is part of the compiled origin.
+        shared_key = (str(script), opaque, line_offset)
         cached = _cached_program(shared_key) if _PROGRAM_CACHE_ENABLED else None
         compiled = pyv8.Script(self.page.v8_context, str(script), filename,
-                               compile_cache=cached, opaque=opaque)
+                               compile_cache=cached, opaque=opaque, line_offset=line_offset)
         if cached is None and _PROGRAM_CACHE_ENABLED:
             _remember_program(shared_key, compiled.compile_cache)
         self._compiled[key] = compiled
@@ -169,7 +170,10 @@ class ScriptController:
         document.current_script = node
         try:
             opaque = script_is_opaque(self.page, filename or self.page.url)
-            self.evaluate(source, filename=filename or self.page.url, opaque=opaque)
+            line_offset = 0 if getattr(node, 'attributes', {}).get('src') else int(
+                getattr(node, '_script_line_offset', 0) or 0)
+            self.evaluate(source, filename=filename or self.page.url, opaque=opaque,
+                          line_offset=line_offset)
             return True
         except control_exceptions():
             raise

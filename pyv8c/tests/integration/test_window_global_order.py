@@ -72,3 +72,12 @@ async def test_navigation_preserves_window_install_order(browser):
     (await page.goto("data:text/html,<body>next</body>"))
     after = [name for name in _names(page) if name in names]
     assert after == before
+
+
+async def test_context_dependent_globals_follow_chrome_installation_order(page, browser):
+    names = _names(page)
+    assert names.index("requestIdleCallback") < names.index("requestResize") < names.index("resizeBy")
+    assert names.index("SerialPort") < names.index("SharedWorker") < names.index("SpeechRecognitionPhrase")
+    observed = browser.bindings.idl.observed_window_order
+    assert (observed.index("WakeLockSentinel") < observed.index("WebTransportDatagramsWritable")
+            < observed.index("WebTransportSendStream") < observed.index("XRAnchor"))

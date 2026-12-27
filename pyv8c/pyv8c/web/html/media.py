@@ -90,7 +90,11 @@ class HTMLMediaElement(HTMLElement):
     def set_playbackRate(self, value): self._set_media("playbackRate", float(number(value)))
     def get_seeking(self): return False
     def get_error(self): return pyv8.Null
-    def get_preload(self): return str(self.attributes.get("preload") or "metadata")
+    def get_preload(self):
+        value = str(self.attributes.get("preload", "")).strip().lower()
+        return value if value in ("none", "metadata", "auto") else "metadata"
+    def set_preload(self, value):
+        self.attributes["preload"] = str(dom_string(value))
 
     def _empty(self, name, factory):
         value = getattr(self, name, None)
@@ -113,7 +117,10 @@ class HTMLMediaElement(HTMLElement):
         realm = getattr(self._services, "realm_services", None)
         return realm.promise_resolve(None) if realm is not None else None
     def fn_pause(self, *_extra): return None
-    def fn_load(self, *_extra): return None
+    def fn_load(self, *_extra):
+        services = getattr(self, "_services", None)
+        if services:
+            services.resource_services.restart_element_resource(self, force=True)
 
 
 @interface('HTMLAudioElement', 'HTMLMediaElement')

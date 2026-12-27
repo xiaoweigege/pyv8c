@@ -5,7 +5,7 @@ from ....idl import interface
 from ....foundation.arguments import MISSING, dictionary, missing_error
 from ...dom.events import EventTarget
 from ..webgl.context import WebGL2RenderingContext, WebGLRenderingContext
-from .context2d import CanvasRenderingContext2D
+from .context2d import CanvasRenderingContext2D, _raster_surface
 from .contexts import requested_context, creation_settings, ImageBitmapRenderingContext, GPUCanvasContext
 from .encoding import normalize_encoding_type, normalize_encoding_quality, encode_canvas
 
@@ -105,7 +105,6 @@ class OffscreenCanvas(EventTarget):
 
     def fn_transferToImageBitmap(self, *_):
         """Hand the current pixels over as an ``ImageBitmap`` and clear the canvas."""
-        from pyv8c._native import RasterCanvas
         from .bitmap import ImageBitmap, raster_size_supported
         width, height = self._width, self._height
         context = self._context2d
@@ -114,7 +113,7 @@ class OffscreenCanvas(EventTarget):
         cpu_backed = (context is not None and context._surface is not None
                       and bool(context._creation.get("willReadFrequently", False)))
         if context is not None and raster_size_supported(width, height):
-            context._surface = RasterCanvas(width, height)
+            context._surface = _raster_surface(width, height, context._creation)
         return ImageBitmap(image, width, height, cpu_backed=cpu_backed)
     def fn_clearElementGeometry(self, *_): return None
     def fn_getElementTransform(self, *_): return None

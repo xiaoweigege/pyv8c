@@ -6,7 +6,7 @@
 
 ## 传输角色
 
-HTTP 和 WebSocket 是两个可分别替换的角色。默认 HTTP 为 `curl_cffi`，WebSocket 为 `websockets`；`cronet` 可选，使用 cycronet 依赖。两个内建 HTTP 引擎都基于同一套可取消的异步投递骨架，WebSocket 只有 `websockets` 一种内建实现。
+HTTP 和 WebSocket 是两个可分别替换的角色。默认 HTTP 为 `curl_cffi`，WebSocket 为 `websockets`；内建 HTTP 引擎还有随基础依赖安装的 `wreq` 和可选的 `cronet`（使用 cycronet 依赖）。三个内建 HTTP 引擎都基于同一套可取消的异步投递骨架，WebSocket 只有 `websockets` 一种内建实现。
 
 ```powershell
 python -m pip install -e .
@@ -33,6 +33,8 @@ run(main())
 
 curl_cffi 常用参数包括 `impersonate`、`verify`、`timeout`，框架还处理 `default_headers` 和统一 `proxy`。`impersonate` 只影响所选传输，不会同步改变 IDL、navigator、设备或页面环境。
 
+wreq 使用 wreq-python 原生选项（如 `emulation`、`tls_verify`、`timeout`，其中数字秒会转成 `timedelta`），未知选项在创建 Profile 时由底层拒绝。未传 `emulation` 时默认选择 wreq 支持的最新 Chrome profile 和宿主平台，并设置 `headers=False`，只模拟 TLS 与 HTTP/2 设置，不注入 wreq 的请求头预设；也可显式传 `emulation=wreq.Profile.Firefox152` 或 `wreq.Emulation(...)` 选择其他浏览器指纹。传输层默认关闭 wreq 自身的自动解压（`gzip`、`brotli`、`deflate`、`zstd` 默认 False，显式传入仍生效），按响应 `Content-Encoding` 用基础依赖中的 `brotli`、`zstandard` 和标准库解码 `gzip`、`deflate`、`br`、`zstd`，因此保留 `content-encoding` 与 `content-length` 响应头，并按原始线上字节及状态行/响应头大小填充资源计时的 `encodedBodySize`、`decodedBodySize` 与 `transferSize`（`header_size` 由状态行和响应头文本估算）。响应 HTTP 版本会转换为 `h2`、`http/1.1` 等 ALPN 名称，供 `nextHopProtocol` 与按 origin 的请求头协议选择使用。传输层通过 wreq 的 `OrigHeaderMap` 按 Chrome 的大小写和顺序写入 `Host`、`Connection`、`Content-Length`（HTTP/1.1 为 `Host`、`Connection`、`Content-Length` 开头，HTTP/2 下 `host` 不额外发送，带请求体的 `content-length` 放在首位）。支持的请求方法限于 GET、HEAD、POST、PUT、DELETE、OPTIONS、TRACE、PATCH。
+
 Browser 的 `proxy` 是统一的 HTTP/HTTPS 代理入口，Profile 可覆盖；未设置或空字符串表示直连，不自动继承系统代理。支持 URL 中的代理凭据；统一代理模型不支持 SOCKS。不能声明支持代理却静默忽略配置。
 
 ## 宿主请求与页面请求
@@ -52,7 +54,7 @@ curl_cffi 至少有十个连接时为同步资源预留一个位置。两到九�
 
 NetworkRequest 使用关键字构造，包含 URL、method、headers、body、timeout、credentials、mode、redirect、allow_redirects、origin、site_for_cookies、top_level_navigation 和 options。它是冻结的传输输入：header 与 Cookie 在构建期一次性定稿，下游要调整（例如排队阶段的剩余超时预算）须用 `dataclasses.replace` 派生新请求。options 只承载传输扩展键，未知键被传输忽略。NetworkResponse 是普通响应数据，提供 status、headers、body、text、content、json() 等读取入口；它不是 Web Response。
 
-Profile 持有唯一的 CookieJar。第一跳按请求的 credentials 和站点上下文生成 Cookie。两种内建引擎共用逐跳策略：先写入响应的 Set-Cookie，再按下一跳 URL 重新选择合适的 Cookie。同源跳转保留显式 Cookie 头；跨源跳转移除显式 Cookie、Cookie 覆盖值及 Authorization，再按目标站点选择 Cookie。document.cookie 另受页面规则约束。就绪传输实例只能被一个活跃 Profile 拥有；多个 Profile 应使用工厂或注册名。
+Profile 持有唯一的 CookieJar。第一跳按请求的 credentials 和站点上下文生成 Cookie。各内建 HTTP 引擎共用逐跳策略：先写入响应的 Set-Cookie，再按下一跳 URL 重新选择合适的 Cookie。同源跳转保留显式 Cookie 头；跨源跳转移除显式 Cookie、Cookie 覆盖值及 Authorization，再按目标站点选择 Cookie。document.cookie 另受页面规则约束。就绪传输实例只能被一个活跃 Profile 拥有；多个 Profile 应使用工厂或注册名。
 
 Cookie Domain 使用依赖内置的 Public Suffix List 快照检查；`SameSite=None` 要求 `Secure`，并校验 `__Secure-` / `__Host-` 的部分属性。页面请求按发起站点、祖先站点和顶层导航方法过滤 Strict、Lax 及默认 SameSite Cookie；宿主请求不自动应用页面站点上下文。分区 Cookie 和浏览器完整 Cookie 策略尚未实现，不能将 CookieJar 当成 Chrome 安全边界。
 
@@ -60,13 +62,13 @@ Cookie Domain 使用依赖内置的 Public Suffix List 快照检查；`SameSite=
 
 ## 真实 wire 回归
 
-`tests/integration/wire_parity_harness.py` 与 `test_engine_wire_parity.py` 用真实本地服务器复现同一场景，分别验证两个内建引擎：导航头与调用方自定义头、CookieJar 唯一真相与多值 `Set-Cookie` 写回、gzip 与 204 空体、POST 请求体与 content-type、重定向链只交付最后一跳、跨源跳转剥离 Cookie、以及通过统一 proxy 承载请求。录制按到达顺序保存每一跳的请求头、请求体与多值响应头；服务器端口由 bind 0 分配，`daemon_threads` 配合 `shutdown()`/`join()` 回收，记录属于夹具实例而非模块级全局，因此可用 `--dist loadscope` 并发执行。
+`tests/integration/wire_parity_harness.py` 与 `test_engine_wire_parity.py` 用真实本地服务器复现同一场景，分别验证各内建引擎：导航头与调用方自定义头、CookieJar 唯一真相与多值 `Set-Cookie` 写回、gzip 与 204 空体、POST 请求体与 content-type、重定向链只交付最后一跳、跨源跳转剥离 Cookie、以及通过统一 proxy 承载请求。录制按到达顺序保存每一跳的请求头、请求体与多值响应头；服务器端口由 bind 0 分配，`daemon_threads` 配合 `shutdown()`/`join()` 回收，记录属于夹具实例而非模块级全局，因此可用 `--dist loadscope` 并发执行。
 
-Chrome 请求头的绝对值与 libcurl 头顺序基线仍由 `test_request_headers_on_the_wire.py` 和 repros 守护，新回归不复制第二套易漂移常量，也不把两个底层栈的头顺序差异当成缺陷：比较前剔除传输放置的 `Host`、`Connection`、`Content-Length`，以及 Cronet 为抑制客户端自带 jar 而注入的空 `Cookie`；只断言两引擎在框架拥有的头集合与取值上一致。
+Chrome 请求头的绝对值与 libcurl 头顺序基线仍由 `test_request_headers_on_the_wire.py` 和 repros 守护，新回归不复制第二套易漂移常量，也不把不同底层栈的头顺序差异当成缺陷：比较前剔除传输放置的 `Host`、`Connection`、`Content-Length`，以及 Cronet 为抑制客户端自带 jar 而注入的空 `Cookie`；只断言各引擎在框架拥有的头集合与取值上一致。
 
 连接建立阶段的证据来自本地裸 TCP 录制器：它读取一个 TLS ClientHello 后故意不应答，请求必然以握手失败告终，测试断言的是录制到的结构，不需要证书、`verify=False` 或外网。解析只覆盖 TLS 记录头、握手头、cipher suites、supported_versions、ALPN 与 SNI，并把结果规范成无序、剔除 GREASE 的能力集合（TLS 1.3、ALPN `h2`/`http/1.1`、TLS 1.3 cipher 与关键扩展）；这个共享能力集合是回归基线，不锁定 ja3/ja4、套件顺序、曲线或任何绝对指纹值。
 
-跨源夹具使用 `127.0.0.1` 与 `127.0.0.2` 两个 loopback 地址，使 Cookie domain 真正不同；受限沙箱若只暴露 `127.0.0.1`，回退到不同端口并放弃 Cookie 剥离断言，因为 Cookie 不按端口隔离。两种内建 HTTP 引擎都由框架逐跳处理重定向并重新计算 Cookie。cycronet 缺失时只跳过该引擎的参数化用例，不跳过整个模块；模块整体仍要求 native 扩展与 `pytest.mark.native`，离线门禁只运行 unit 测试，不受影响。
+跨源夹具使用 `127.0.0.1` 与 `127.0.0.2` 两个 loopback 地址，使 Cookie domain 真正不同；受限沙箱若只暴露 `127.0.0.1`，回退到不同端口并放弃 Cookie 剥离断言，因为 Cookie 不按端口隔离。各内建 HTTP 引擎都由框架逐跳处理重定向并重新计算 Cookie。cycronet 或 wreq 缺失时只跳过对应引擎的参数化用例，不跳过整个模块；模块整体仍要求 native 扩展与 `pytest.mark.native`，离线门禁只运行 unit 测试，不受影响。
 
 ## 自定义传输
 
@@ -78,7 +80,7 @@ Page 关闭时停止接收新的 HTTP 请求，主动中断它拥有的宿主和
 
 Worker 的取消也会中断正在运行的 HTTP 请求，包括 CORS 预检和重定向的当前一跳。每一跳完成即解绑自己的中断句柄，再处理响应。Page 仍等待传输清理完成。关闭日志在 `background-futures` 中区分 `worker-resource` 和 `host-callback`；已运行的 Python 回调仍须自行及时结束。
 
-两种内建引擎共享 `AsyncTransport`，每次提交只发送一跳。Profile 对导航、Window、Worker 和宿主 HTTP 的每一跳重新做公平准入。资源请求共用预检、重定向和响应策略，宿主请求按自己的重定向选项处理。整个请求共用一个截止时间，排队超时由 Profile 调度器处理。传输在 I/O Task 清理完成后结算 Future。Windows 上 curl_cffi 的专用线程使用 selector loop。
+各内建 HTTP 引擎共享 `AsyncTransport`，每次提交只发送一跳。Profile 对导航、Window、Worker 和宿主 HTTP 的每一跳重新做公平准入。资源请求共用预检、重定向和响应策略，宿主请求按自己的重定向选项处理。整个请求共用一个截止时间，排队超时由 Profile 调度器处理。传输在 I/O Task 清理完成后结算 Future。Windows 上 curl_cffi 的专用线程使用 selector loop。
 
 `network/backend.py` 负责引擎所有权、准入和关闭，`network/host_http.py` 负责宿主 HTTP 的重定向、超时和终态交付。宿主与资源请求共用 `network/request_builder.py` 生成传输请求并计算剩余时间。
 

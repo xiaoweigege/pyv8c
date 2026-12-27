@@ -1,4 +1,4 @@
-"""Both built-in HTTP engines share one cancellable delivery skeleton."""
+"""The built-in HTTP engines share one cancellable delivery skeleton."""
 import asyncio
 import sys
 import threading
@@ -15,6 +15,7 @@ from pyv8c.network.backend import NetworkBackend
 from pyv8c.network.cronet import CronetTransport
 from pyv8c.network.curl_cffi import CurlCffiTransport
 from pyv8c.network.models import NetworkRequest, NetworkUnavailableError, RequestHandle
+from pyv8c.network.wreq import WreqTransport
 
 ENGINES = ("curl_cffi", "cronet")
 
@@ -101,22 +102,26 @@ def _wait_for(predicate, timeout=3.0):
     return predicate()
 
 
-def test_the_two_names_are_the_only_built_in_http_engines(fake_curl, fake_cronet):
+def test_the_built_in_http_engines_share_one_skeleton(fake_curl, fake_cronet):
     # A host may register probe engines in the same process; only the built-in
     # names and the absence of the removed opt-in siblings are ours to assert.
     http = set(registry.transport_names("http"))
     assert set(ENGINES) <= http
-    assert not {"curl_cffi_async", "cronet_async"} & http
+    assert "wreq" in http
+    assert not {"curl_cffi_async", "cronet_async", "wreq_async"} & http
     assert "websockets" in registry.transport_names("ws")
     assert "cronet" not in registry.transport_names("ws")
     assert registry.accepts_proxy("curl_cffi") is True
     assert registry.accepts_proxy("cronet") is True
+    assert registry.accepts_proxy("wreq") is True
     assert not hasattr(registry, "supports_abort")
-    # One skeleton, two protocol implementations; no opt-in sibling remains.
+    # One skeleton, three protocol implementations; no opt-in sibling remains.
     assert issubclass(CurlCffiTransport, AsyncTransport)
     assert issubclass(CronetTransport, AsyncTransport)
+    assert issubclass(WreqTransport, AsyncTransport)
     assert CurlCffiTransport.submit_request is AsyncTransport.submit_request
     assert CronetTransport.submit_request is AsyncTransport.submit_request
+    assert WreqTransport.submit_request is AsyncTransport.submit_request
     assert CronetTransport.FOLLOWS_ITSELF is False
 
 

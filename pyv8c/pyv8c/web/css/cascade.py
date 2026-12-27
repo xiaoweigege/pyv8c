@@ -17,7 +17,7 @@ from .cssom import CSSStyleDeclaration
 from .properties import INHERITED_PROPERTIES, TAG_INHERITED_DEFAULTS, initial_values_for
 from .colors import SYSTEM_COLORS
 from .parser import (_box_values, _space_parts, parse_border_radius_shorthand,
-                     parse_declarations, parse_outline_shorthand, valid_color,
+                     parse_declarations, parse_outline_shorthand, strip_comments, valid_color,
                      OUTLINE_LONGHAND_NAMES, _BORDER_RADIUS_CORNERS, FOCUS_RING_COLOR)
 from ..dom.scrollbars import horizontal_scrollbar, vertical_scrollbar
 from .stylesheet import stylesheet_source
@@ -292,9 +292,16 @@ def _cascade(element, rules, cache=None):
             values['display'] = 'none'
         elif input_type in ('button', 'submit', 'reset', 'color', 'checkbox', 'radio', 'range', 'file',
                           'text', 'search', 'password', 'tel', 'email', 'url', 'time'):
+            background = (
+                'rgb(239, 239, 239)' if input_type in ('button', 'submit', 'reset', 'color')
+                else 'rgb(255, 255, 255)' if input_type in (
+                    'range', 'text', 'search', 'password', 'tel', 'email', 'url', 'time')
+                else None)
             values.update({'font-family': 'Arial', 'font-size': '13.3333px',
                            'box-sizing': 'border-box',
                            'color': 'rgb(16, 16, 16)' if input_type == 'range' else 'rgb(0, 0, 0)'})
+            if background is not None:
+                values['background-color'] = background
             if input_type in ('button', 'submit', 'reset'):
                 values.update({'padding': '1px 6px', 'border-width': '2px', 'text-align': 'center'})
             elif input_type == 'color':
@@ -306,13 +313,19 @@ def _cascade(element, rules, cache=None):
                                'padding-left': '1px', 'border-width': '2px'})
             else:
                 values.update({'padding': '0px', 'border-width': '0px'})
+        elif input_type in ('date', 'number'):
+            values['background-color'] = 'rgb(255, 255, 255)'
     if tag_name in ('select', 'option', 'button'):
         # Chrome's form controls use the platform small control font (Arial on macOS).
         values.update({'font-family': 'Arial', 'font-size': '13.3333px',
                        'color': 'rgb(0, 0, 0)'})
+        if tag_name == 'select':
+            values['background-color'] = 'rgb(255, 255, 255)'
+        elif tag_name == 'button':
+            values['background-color'] = 'rgb(239, 239, 239)'
     elif tag_name == 'textarea':
         values.update({'font-family': 'monospace', 'font-size': '13.3333px',
-                       'color': 'rgb(0, 0, 0)'})
+                       'color': 'rgb(0, 0, 0)', 'background-color': 'rgb(255, 255, 255)'})
     if tag_name == 'progress':
         size = _px(values.get('font-size', '16px'), 16) or 16
         values.update({
@@ -734,7 +747,7 @@ def _parse_style_elements(document):
         source = stylesheet_source(node)
         if not source:
             continue
-        for selector, block in re.findall(r"([^{}]+)\{([^{}]*)\}", source):
+        for selector, block in re.findall(r"([^{}]+)\{([^{}]*)\}", strip_comments(source)):
             parsed = _stylesheet_selector(selector)
             if parsed:
                 groups, counts = zip(*parsed)
