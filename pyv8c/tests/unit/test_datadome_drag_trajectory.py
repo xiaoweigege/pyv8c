@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip('pyv8c.pyv8')
+
 
 @pytest.fixture(scope='module')
 def example():
