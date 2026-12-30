@@ -1,0 +1,5 @@
+[
+  {"name": "html", "namespace": "http://www.w3.org/1999/xhtml"},
+  {"name": "svg", "namespace": "http://www.w3.org/2000/svg"},
+  {"name": "math", "namespace": "http://www.w3.org/1998/Math/MathML"}
+]

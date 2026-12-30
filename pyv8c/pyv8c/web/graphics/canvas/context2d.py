@@ -25,6 +25,8 @@ def _raster_surface(width, height, settings):
                         gpu=not bool(settings.get("willReadFrequently", False)))
 from .gradient import CanvasGradient
 from .text import TextMetrics
+from .text_cluster import TextCluster, parse_text_cluster_options
+from .shaped_text import ShapedText, enforce_unsigned_long, strict_double
 from ..path import Path as _CanvasPath
 
 
@@ -144,29 +146,6 @@ def _is_canvas_image_source(value):
 def _float32(value):
     """Round to the float Skia and Blink keep glyph boxes in."""
     return struct.unpack("f", struct.pack("f", float(value)))[0]
-
-
-def _next_float32(value):
-    bits = struct.unpack("I", struct.pack("f", value))[0]
-    bits += 1 if value >= 0 else -1
-    return struct.unpack("f", struct.pack("I", bits))[0]
-
-
-def _glyph_rect(left, top, right, bottom):
-    """Blink's ``gfx::BoundingRect`` for one glyph's path bounds.
-
-    A side whose extent does not survive the float subtraction is grown by one
-    float, as Blink does so the rectangle still contains the original edges.
-    """
-    left, right = min(left, right), max(left, right)
-    top, bottom = min(top, bottom), max(top, bottom)
-    width = _float32(right - left)
-    if _float32(left + width) != right:
-        width = _next_float32(width)
-    height = _float32(bottom - top)
-    if _float32(top + height) != bottom:
-        height = _next_float32(height)
-    return left, top, width, height
 
 
 def _glyph_advance_raw(advance):
@@ -568,6 +547,252 @@ class CanvasRenderingContext2D:
         self._draw_text(text, x, y, self._stroke, self._stroke_state(),
                         max_width=max_width)
 
+    def _resolved_direction(self):
+        if self._direction in ("ltr", "rtl"):
+            return self._direction
+        canvas = self._canvas
+        try:
+            from ..css.cascade import computed_style
+            style = computed_style(canvas)
+            value = str(style.get("direction", "ltr")).strip().lower()
+            if value in ("ltr", "rtl"):
+                return value
+        except Exception:
+            pass
+        document = getattr(canvas, "ownerDocument", None)
+        root = document.get_documentElement() if document is not None else None
+        if root is not None:
+            value = str(root.attributes.get("dir", "")).strip().lower()
+            if value in ("ltr", "rtl"):
+                return value
+        return "ltr"
+
+    def _current_text_layout(self, text):
+        from ...dom import font_measurement
+        from ....foundation.environment import environment_of
+        from .text_layout import TextLayout
+        style = self._font_style()
+        environment = environment_of(getattr(self._canvas, "_services", None))
+        size = font_measurement._canvas_font_size(style)
+        return TextLayout(str(text), style, environment, size,
+                          align=self._align, baseline=self._baseline,
+                          direction=self._resolved_direction())
+
+    def _layout_draw_data(self, layout, start, end):
+        """Glyph runs for a shaped subrange, positioned from its visual left."""
+        from ....foundation import text as text_engine
+        selected = [glyph for glyph in layout.glyphs
+                    if glyph.cluster_start < end and glyph.cluster_end > start]
+        if not selected:
+            return 0.0, 0.0, []
+        size = layout.size
+        minimum = min(glyph.pen_float for glyph in selected)
+        entries = [(glyph,
+                    glyph.pen_float - minimum + glyph.offset[0],
+                    -glyph.offset[1]) for glyph in selected]
+        blocks = []
+        for glyph, pos_x, pos_y in entries:
+            if blocks and blocks[-1][0] == glyph.face:
+                blocks[-1][1].append((glyph, pos_x, pos_y))
+            else:
+                blocks.append((glyph.face, [(glyph, pos_x, pos_y)]))
+        draw_runs = []
+        for face, items in blocks:
+            if not text_engine.bitmap_face(face[0], face[1]):
+                draw_runs.append((face, [glyph.glyph for glyph, _, _ in items],
+                                  [(pos_x, pos_y) for _, pos_x, pos_y in items],
+                                  size))
+                continue
+            for glyph, pos_x, pos_y in items:
+                glyph_size = size
+                code = glyph.glyph
+                if code:
+                    rect = text_engine.bitmap_glyph_rect(face[0], face[1], size, code)
+                    if rect is not None:
+                        origin_x, origin_y, width, _height = rect
+                        effective = math.floor(width + 0.5)
+                        if effective > 0:
+                            glyph_size = float(effective)
+                        pos_x += math.floor(origin_x + 0.5)
+                        pos_y -= math.floor(origin_y + 0.5)
+                if (draw_runs and draw_runs[-1][0] == face
+                        and draw_runs[-1][3] == glyph_size):
+                    draw_runs[-1][1].append(code)
+                    draw_runs[-1][2].append((pos_x, pos_y))
+                else:
+                    draw_runs.append((face, [code], [(pos_x, pos_y)], glyph_size))
+        raw = sum(glyph.advance_raw for glyph in selected)
+        width = _float32(_float32(max(raw, 0)) / 65536.0)
+        pen = sum(glyph.advance for glyph in selected)
+        return width, pen, draw_runs
+
+    def _draw_layout_range(self, layout, x, y, style, stroke, align, baseline,
+                           start, end, direction_override=None):
+        if self._surface is None or layout is None:
+            return
+        x, y = float(x), float(y)
+        if not math.isfinite(x) or not math.isfinite(y):
+            return
+        width, pen, draw_runs = self._layout_draw_data(layout, start, end)
+        direction = (direction_override if direction_override is not None
+                     else self._resolved_direction())
+        if align == "start":
+            align = "right" if direction == "rtl" else "left"
+        elif align == "end":
+            align = "left" if direction == "rtl" else "right"
+        location_x = x
+        if align == "center":
+            location_x = _float32(location_x - width / 2.0)
+        elif align == "right":
+            location_x = _float32(location_x - width)
+        location_y = _float32(y + layout.baseline_offset(baseline))
+        face = layout.primary_face
+        path, index = (face[0], face[1]) if face else ("", 0)
+        rgba, gradient = self._brush(style)
+        self._surface.draw_text(layout.text, (location_x, location_y),
+                                self._transform, (str(path or ""), int(index),
+                                                  layout.size),
+                                ('l', 's'), rgba, gradient, self._composite,
+                                stroke, (pen, draw_runs), self._shadow_state(),
+                                self._global_alpha)
+
+    def fn_shapeText(self, text=MISSING, *_extra):
+        interface_name = type(self).__name__
+        if text is MISSING:
+            raise missing_error(interface_name, 'shapeText', 1, 0, constructor=False)
+        layout = self._current_text_layout(str(dom_string(text)))
+        return ShapedText(layout)
+
+    def _glyph_run_argument(self, value, member, position=1):
+        interface_name = type(self).__name__
+        from ....foundation.arguments import interface_value
+        return interface_value(value, 'GlyphRun', interface_name, member, position)
+
+    def _draw_glyph_run(self, glyph_run, x, y, stroke=None):
+        shaped = glyph_run._shaped_text
+        layout = shaped._layout if shaped is not None else None
+        if layout is None:
+            return
+        self._draw_layout_range(layout, glyph_run._x + x, glyph_run._y + y,
+                                self._fill if stroke is None else self._stroke,
+                                stroke, 'left', layout.baseline,
+                                glyph_run._start, glyph_run._end,
+                                direction_override=layout.base_direction)
+
+    def fn_fillGlyphRun(self, glyphRun=MISSING, x=MISSING, y=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((glyphRun, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'fillGlyphRun', 3, position,
+                                    constructor=False)
+        run = self._glyph_run_argument(glyphRun, 'fillGlyphRun')
+        xs = strict_double(x, interface_name, 'fillGlyphRun')
+        ys = strict_double(y, interface_name, 'fillGlyphRun')
+        self._draw_glyph_run(run, xs, ys)
+
+    def fn_strokeGlyphRun(self, glyphRun=MISSING, x=MISSING, y=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((glyphRun, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'strokeGlyphRun', 3, position,
+                                    constructor=False)
+        run = self._glyph_run_argument(glyphRun, 'strokeGlyphRun')
+        xs = strict_double(x, interface_name, 'strokeGlyphRun')
+        ys = strict_double(y, interface_name, 'strokeGlyphRun')
+        self._draw_glyph_run(run, xs, ys, self._stroke_state())
+
+    def _glyph_run_sequence(self, glyph_runs, member):
+        interface_name = type(self).__name__
+        from ....foundation.arguments import IdlArgumentError, interface_value
+        def convert(item):
+            try:
+                return interface_value(item, 'GlyphRun', interface_name, member, 1)
+            except IdlArgumentError as exc:
+                raise PageTypeError(
+                    f"Failed to execute '{member}' on '{interface_name}':"
+                    " Failed to convert value to 'GlyphRun'.") from exc
+        try:
+            return sequence(glyph_runs, convert=convert)
+        except IdlArgumentError as exc:
+            if str(exc).startswith(f"Failed to execute '{member}'"):
+                raise
+            raise PageTypeError(
+                f"Failed to execute '{member}' on '{interface_name}': {exc}") from exc
+
+    def fn_fillGlyphRuns(self, glyphRuns=MISSING, x=MISSING, y=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((glyphRuns, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'fillGlyphRuns', 3, position,
+                                    constructor=False)
+        runs = self._glyph_run_sequence(glyphRuns, 'fillGlyphRuns')
+        xs = strict_double(x, interface_name, 'fillGlyphRuns')
+        ys = strict_double(y, interface_name, 'fillGlyphRuns')
+        for run in runs:
+            self._draw_glyph_run(run, xs, ys)
+
+    def fn_strokeGlyphRuns(self, glyphRuns=MISSING, x=MISSING, y=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((glyphRuns, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'strokeGlyphRuns', 3, position,
+                                    constructor=False)
+        runs = self._glyph_run_sequence(glyphRuns, 'strokeGlyphRuns')
+        xs = strict_double(x, interface_name, 'strokeGlyphRuns')
+        ys = strict_double(y, interface_name, 'strokeGlyphRuns')
+        for run in runs:
+            self._draw_glyph_run(run, xs, ys, self._stroke_state())
+
+    def _draw_text_cluster(self, text_cluster, x, y, options, stroke=None):
+        interface_name = type(self).__name__
+        member = 'strokeTextCluster' if stroke is not None else 'fillTextCluster'
+        cluster_x = options.get('x', text_cluster._x)
+        cluster_y = options.get('y', text_cluster._y)
+        align = options.get('align', text_cluster._align)
+        baseline = options.get('baseline', text_cluster._baseline)
+        shaped = text_cluster._shaped_text
+        layout = shaped._layout if shaped is not None else None
+        if layout is None:
+            return
+        self._draw_layout_range(
+            layout, cluster_x + x, cluster_y + y,
+            self._stroke if stroke is not None else self._fill, stroke,
+            align, baseline, text_cluster._start, text_cluster._end)
+
+    def fn_fillTextCluster(self, textCluster=MISSING, x=MISSING, y=MISSING,
+                           options=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((textCluster, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'fillTextCluster', 3, position,
+                                    constructor=False)
+        from ....foundation.arguments import interface_value
+        cluster = interface_value(textCluster, 'TextCluster', interface_name,
+                                  'fillTextCluster', 1)
+        xs = strict_double(x, interface_name, 'fillTextCluster')
+        ys = strict_double(y, interface_name, 'fillTextCluster')
+        parsed = (parse_text_cluster_options(options, interface_name,
+                                             'fillTextCluster')
+                  if options is not MISSING else {})
+        self._draw_text_cluster(cluster, xs, ys, parsed)
+
+    def fn_strokeTextCluster(self, textCluster=MISSING, x=MISSING, y=MISSING,
+                             options=MISSING, *_extra):
+        interface_name = type(self).__name__
+        for position, value in enumerate((textCluster, x, y)):
+            if value is MISSING:
+                raise missing_error(interface_name, 'strokeTextCluster', 3, position,
+                                    constructor=False)
+        from ....foundation.arguments import interface_value
+        cluster = interface_value(textCluster, 'TextCluster', interface_name,
+                                  'strokeTextCluster', 1)
+        xs = strict_double(x, interface_name, 'strokeTextCluster')
+        ys = strict_double(y, interface_name, 'strokeTextCluster')
+        parsed = (parse_text_cluster_options(options, interface_name,
+                                             'strokeTextCluster')
+                  if options is not MISSING else {})
+        self._draw_text_cluster(cluster, xs, ys, parsed, self._stroke_state())
+
     def fn_rect(self, x=MISSING, y=MISSING, width=MISSING, height=MISSING, *_extra):
         x, y, width, height = self._path_numbers('rect', (x, y, width, height))
         if not all(math.isfinite(value) for value in (x, y, width, height)):
@@ -894,109 +1119,15 @@ class CanvasRenderingContext2D:
             self._filter = value
         elif _parses_as_filter(str(value)):
             self._filter = str(value)
-    def _text_boxes(self, text, style, environment):
-        """The boxes ``measureText`` reports, taken from the run that was measured.
-
-        ``actualBoundingBox`` is the glyph ink counted from the origin, leftwards on the left
-        as the spec counts it, and ``fontBoundingBox`` the face's own ascent and descent.
-        Glyph boxes, the pen and the run's union follow Blink's float32 arithmetic, so the
-        last bit matches what a page reads from Chrome.
-        """
-        from ...dom import font_measurement
-        from ....foundation import text as text_engine
-        boxes = {}
-        size = font_measurement._canvas_font_size(style)
-        found = font_measurement._font_metrics(style, environment, size=size)
-        if found is not None:
-            boxes["font_ascent"] = found.ascent
-            boxes["font_descent"] = found.descent
-            boxes["hanging"] = text_engine.hanging_baseline(found.ascent)
-            boxes["ideographic"] = (found.ideographic_baseline
-                                    if found.ideographic_baseline is not None
-                                    else -found.descent)
-        run, _record = font_measurement._shaped(text, style, environment, size=size)
-        if run is None or not text:
-            return boxes
-        faces = getattr(run, "faces", ())
-        spans = getattr(run, "face_spans", ())
-        glyphs = getattr(run, "glyphs", ())
-
-        def face_for(index):
-            if not faces:
-                return None
-            if not spans:
-                return faces[0]
-            for start, end, face in spans:
-                if start <= index < end:
-                    return face
-            return faces[0]
-
-        min_x = max_x = min_y = max_y = 0.0
-        have_ink = False
-        pen_raw = 0
-        for index, (advance, (offset_x, offset_y), extent) in enumerate(
-                zip(run.advances, run.offsets, run.extents)):
-            face = face_for(index)
-            left, top, right, bottom = extent
-            if face is not None and index < len(glyphs) and glyphs[index]:
-                bitmap = text_engine.bitmap_glyph_extent(
-                    face[0], face[1], size, glyphs[index], advance)
-                if bitmap is not None:
-                    bearing_x, bearing_y, width, height = bitmap
-                    left = _float32(bearing_x)
-                    top = _float32(-bearing_y)
-                    right = _float32(bearing_x + width)
-                    bottom = _float32(-(bearing_y + height))
-            left = _float32(left)
-            top = _float32(top)
-            right = _float32(right)
-            bottom = _float32(bottom)
-            if right != left and bottom != top:
-                left, top, width, height = _glyph_rect(left, top, right, bottom)
-                x = _float32(left + _float32(pen_raw / 65536.0))
-                x = _float32(x + _float32(offset_x))
-                y = _float32(top - _float32(offset_y))
-                right_edge = _float32(x + width)
-                bottom_edge = _float32(y + height)
-                if not have_ink:
-                    min_x, max_x, min_y, max_y = x, right_edge, y, bottom_edge
-                    have_ink = True
-                else:
-                    min_x = min(min_x, x)
-                    max_x = max(max_x, right_edge)
-                    min_y = min(min_y, y)
-                    max_y = max(max_y, bottom_edge)
-            pen_raw += _glyph_advance_raw(advance)
-        if not have_ink:
-            boxes.update({"actual_left": 0.0, "actual_right": 0.0,
-                          "actual_ascent": 0.0, "actual_descent": 0.0})
-            return boxes
-        run_width = _float32(max_x - min_x)
-        run_height = _float32(max_y - min_y)
-        boxes.update({
-            "actual_left": _float32(-min_x),
-            "actual_right": _float32(min_x + run_width),
-            "actual_ascent": _float32(-min_y),
-            "actual_descent": _float32(min_y + run_height),
-        })
-        return boxes
-    def fn_measureText(self, text='', *_):
-        """A run's width and boxes, from the face and the shaping a box measures with."""
-        text = str(text)
-        style = self._font_style()
-        from ...dom import font_measurement
-        from ....foundation.environment import environment_of
-        environment = environment_of(getattr(self._canvas, "_services", None))
-        size = font_measurement._canvas_font_size(style)
-        run, _ = font_measurement._shaped(text, style, environment, size=size)
-        if run is not None:
-            advance = 0
-            for value in run.advances:
-                advance += _glyph_advance_raw(value)
-            width = _float32(_float32(max(advance, 0)) / 65536.0)
-        else:
-            width = _float32(font_measurement.text_width(text, style, environment, size=size))
-        return TextMetrics(width, **self._text_boxes(text, style, environment))
+    def fn_measureText(self, text=MISSING, *_):
+        """The shaped metrics for *text* under the current canvas text styles."""
+        interface_name = type(self).__name__
+        if text is MISSING:
+            raise missing_error(interface_name, 'measureText', 1, 0, constructor=False)
+        layout = self._current_text_layout(str(dom_string(text)))
+        return TextMetrics(**layout.glyph_metrics(),
+                           shaped_text=ShapedText(layout),
+                           baseline_y=layout.baseline_y)
     def fn_save(self, *_):
         self._stack.append((self._fill, self._stroke, self._font, self._baseline,
                             self._composite, self._filter, self._transform, self._shadow,

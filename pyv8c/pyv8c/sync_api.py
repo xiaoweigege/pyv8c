@@ -232,6 +232,11 @@ class Page(_Owned):
     def wait_for_load_state(self, state='load', timeout=30):
         return self._driver.call(self._impl.wait_for_load_state, state, timeout=timeout)
 
+    def html(self, raw=False):
+        'Return the rendered HTML snapshot; raw=True keeps the browser serialization.'
+        self._driver.check()
+        return self._impl.html(raw=raw)
+
     def wait_for(self, expression, timeout=30):
         return self._driver.call(self._impl.wait_for, expression, timeout=timeout)
 

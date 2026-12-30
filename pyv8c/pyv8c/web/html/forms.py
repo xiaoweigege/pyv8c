@@ -12,6 +12,7 @@ from ..page_errors import LegacyPropertyError, PageTypeError
 from ..dom.collections import DOMTokenList, HTMLFormControlsCollection, HYPERLINK_REL_TOKENS, NodeList
 from ..dom.element import Element
 from .elements import HTMLElement
+from .window_features import WindowFeaturesMixin
 from .utils import document_url, form_owner, set_url_value, url_value
 from ..dom.utils import crlf, encode_entries, replace_query, urlencoded
 
@@ -139,7 +140,7 @@ def _is_multiple(select):
 
 
 @interface('HTMLFormElement', 'HTMLElement')
-class HTMLFormElement(HTMLElement):
+class HTMLFormElement(WindowFeaturesMixin, HTMLElement):
     """``<form>``: the controls whose form owner it is.  ``elements`` holds them in
     document order -- descendants and controls elsewhere naming it with ``form=``;
     the owner is the form named by the attribute, else the nearest ancestor form.

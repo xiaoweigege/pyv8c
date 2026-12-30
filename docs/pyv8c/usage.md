@@ -80,6 +80,7 @@ SQLite 文件中的 Cookie 和站点存储可能含有登录凭据。请放在�
 | 调用 | 契约 |
 | --- | --- |
 | `set_content(html, url="about:blank")` | 注入 HTML 并等待 wait_until（默认 load）；commit 可观察未完成的解析 |
+| `html(raw=False)` | 返回当前渲染后文档的离线 HTML 快照（含 DOCTYPE）：移除 `script` 与原有 `base`，在 `head` 最前插入指向当前 URL 的 `<base>`；`raw=True` 返回浏览器完整序列化（保留脚本与 base）。iframe 仅保留标签，不内联子文档 |
 | `goto(url, timeout=30, wait_until="load")` | 导航并等待 `commit`、`domcontentloaded` 或 `load`；`None` 按提交阶段处理 |
 | `evaluate(script, filename=None, timeout=30)` | 执行源码并物化可返回的数据，不自动等待 Promise |
 | `await evaluate_async(script, filename=None, timeout=30)` | 异步入口。返回值与 `evaluate` 相同，启用 `threaded_pages` 后在页面线程执行 |
@@ -171,7 +172,7 @@ assert values["viewport.width"] == 1280
 | `interface_overrides` | None；接口成员实验性替代回调 |
 | `webgl_backend` | `simulated`；WebGL 后端，可选 `angle`（实验性，见 [ANGLE 实验后端](angle-prototype.md)） |
 | `angle_library_dir` | None；ANGLE 的 EGL/GLES 库目录，未指定时由 `comfy-angle` 解析 |
-| `idl_path` | None。省略时，包内 Mac 档案路径配对 `idl/idl-158.0.8127.36.zip`（文件缺失则回退）。无参 `Browser()`、映射、`BrowserEnvironment` 和其它档案都读包内 `idl.zip`。显式路径优先。直接 `Idl.load()` 仍读包内 `idl.zip` |
+| `idl_path` | None。省略时，包内 Mac 档案路径配对 `idl/idl-159.0.8154.113.zip`（文件缺失则回退）。无参 `Browser()`、映射、`BrowserEnvironment` 和其它档案都读包内 `idl.zip`。显式路径优先。直接 `Idl.load()` 仍读包内 `idl.zip` |
 | `baseline_mismatch` | `warn`；实现或 Window 顺序与所选基线不匹配时警告，`error` 为严格校验 |
 
 `new_profile(proxy=..., trace=..., traceable=..., trace_callback=..., trace_scripts=...)` 可设置相应会话选项；`new_page(trace_scripts=...)` 也可覆盖脚本筛选，详见[运行跟踪](tracing.md)。网络与资源回调的线程限制见[资源加载](resource-loading.md)。

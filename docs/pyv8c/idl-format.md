@@ -8,9 +8,9 @@
 
 运行时默认读取 `pyv8c/pyv8c/idl/idl.zip`，归档中包含一个 JSON 文档，也可通过 Browser 的 `idl_path` 指定 ZIP 或 JSON。只接受当前格式版本 **10**，包内基线标记 Chromium **154.0.8030.0**；其他格式需重新生成。
 
-环境档案位于 `pyv8c/pyv8c/data/chrome-environment.json`，当前 source 记录的采集浏览器为 Chrome **156.0.8078.80**。省略 `environment` 时，`Browser` 整份读取这份 Windows 档案。把档案路径传给 `environment` 时整份读取该文件；包内 Mac 档案是同目录的 `chrome-environment-darwin.json`，例如 `Browser(environment=profile_path("darwin"))`。`chrome-environment.json` 仍是部分覆盖的底稿，也是采集器的默认输出。IDL 的来源版本、环境档案版本、原生 V8 版本和测试使用的 Chrome 是不同信息，不能互相推算。环境档案还记录实际采集参数，应随结果一起核对。
+环境档案位于 `pyv8c/pyv8c/data/chrome-environment.json`，当前 source 记录的采集浏览器为 Chrome **156.0.8078.80**。省略 `environment` 时，`Browser` 整份读取这份 Windows 档案。把档案路径传给 `environment` 时整份读取该文件；包内 Mac 档案是同目录的 `chrome-environment-darwin.json`，例如 `Browser(environment=profile_path("darwin"))`。`chrome-environment.json` 仍是部分覆盖的底稿，也是采集器的默认输出；包内 Mac 档案对应 Chrome **159.0.8154.113**。IDL 的来源版本、环境档案版本、原生 V8 版本和测试使用的 Chrome 是不同信息，不能互相推算。环境档案还记录实际采集参数，应随结果一起核对。
 
-省略 `idl_path` 时，包内 Mac 档案路径配对 `idl/idl-158.0.8127.36.zip`；该文件缺失则回退到包内 `idl.zip`。省略 `environment`、传入映射或 `BrowserEnvironment`、以及其它档案路径，都读取包内 `idl.zip`。显式 `idl_path` 优先。直接 `Idl.load()` 始终读取包内基线 **154.0.8030.0**。原生 V8 版本仍是 15.4.68。
+省略 `idl_path` 时，包内 Mac 档案路径配对 `idl/idl-159.0.8154.113.zip`；该文件缺失则回退到包内 `idl.zip`。省略 `environment`、传入映射或 `BrowserEnvironment`、以及其它档案路径，都读取包内 `idl.zip`。显式 `idl_path` 优先。直接 `Idl.load()` 始终读取包内基线 **154.0.8030.0**。原生 V8 版本仍是 15.4.68。
 
 `source.preserved_overrides` 列出本次采集器未采集、但从原档案保留的显式配置；这些值不是本次 Chrome 会话的测量结果。
 
@@ -24,7 +24,8 @@ IDL 描述接口形状和绑定元数据，不包含完整方法实现。接口�
     "version": 10,
     "source": "tools/extract_idl.py",
     "chromium_version": "154.0.8030.0",
-    "report": {}
+    "report": {},
+    "provenance": {}
   },
   "interfaces": {}
 }
@@ -41,7 +42,7 @@ IDL 描述接口形状和绑定元数据，不包含完整方法实现。接口�
 | constants | 常量名称、值和安装位置 |
 | iteration | 独立的同步迭代语义及方法暴露 |
 
-成员包含名称、kind、length、property_flags 或 flags、setter、receiver、cross_origin、side_effect、main_world 等实际绑定所需信息。property_flags 是属性位的整数表示；不能从普通同名操作推导接口迭代能力。
+成员包含名称、kind、length、property_flags 或 flags、setter、receiver、cross_origin、cross_origin_get、cross_origin_set、side_effect、main_world 等实际绑定所需信息。property_flags 是属性位的整数表示；不能从普通同名操作推导接口迭代能力。新文档分别记录属性的 get/set cross-origin 检查；只有旧文档仅写 cross_origin 时，get/set 才共同回退到该值。
 
 可选的 `install_phase` 区分初始模板安装（省略或 `template`）、后期模板安装（`template_late`）和上下文对象安装（`object`）。提取器从 Chromium 生成的安装函数中记录该信息，原生层据此在每个 Realm 保持原型属性及 `constructor` 的相对顺序。未携带该字段的旧文档按初始模板处理。
 
@@ -80,7 +81,7 @@ async iterable 单独识别为尚未支持，不生成同步迭代配置。缺�
 python tools/extract_idl.py .\idl-output.zip --chromium-root D:\src\chromium --build-dir D:\src\chromium\src\out\Idl154Fresh --report
 ```
 
-提取输入为对应版本的 Chromium 生成绑定和源 IDL。上例输出到独立文件，生成目录应按实际环境调整；也可用 `--bindings-dir` 明确绑定目录。版本从源码 VERSION 读取，必要时使用有依据的 `--chromium-version`。仅改版本字符串不能替代对应版本的生成证据。
+提取输入为对应版本的 Chromium 生成绑定、源 IDL、`web_idl_database.pickle` 以及 `idl_member_installer.h`。数据库默认从生成绑定目录读取，可用 `--web-idl-database` 指定；header 默认从 `--chromium-root` 读取，可用 `--installer-header` 指定。导出器从 header 解析 Config 结构的字段顺序，支持 Attribute、Operation、ConstantValue、ExposedConstruct 及 NoAllocDirectCall 表；未知表类型、未知安装调用或字段布局不符会失败。生成结果还必须与 Web IDL Database 双向对账：Database 中的每个接口、namespace 和暴露的 callback interface 成员都必须出现在生成绑定中，生成绑定中的每个成员、构造项及明确的合成迭代器接口都必须能由 Database 解释。对账差异会列出详情并返回非零，且不会覆盖目标文件。报告与 `provenance` 记录数据库和 header 的 SHA-256、各类表数量、对账结果及允许的合成迭代器。上例输出到独立文件，生成目录应按实际环境调整；也可用 `--bindings-dir` 明确绑定目录。版本从源码 VERSION 读取，必要时使用有依据的 `--chromium-version`。仅改版本字符串不能替代对应版本的生成证据。
 
 `pyv8c/idls/` 保存按 Chromium 版本命名的归档，供指定版本的测试或调用方使用；运行时默认读取包内 `idl.zip`，更新版本归档不会自动更新包内基线。重建旧版本时，生成绑定和源 `.idl` 都必须来自目标版本：例如当前源码工作树是 154 时，不能直接把它的源 `.idl` 与 145 的生成绑定混用。可从本地对应 Git 标签准备独立的旧版源码，再指定旧版绑定目录和源码根，并保留版本证据。提取报告中的 `unresolved_signatures` 表示仍未还原的签名数量，即使 `parse_failures` 为空也不代表全部签名已解析。
 
@@ -96,6 +97,6 @@ python tools/extract_idl.py .\idl-output.zip --chromium-root D:\src\chromium --b
 python tools/collect_environment.py --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe" --out .\environment.json
 ```
 
-环境档案格式为 **4**。采集结果的 `bindings.own_order` 保存检查接口之前的 Window 自有属性枚举顺序，同时用于派生暴露集合；不再保存独立的 `bindings.exposed`。宿主属性按该顺序安装，未记录的名称使用稳定的 IDL 次序。未配置绑定档案时警告并使用稳定次序；旧格式和 `bindings.exposed` 不再支持。环境顺序可跨 IDL 摘要使用，但成员省略、迭代和暴露筛选仍受 `bindings.against` 校验。版本差异及可观察顺序差异按 `baseline_mismatch` 汇总；未能区分 V8 内置名称和目标浏览器新增名称时标为待分类，不当作确定缺失。`browser.idl_info["window_order_source"]` 显示 environment 或 fallback。
+环境档案格式为 **4**。采集命令可用 `--idl <zip/json>` 指定测量所用的 IDL 文档；省略时使用默认基线，`bindings.against` 记录所测文档的摘要。采集结果的 `bindings.own_order` 保存检查接口之前的 Window 自有属性枚举顺序，同时用于派生暴露集合；不再保存独立的 `bindings.exposed`。宿主属性按该顺序安装，未记录的名称使用稳定的 IDL 次序。未配置绑定档案时警告并使用稳定次序；旧格式和 `bindings.exposed` 不再支持。环境顺序可跨 IDL 摘要使用，但成员省略、迭代和暴露筛选仍受 `bindings.against` 校验。版本差异及可观察顺序差异按 `baseline_mismatch` 汇总；未能区分 V8 内置名称和目标浏览器新增名称时标为待分类，不当作确定缺失。`browser.idl_info["window_order_source"]` 显示 environment 或 fallback。
 
 先输出到独立文件核对 source、启动参数和能力来源，再决定是否更新随包档案。不要默认覆盖基线；采集到的设备、驱动和权限状态不等于框架已经实现了对应硬件能力。

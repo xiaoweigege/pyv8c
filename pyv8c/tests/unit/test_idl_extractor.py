@@ -27,7 +27,10 @@ def test_generated_installation_phases_are_preserved():
        unsigned(IDLMemberInstaller::FlagLocation::kPrototype),
        unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds),
        unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck),
-       unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck)}
+       unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck),
+       unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck),
+       unsigned(v8::SideEffectType::kHasNoSideEffect),
+       unsigned(V8PrivateProperty::CachedAccessor::kNone)}
     };'''
     text = ('void V8Fixture::InstallUnconditionalProperties() {' + table % 'early' + '}'
             + 'void V8Fixture::Impl::InstallContextIndependentProperties() {' + table % 'later' + '}'
@@ -62,8 +65,8 @@ void RunOperationCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (foo({1, 2})) { bar(); }
 }
 static const IDLMemberInstaller::AttributeConfig kAttributeTable[] = {
-  {"readonly", GetterCallback, nullptr, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasNoSideEffect), unsigned(V8PrivateProperty::CachedAccessor::kNone)},
-  {"value", GetterCallback, SetterCallback, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kInstance), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kDoNotCheck), unsigned(v8::SideEffectType::kHasSideEffect), unsigned(V8PrivateProperty::CachedAccessor::kNone)},
+  {"readonly", GetterCallback, nullptr, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasNoSideEffect), unsigned(V8PrivateProperty::CachedAccessor::kNone)},
+  {"value", GetterCallback, SetterCallback, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kInstance), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kDoNotCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasSideEffect), unsigned(V8PrivateProperty::CachedAccessor::kNone)},
 };
 static const IDLMemberInstaller::OperationConfig kOperationTable[] = {
   {"run", RunOperationCallback, 1, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kInterface), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kDoNotCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kDoNotCheck), unsigned(v8::SideEffectType::kHasSideEffect)},
@@ -74,6 +77,10 @@ static const IDLMemberInstaller::ConstantValueConfig kConstantValueTable[] = {
 '''
     members = extract_idl.extract_members(text)
     assert [item["name"] for item in members["prototype"]] == ["readonly"]
+    assert members["prototype"][0]["side_effect"] == "HasNoSideEffect"
+    assert members["prototype"][0]["cached_accessor"] == "None"
+    assert members["instance"][0]["cross_origin_get"] == "DoNotCheck"
+    assert members["instance"][0]["cross_origin_set"] == "Check"
     assert members["instance"][0]["setter"] == "SetterCallback"
     assert members["instance"][0]["setter_signature"]["parameters"][0]["idl_type"] == "IDLBoolean"
     assert members["interface"][0]["name"] == "run"
@@ -362,8 +369,8 @@ def test_no_alloc_direct_call_tables_keep_their_operations():
     one more brace level and a trailing ``v8::CFunction`` reference."""
     text = r'''
 static const IDLMemberInstaller::NoAllocDirectCallOperationConfig kOperationTable[] = {
-  {{"bindBuffer", BindBufferOperationCallback, 2, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasSideEffect)}, kNoAllocDirectCallOverloadsOfBindBuffer},
-  {{"viewport", ViewportOperationCallback, 4, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasSideEffect)}, kNoAllocDirectCallOverloadsOfViewport},
+  {{"bindBuffer", BindBufferOperationCallback, 2, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasSideEffect)}, kNoAllocDirectCallOverloadsOfBindBuffer, std::size(kNoAllocDirectCallOverloadsOfBindBuffer)},
+  {{"viewport", ViewportOperationCallback, 4, unsigned(v8::None), unsigned(IDLMemberInstaller::FlagLocation::kPrototype), unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), unsigned(v8::SideEffectType::kHasSideEffect)}, kNoAllocDirectCallOverloadsOfViewport, std::size(kNoAllocDirectCallOverloadsOfViewport)},
 };
 void BindBufferOperationCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (UNLIKELY(info.Length() < 2)) { exception_state.ThrowTypeError(ExceptionMessages::NotEnoughArguments(2, info.Length())); }
@@ -377,3 +384,306 @@ void BindBufferOperationCallback(const v8::FunctionCallbackInfo<v8::Value>& info
     assert members["prototype"][0]["location"] == "prototype"
     assert members["prototype"][0]["signature"]["required"] == 2
     assert members["prototype"][1]["length"] == 4
+
+
+_SCHEMA_HEADER = r'''
+namespace blink { class IDLMemberInstaller {
+ public:
+  struct AttributeConfig {
+    AttributeConfig& operator=(const AttributeConfig&) = delete;
+    const char* property_name;
+    v8::FunctionCallback callback_for_get;
+    v8::FunctionCallback callback_for_set;
+    unsigned v8_property_attribute : 3;
+    unsigned location : 2;
+    unsigned world : 2;
+    unsigned receiver_check : 1;
+    unsigned cross_origin_check_for_get : 1;
+    unsigned cross_origin_check_for_set : 1;
+    unsigned v8_side_effect : 2;
+    unsigned v8_cached_accessor : 2;
+  };
+  struct NoAllocDirectCallAttributeConfig {
+    AttributeConfig attribute_config;
+    raw_ptr<const v8::CFunction> v8_cfunction_for_set;
+  };
+  struct ConstantValueConfig {
+    const char* name;
+    int64_t value;
+  };
+  struct OperationConfig {
+    OperationConfig& operator=(const OperationConfig&) = delete;
+    const char* property_name;
+    v8::FunctionCallback callback;
+    unsigned length : 8;
+    unsigned v8_property_attribute : 3;
+    unsigned location : 2;
+    unsigned world : 2;
+    unsigned receiver_check : 1;
+    unsigned cross_origin_check : 1;
+    unsigned v8_side_effect : 2;
+  };
+  struct NoAllocDirectCallOperationConfig {
+    OperationConfig operation_config;
+    raw_ptr<const v8::CFunction> v8_cfunction_table_data;
+    uint32_t v8_cfunction_table_size;
+  };
+  struct ExposedConstructConfig {
+    ExposedConstructConfig& operator=(const ExposedConstructConfig&) = delete;
+    const char* name;
+    v8::AccessorNameGetterCallback callback;
+  };
+};
+}
+'''
+
+
+def test_installer_schema_is_read_from_the_chromium_header(tmp_path):
+    header = tmp_path / "idl_member_installer.h"
+    header.write_text(_SCHEMA_HEADER, encoding="utf-8")
+    schema = extract_idl.parse_installer_schema(header)
+    assert [field.name for field in schema["AttributeConfig"]] == [
+        "property_name", "callback_for_get", "callback_for_set", "v8_property_attribute",
+        "location", "world", "receiver_check", "cross_origin_check_for_get",
+        "cross_origin_check_for_set", "v8_side_effect", "v8_cached_accessor",
+    ]
+    assert schema["NoAllocDirectCallAttributeConfig"][0].nested == "AttributeConfig"
+    assert schema["NoAllocDirectCallOperationConfig"][0].nested == "OperationConfig"
+    bad = tmp_path / "bad.h"
+    bad.write_text(_SCHEMA_HEADER.replace("    unsigned v8_cached_accessor : 2;\n", ""), encoding="utf-8")
+    with pytest.raises(extract_idl.ExtractionError, match="AttributeConfig fields changed"):
+        extract_idl.parse_installer_schema(bad)
+
+
+def test_no_alloc_direct_call_attribute_table_restores_canvas_members():
+    fields = (
+        "globalAlpha", "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY",
+        "shadowBlur", "lineWidth", "miterLimit", "lineDashOffset",
+    )
+    entries = "\n".join(
+        '{{"%s", GetCallback, SetCallback, unsigned(v8::None), '
+        'unsigned(IDLMemberInstaller::FlagLocation::kPrototype), '
+        'unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds), '
+        'unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck), '
+        'unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck), '
+        'unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kDoNotCheck), '
+        'unsigned(v8::SideEffectType::kHasNoSideEffect), '
+        'unsigned(V8PrivateProperty::CachedAccessor::kNone)}, k%sSetNoAllocDirectCall},'
+        % (name, name) for name in fields)
+    text = ("static const IDLMemberInstaller::NoAllocDirectCallAttributeConfig"
+            " kAttributeTable[] = {\n" + entries + "\n};")
+    members, constructs, counts = extract_idl.extract_tables(text)
+    assert constructs == []
+    assert counts == {"NoAllocDirectCallAttributeConfig": 1}
+    assert [member["name"] for member in members["prototype"]] == list(fields)
+    alpha = members["prototype"][0]
+    assert alpha["kind"] == "attribute"
+    assert alpha["side_effect"] == "HasNoSideEffect"
+    assert alpha["cached_accessor"] == "None"
+    assert alpha["cross_origin_get"] == "Check"
+    assert alpha["cross_origin_set"] == "DoNotCheck"
+    assert alpha["cross_origin"] == "Check"
+    assert alpha["readonly"] is False
+
+
+def test_exposed_construct_tables_are_captured_separately():
+    text = ('static const IDLMemberInstaller::ExposedConstructConfig'
+            ' kExposedConstructTable[] = {\n'
+            '{"Widget", WidgetExposedConstructCallback},\n};')
+    members, constructs, counts = extract_idl.extract_tables(text)
+    assert members == {"instance": [], "prototype": [], "interface": []}
+    assert constructs == ["Widget"]
+    assert counts == {"ExposedConstructConfig": 1}
+
+
+def test_unknown_generated_table_types_and_install_calls_fail_closed():
+    with pytest.raises(extract_idl.ExtractionError, match="unsupported generated table type"):
+        extract_idl.extract_members(
+            "static const IDLMemberInstaller::FutureConfig kFutureTable[] = {{}};")
+    with pytest.raises(extract_idl.ExtractionError, match="unknown IDLMemberInstaller call"):
+        extract_idl.extract_members(
+            "void f() { IDLMemberInstaller::InstallFutureProperties(nullptr); }")
+
+
+def test_a_table_entry_with_the_wrong_field_count_fails_closed():
+    text = r'''
+static const IDLMemberInstaller::AttributeConfig kAttributeTable[] = {
+  {"short", GetterCallback, nullptr, unsigned(v8::None),
+   unsigned(IDLMemberInstaller::FlagLocation::kPrototype),
+   unsigned(IDLMemberInstaller::FlagWorld::kAllWorlds),
+   unsigned(IDLMemberInstaller::FlagReceiverCheck::kCheck),
+   unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck),
+   unsigned(IDLMemberInstaller::FlagCrossOriginCheck::kCheck),
+   unsigned(v8::SideEffectType::kHasSideEffect)},
+};
+'''
+    with pytest.raises(extract_idl.ExtractionError, match="expected 11"):
+        extract_idl.extract_members(text)
+
+
+def _manifest_for(definitions, *, synthetic=None, constructs=None):
+    from pyv8c.tools.web_idl_manifest import WebIdlManifest
+    by_name = {definition.name: definition for definition in definitions}
+    return WebIdlManifest(
+        definitions=by_name,
+        known_definitions=frozenset(by_name),
+        callback_interfaces=frozenset(),
+        synthetic_iterators=dict(synthetic or {}),
+        aliases=frozenset(),
+        legacy_factories=frozenset(),
+        construct_names=frozenset(by_name if constructs is None else constructs),
+        counts={},
+        database_path="web_idl_database.pickle",
+        database_sha256="0" * 64,
+    )
+
+
+def _definition(name="Fixture", *, attributes=("value",), operations=("run",),
+                constants=("ANSWER",), static_attribute=False):
+    from pyv8c.tools.web_idl_manifest import DefinitionManifest, MemberSpec
+    return DefinitionManifest(
+        name=name, kind="interface", parent=None, exposed_in=("Window",),
+        attributes=tuple(MemberSpec(item, "attribute", static_attribute) for item in attributes),
+        operations=tuple(MemberSpec(item, "operation", False) for item in operations),
+        constants=tuple(MemberSpec(item, "constant", False) for item in constants),
+        constructors=0, legacy_factories=(), aliases=(), iterable=None,
+        sync_iterator=None, async_iterator=None, stringifier=False,
+    )
+
+
+def _generated_definition(name="Fixture", *, attributes=(("value", False),),
+                          operations=(("run", False),), constants=("ANSWER",)):
+    members = {"instance": [], "prototype": [], "interface": []}
+    for member_name, static in attributes:
+        location = "interface" if static else "prototype"
+        members[location].append({"name": member_name, "kind": "attribute", "location": location})
+    for member_name, static in operations:
+        location = "interface" if static else "prototype"
+        members[location].append({"name": member_name, "kind": "operation", "location": location})
+    return {"members": members, "constants": [{"name": item} for item in constants]}
+
+
+def test_reconciliation_reports_missing_and_unexpected_members():
+    manifest = _manifest_for([_definition()])
+    result = {"Fixture": _generated_definition()}
+    assert extract_idl._reconcile(result, {"Fixture"}, manifest)["passed"] is True
+
+    missing = _generated_definition(attributes=())
+    with pytest.raises(extract_idl.ReconciliationError, match="missing member Fixture.attribute 'value'"):
+        extract_idl._reconcile({"Fixture": missing}, {"Fixture"}, manifest)
+
+    extra = _generated_definition(operations=(("run", False), ("extra", False)))
+    with pytest.raises(extract_idl.ReconciliationError, match="unexpected member Fixture.operation 'extra'"):
+        extract_idl._reconcile({"Fixture": extra}, {"Fixture"}, manifest)
+
+    wrong_static = _manifest_for([_definition(static_attribute=True)])
+    with pytest.raises(extract_idl.ReconciliationError, match="Fixture.attribute 'value'"):
+        extract_idl._reconcile({"Fixture": _generated_definition()}, {"Fixture"}, wrong_static)
+
+
+def test_reconciliation_allows_only_manifest_declared_synthetic_iterators():
+    manifest = _manifest_for([_definition()], synthetic={"SyncIterator_Fixture": "Fixture"})
+    result = {"Fixture": _generated_definition(),
+              "SyncIterator_Fixture": _generated_definition(constants=())}
+    assert extract_idl._reconcile(result, {"Fixture"}, manifest)["passed"] is True
+
+    result["UnexpectedInterface"] = _generated_definition(constants=())
+    with pytest.raises(extract_idl.ReconciliationError, match="unexpected definition UnexpectedInterface"):
+        extract_idl._reconcile(result, {"Fixture"}, manifest)
+
+
+def test_reconciliation_requires_every_exposed_construct():
+    manifest = _manifest_for([_definition()])
+    with pytest.raises(extract_idl.ReconciliationError, match="missing ExposedConstruct Fixture"):
+        extract_idl._reconcile({"Fixture": _generated_definition()}, set(), manifest)
+
+
+CHROMIUM_158 = Path("/Users/ww/chromium-158")
+CHROMIUM_158_DATABASE = (CHROMIUM_158 / "src" / "out" / "Idl158" / "gen" / "third_party"
+                         / "blink" / "renderer" / "bindings" / "web_idl_database.pickle")
+CHROMIUM_158_HEADER = (CHROMIUM_158 / "src" / "third_party" / "blink" / "renderer"
+                       / "platform" / "bindings" / "idl_member_installer.h")
+CANVAS_MIXIN_ATTRIBUTES = {
+    "globalAlpha", "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY",
+    "shadowBlur", "lineWidth", "miterLimit", "lineDashOffset",
+}
+
+
+@pytest.mark.skipif(not CHROMIUM_158_DATABASE.is_file() or not CHROMIUM_158_HEADER.is_file(),
+                    reason="Chromium 158 generated bindings and Web IDL Database are not available")
+def test_real_chromium_158_bindings_reconcile_with_the_web_idl_database():
+    from pyv8c.tools.web_idl_manifest import default_scripts_dir, load_web_idl_manifest
+    header_sha = __import__("hashlib").sha256(CHROMIUM_158_HEADER.read_bytes()).hexdigest()
+    manifest = load_web_idl_manifest(CHROMIUM_158_DATABASE, default_scripts_dir(CHROMIUM_158))
+    schema = extract_idl.parse_installer_schema(CHROMIUM_158_HEADER)
+    renderer = CHROMIUM_158_DATABASE.parent
+    source_idl = CHROMIUM_158 / "src" / "third_party" / "blink" / "renderer"
+    extracted = extract_idl.extract(
+        renderer, source_idl, manifest=manifest, schema=schema,
+        installer_schema_sha256=header_sha)
+    report = extracted.pop("_report")
+    assert report["reconciliation"]["passed"] is True
+    assert report["reconciliation"]["synthetic_iterators"]
+    for name, expected_count in (("CanvasRenderingContext2D", 29),
+                                 ("OffscreenCanvasRenderingContext2D", 29),
+                                 ("PaintRenderingContext2D", 17)):
+        attributes = [member for member in extracted[name]["members"]["prototype"]
+                      if member["kind"] == "attribute"]
+        assert len(attributes) == expected_count
+        assert CANVAS_MIXIN_ATTRIBUTES <= {member["name"] for member in attributes}
+        alpha = next(member for member in attributes if member["name"] == "globalAlpha")
+        assert alpha["side_effect"] == "HasNoSideEffect"
+        assert alpha["cached_accessor"] == "None"
+    href = next(member for member in extracted["Location"]["members"]["instance"]
+                if member["name"] == "href")
+    assert (href["cross_origin_get"], href["cross_origin_set"]) == ("Check", "DoNotCheck")
+
+
+def test_the_158_baseline_carries_canvas_and_attribute_metadata_without_patching():
+    import zipfile
+    from pyv8c.engine import idl as idl_module
+    archive = Path(extract_idl.__file__).resolve().parents[1] / "idl" / "idl-158.0.8127.36.zip"
+    with zipfile.ZipFile(archive) as opened:
+        document = json.loads(opened.read(opened.namelist()[0]))
+    interfaces = document["interfaces"]
+    for name, expected_count in (("CanvasRenderingContext2D", 29),
+                                 ("OffscreenCanvasRenderingContext2D", 29),
+                                 ("PaintRenderingContext2D", 17)):
+        attributes = [member for member in interfaces[name]["members"]["prototype"]
+                      if member["kind"] == "attribute"]
+        assert len(attributes) == expected_count
+        assert CANVAS_MIXIN_ATTRIBUTES <= {member["name"] for member in attributes}
+        alpha = next(member for member in attributes if member["name"] == "globalAlpha")
+        assert alpha["side_effect"] == "HasNoSideEffect"
+        assert alpha["cached_accessor"] == "None"
+    href = next(member for member in interfaces["Location"]["members"]["instance"]
+                if member["name"] == "href")
+    assert (href["cross_origin_get"], href["cross_origin_set"]) == ("Check", "DoNotCheck")
+    provenance = document["idl"]["provenance"]
+    assert provenance["reconciliation"]["passed"] is True
+    assert provenance["web_idl_database"]["sha256"]
+    # The regenerated document is already complete, so the legacy Canvas patch is a no-op.
+    assert idl_module._supplement_interfaces(interfaces) is interfaces
+
+
+def test_idl_member_keeps_separate_cross_origin_checks(tmp_path):
+    document = {
+        "idl": {"version": extract_idl.IDL_VERSION},
+        "interfaces": {
+            "Location": {"parent": None, "members": {"instance": [{
+                "name": "href", "kind": "attribute", "setter": 1,
+                "cross_origin": "Check", "cross_origin_get": "Check",
+                "cross_origin_set": "DoNotCheck", "side_effect": "HasNoSideEffect",
+            }]}},
+            "Legacy": {"parent": None, "members": {"prototype": [{
+                "name": "value", "kind": "attribute", "setter": 1,
+                "cross_origin": "DoNotCheck",
+            }]}},
+        },
+    }
+    path = write_idl(tmp_path / "idl.json", document)
+    idl = Idl.load(path, profile=None)
+    href = idl.member("Location", "href", "attribute")
+    assert (href.cross_origin_get, href.cross_origin_set) == ("Check", "DoNotCheck")
+    legacy = idl.member("Legacy", "value", "attribute")
+    assert (legacy.cross_origin_get, legacy.cross_origin_set) == ("DoNotCheck", "DoNotCheck")

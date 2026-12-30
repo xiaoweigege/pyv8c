@@ -55,8 +55,8 @@ async def test_a_packaged_darwin_profile_path_selects_its_idl():
     try:
         assert browser.environment.user_agent == host.user_agent
         assert browser.environment.platform == host.platform
-        assert browser.idl_path == "pyv8c:idl/idl-158.0.8127.36.zip"
-        assert browser.idl_info["idl"]["chromium_version"] == "158.0.8127.36"
+        assert browser.idl_path == "pyv8c:idl/idl-159.0.8154.113.zip"
+        assert browser.idl_info["idl"]["chromium_version"] == "159.0.8154.113"
         page = browser.new_profile().new_page()
         assert page.evaluate("innerWidth") == host.viewport.width
         assert not any("Window order" in item for item in messages)

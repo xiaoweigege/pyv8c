@@ -821,11 +821,40 @@ class Element(_ParentNodeMixin, _ChildNodeMixin, _NonDocumentTypeChildNodeMixin,
                 found.append(target)
         return found
 
-    def outer_html(self):
+    def _start_tag(self):
         attrs = "".join(f' {k}="{escape(str(v), quote=True)}"' for k, v in self.attributes.items())
+        return f"<{self.localName}{attrs}>"
+
+    def _serialize_html(self, *, snapshot_base=None):
+        start = self._start_tag()
         if self.localName in _VOID_ELEMENTS:
-            return f"<{self.localName}{attrs}>"
-        return f"<{self.localName}{attrs}>{self.get_innerHTML()}</{self.localName}>"
+            return start
+        if snapshot_base is None:
+            inner = self.get_innerHTML()
+        else:
+            inner = self._snapshot_inner(snapshot_base)
+        return f"{start}{inner}</{self.localName}>"
+
+    def _snapshot_inner(self, base_tag):
+        """Children for an offline snapshot: no scripts or base elements."""
+        parts = []
+        if self.localName == "head":
+            parts.append(base_tag)
+        if self.localName == "html" and not any(
+                isinstance(child, Element) and child.localName == "head"
+                for child in self._children):
+            parts.append(f"<head>{base_tag}</head>")
+        for child in self._children:
+            if isinstance(child, Element):
+                if child.localName in ("script", "base"):
+                    continue
+                parts.append(child._serialize_html(snapshot_base=base_tag))
+            else:
+                parts.append(child.outer_html())
+        return "".join(parts)
+
+    def outer_html(self):
+        return self._serialize_html()
     def _clone_shallow(self):
         options = dict(services=self._services, attributes=self.attributes.copy(),
                        namespace=self._namespace, prefix=self._prefix, local_name=self.localName)

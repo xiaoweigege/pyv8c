@@ -21,4 +21,4 @@ macOS 用 `.venv/bin/python`。`--proxy none` 直连，`--timeout` 是单页等�
 
 CreepJS 现在的正文没有 `trust score`。LeakDig、BrowserScan 的结果区如果一直停在「分析中」或 `---.---.---.---`，JSON 里 `complete` 是 false。BrowserLeaks 这四页没有失败样式，脚本记的是时区、语言、Canvas、WebGL 和 WebRTC 的格子。
 
-采集结束时把当时的页面写到 `html/`。文件是 `sannysoft.html`、`are_you_a_bot.html`、`creepjs.html`、`leakdig.html`、`browserscan.html`，以及 `browserleaks-javascript.html`、`browserleaks-canvas.html`、`browserleaks-webgl.html`、`browserleaks-webrtc.html`。快照去掉了 `script`，并在 `head` 最前面加了指向当前地址的 `<base>`，本地打开时脚本不会重跑，相对地址仍指向原站。Canvas 画出来的像素不在这份 HTML 里。检测没跑完时，存下来的仍是占位页。JSON 的 `html` 是相对本目录的路径。
+采集结束时用 `page.html()` 获取当时的渲染后文档快照并写到 `html/`。文件是 `sannysoft.html`、`are_you_a_bot.html`、`creepjs.html`、`leakdig.html`、`browserscan.html`，以及 `browserleaks-javascript.html`、`browserleaks-canvas.html`、`browserleaks-webgl.html`、`browserleaks-webrtc.html`。快照去掉了 `script` 和原有 `base`，并在 `head` 最前面加了指向当前地址的 `<base>`，本地打开时脚本不会重跑，相对地址仍指向原站。Canvas 画出来的像素不在这份 HTML 里。检测没跑完时，存下来的仍是占位页。JSON 的 `html` 是相对本目录的路径。

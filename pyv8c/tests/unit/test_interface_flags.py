@@ -7,8 +7,10 @@ import pytest
 
 pytest.importorskip("pyv8c.pyv8", reason="native pyv8 extension is not importable")
 
-from pyv8c.pyv8.flag import ArrayProto, DefinitionKind, SideEffectType, V8Attribute  # noqa: E402
-from pyv8c.engine.binder import property_flags  # noqa: E402
+from pyv8c.pyv8.flag import (  # noqa: E402
+    ArrayProto, DefinitionKind, FlagCrossOriginCheck, SideEffectType, V8Attribute,
+)
+from pyv8c.engine.binder import cross_origin_check, property_flags  # noqa: E402
 from pyv8c.engine.idl import ARRAY_PROTOS, DEFINITION_KINDS, Idl  # noqa: E402
 from pyv8c.tools.extract_idl import _property_mask  # noqa: E402
 
@@ -46,6 +48,16 @@ def test_the_table_prefers_a_stated_mask_and_still_reads_the_older_text():
     assert property_flags(_member_entry(flags="v8::DontEnum | v8::DontDelete")) == (
         V8Attribute.DontEnum | V8Attribute.DontDelete
     )
+
+
+def test_an_attribute_keeps_separate_cross_origin_get_and_set_checks():
+    member = _member_entry(cross_origin="Check", cross_origin_get="Check",
+                           cross_origin_set="DoNotCheck")
+    assert cross_origin_check(member) == FlagCrossOriginCheck.kCheck
+    assert cross_origin_check(member, setter=True) == FlagCrossOriginCheck.kDoNotCheck
+    legacy = _member_entry(cross_origin="DoNotCheck")
+    assert cross_origin_check(legacy) == FlagCrossOriginCheck.kDoNotCheck
+    assert cross_origin_check(legacy, setter=True) == FlagCrossOriginCheck.kDoNotCheck
 
 
 def test_the_compact_snapshot_drops_the_flag_text_only_when_the_mask_is_there():

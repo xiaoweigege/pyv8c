@@ -32,6 +32,7 @@ FEATURES = (
     'summarizer', 'ch-ua-bitness', 'digital-credentials-create', 'storage-access', 'sync-xhr',
     'ch-device-memory', 'ch-viewport-width', 'picture-in-picture', 'loopback-network',
     'magnetometer', 'clipboard-write', 'media-playback-while-not-visible', 'microphone',
+    'semantic-embedder', 'tools',
 )
 
 #: Features Chrome delegates to a cross-origin frame even without an allow attribute.

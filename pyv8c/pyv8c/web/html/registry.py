@@ -6,7 +6,7 @@ from .elements import HTMLElement, HTMLSlotElement, HTMLUnknownElement, html_cla
 from .controls import HTMLButtonElement, HTMLLabelElement
 from .table import HTMLTableElement, HTMLTableRowElement, HTMLTableCellElement
 from .image import HTMLImageElement
-from .links import HTMLAnchorElement, HTMLLinkElement
+from .links import HTMLAnchorElement, HTMLAreaElement, HTMLLinkElement
 from .document_elements import HTMLMetaElement, HTMLScriptElement, HTMLStyleElement, HTMLTemplateElement
 from .forms import HTMLFormElement
 from .iframe import HTMLIFrameElement
@@ -27,7 +27,7 @@ HTML_CLASSES = {
         "HTMLSpanElement")},
     #: The interfaces the measured tag table asks for that have nothing hand-written.
     **{name: html_class(name) for name in (
-        "HTMLAreaElement", "HTMLBRElement", "HTMLBaseElement", "HTMLDListElement",
+        "HTMLBRElement", "HTMLBaseElement", "HTMLDListElement",
         "HTMLDataElement", "HTMLDataListElement", "HTMLDetailsElement", "HTMLDialogElement",
         "HTMLDirectoryElement", "HTMLEmbedElement", "HTMLFieldSetElement", "HTMLFontElement",
         "HTMLFrameElement", "HTMLFrameSetElement", "HTMLHRElement", "HTMLHeadingElement",
@@ -51,6 +51,7 @@ HTML_CLASSES = {
     "HTMLTableRowElement": HTMLTableRowElement,
     "HTMLTableCellElement": HTMLTableCellElement,
     "HTMLAnchorElement": HTMLAnchorElement,
+    "HTMLAreaElement": HTMLAreaElement,
     "HTMLTextAreaElement": HTMLTextAreaElement,
     "HTMLOptionElement": HTMLOptionElement,
     "HTMLSelectElement": HTMLSelectElement,

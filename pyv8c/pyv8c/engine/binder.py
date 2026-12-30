@@ -142,9 +142,9 @@ def member_flags(member) -> dict:
     return found
 
 
-def cross_origin_check(member) -> int:
+def cross_origin_check(member, *, setter: bool = False) -> int:
     """Whether one member is guarded by the cross-origin access check."""
-    key = member.cross_origin
+    key = member.cross_origin_set if setter else member.cross_origin_get
     found = _CROSS_ORIGIN_CACHE.get(key)
     if found is None:
         found = _CROSS_ORIGIN_CACHE[key] = (
@@ -577,9 +577,8 @@ class Binder:
                 if (_location == "interface" and callable(getter)
                         and _parameters_for(getter)[:1] == ("_realm",)):
                     realm_attributes.append((len(attributes), getter))
-                crossing = cross_origin_check(member)
                 attributes.append(
-                    AttributeSpec(name=public_name, getter=getter, setter=setter, replaceable=bool(declared and declared.replaceable), cross_origin_get_check=crossing, cross_origin_set_check=crossing, **common)
+                    AttributeSpec(name=public_name, getter=getter, setter=setter, replaceable=bool(declared and declared.replaceable), cross_origin_get_check=cross_origin_check(member), cross_origin_set_check=cross_origin_check(member, setter=True), **common)
                 )
         for public_name, declared in declared_methods.items():
             if bindings.idl.member(name, public_name, "operation") is None:

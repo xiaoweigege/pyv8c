@@ -162,4 +162,10 @@ class DocumentType(_ChildNodeMixin, Node):
     def get_name(self): return self.nodeName
     def get_publicId(self): return self._public_id
     def get_systemId(self): return self._system_id
-    def outer_html(self): return "<!DOCTYPE " + self.nodeName + ">"
+    def outer_html(self):
+        text = "<!DOCTYPE " + self.nodeName
+        if self._public_id:
+            text += ' PUBLIC "' + self._public_id + '"'
+        if self._system_id:
+            text += (' "' if self._public_id else ' SYSTEM "') + self._system_id + '"'
+        return text + ">"

@@ -23,22 +23,6 @@ HERE = Path(__file__).resolve().parent
 HTML_DIR = HERE / 'html'
 _PAGE_NAME = re.compile(r'[a-z0-9][a-z0-9_-]*')
 
-# 本地打开时不要再跑检测脚本，否则结果会被清掉。base 让相对地址仍指向原站。
-SNAPSHOT = """(() => {
-  const root = document.documentElement.cloneNode(true);
-  root.querySelectorAll('script').forEach((node) => node.remove());
-  root.querySelectorAll('base').forEach((node) => node.remove());
-  let head = root.querySelector('head');
-  if (!head) {
-    head = document.createElement('head');
-    root.insertBefore(head, root.firstChild);
-  }
-  const base = document.createElement('base');
-  base.setAttribute('href', location.href);
-  head.insertBefore(base, head.firstChild);
-  return '<!DOCTYPE html>\\n' + root.outerHTML;
-})()"""
-
 SIGNALS = """(() => {
   const canvas = document.createElement('canvas');
   let webgl = false;
@@ -155,9 +139,7 @@ def evaluate_data(page, script):
 def write_page_html(page, name):
     if not isinstance(name, str) or _PAGE_NAME.fullmatch(name) is None:
         raise ValueError(f'页面名不合法：{name!r}')
-    markup = page.evaluate(SNAPSHOT, timeout=60)
-    if not isinstance(markup, str) or not markup.startswith('<!DOCTYPE html>'):
-        raise RuntimeError('页面没有返回 HTML 字符串')
+    markup = page.html()
     HTML_DIR.mkdir(parents=True, exist_ok=True)
     path = HTML_DIR / f'{name}.html'
     path.write_text(markup, encoding='utf-8')

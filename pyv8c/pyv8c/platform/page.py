@@ -442,6 +442,19 @@ class Page:
     # Web-facing code is served by ``self.services``; controllers reach each
     # other through the Page attributes, so only user-facing forwards remain.
 
+    def html(self, *, raw: bool = False) -> str:
+        """Return the current document HTML.
+
+        By default the result is an offline snapshot of the rendered DOM:
+        scripts and existing ``<base>`` elements are removed and a ``<base
+        href>`` for the current URL is placed at the start of ``<head>``.
+        Pass ``raw=True`` for the browser's complete document serialization,
+        which keeps scripts and base elements.  Live DOM changes are included
+        and iframe elements stay as tags rather than inlining child documents.
+        """
+        self._check()
+        return self.realm.executor.call(self.document._serialize_html, not raw)
+
     async def set_content(self, html: str = EMPTY_DOCUMENT, url: str = "about:blank",
                           *, timeout=30, wait_until="load") -> Page:
         """Inject markup and await the selected document lifecycle state."""

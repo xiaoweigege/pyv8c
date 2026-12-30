@@ -271,6 +271,38 @@ def test_the_default_output_is_the_profile_the_package_ships():
     assert collector.DEFAULT_OUTPUT.exists()
 
 
+def test_an_explicit_idl_is_used_as_the_collection_baseline(tmp_path, monkeypatch):
+    from pyv8c.engine.idl import IDL_VERSION, Idl, write_idl
+    idl_path = tmp_path / "baseline.json"
+    write_idl(idl_path, {
+        "idl": {"version": IDL_VERSION},
+        "interfaces": {"Fixture": {"parent": None, "members": {"prototype": [
+            {"name": "value", "kind": "attribute"},
+        ]}}},
+    })
+    seen = {}
+
+    def fake_read_profile(chrome, view=None, **options):
+        declared, digest = view
+        seen["digest"] = digest
+        seen["declared"] = declared
+        surface = collector.build_surface(
+            {"keys": [], "own_order": ["Object"]}, declared, digest)
+        return payload(), surface, {"browser": "Chrome/1"}
+
+    monkeypatch.setattr(collector, "find_chrome", lambda explicit: idl_path)
+    monkeypatch.setattr(collector, "default_user_data", lambda: None)
+    monkeypatch.setattr(collector, "read_profile", fake_read_profile)
+    out = tmp_path / "profile.json"
+    assert collector.main(["--chrome", str(idl_path), "--out", str(out),
+                           "--idl", str(idl_path)]) == 0
+    expected = Idl.load(idl_path, profile=None)
+    assert seen["digest"] == expected.digest
+    assert seen["declared"]["Fixture"]["prototype"] == {"value"}
+    document = json.loads(out.read_text(encoding="utf-8"))
+    assert document["bindings"]["against"] == expected.digest
+
+
 def install_extension(profile, identifier, manifest, reasons=()):
     """One extension directory the collector reads, and what the browser says about it."""
     version = profile / "Extensions" / identifier / "1.0.0_0"

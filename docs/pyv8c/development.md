@@ -136,7 +136,7 @@ python pyv8/tools/check_layout.py
 - `tools/check_policy.py` 的 `offline` 门设置 `PYV8C_OFFLINE=1`，由 `tests/conftest.py` 屏蔽 `pyv8c.pyv8` 后只跑 `tests/unit`。因此 **unit 中任何顶层导入会连带加载原生扩展的测试文件，都必须在所有 `pyv8c` 导入之前写一行 `pytest.importorskip("pyv8c.pyv8")`**。该门先做静态预检：按包内 import 图的传递闭包算出「原生绑定模块」（含 `pyv8c._native` 及其兼容入口），报出违规的文件与行号。`@pytest.mark.native` 只表示「此用例需要已编译扩展」，不能替代这行守卫，因为收集阶段就已经失败了。干净的 CI checkout 同样要设 `PYV8C_OFFLINE=1`，否则 `pytest.importorskip` 会把 `cannot import name '_pyv8'` 重新抛出，而不是跳过。
 - `pytest.ini` 注册 `native` / `race` / `slow` 三个 marker 并默认 `-m "not slow"`。**`@pytest.mark.native` 与 `native/` 目录不是一回事**：前者是「需要扩展」的标记，`unit` 里也有；后者表示必须在独立子进程里验证不崩溃。
 
-`repros` 同时验证 pyv8c 的固定预期和双引擎行为。默认 `pytest -q` 也会收集它。常规对照使用已验证的系统 Chrome **158.0.8127.36**；权限策略清单、性能条目、跨文档动画帧和请求头对照使用 Chrome for Testing **154.0.8030.0**，与 IDL 基线一致。独立采集的 `chrome-environment.json` 仍使用 **156.0.8078.80**。排查版本差异时，用同一用例分别运行基线和新版，保留原有 `expected`。
+`repros` 同时验证 pyv8c 的固定预期和双引擎行为。默认 `pytest -q` 也会收集它。常规对照使用已验证的系统 Chrome **159.0.8154.113**；权限策略清单、性能条目、跨文档动画帧和请求头对照使用 Chrome for Testing **154.0.8030.0**，与 IDL 基线一致。独立采集的 `chrome-environment.json` 仍使用 **156.0.8078.80**。排查版本差异时，用同一用例分别运行基线和新版，保留原有 `expected`。
 
 `native/` 已接进 `Build wheels` 工作流：Windows wheel 测试矩阵、Linux 与 macOS 构建任务在安装 wheel 后各跑一次原生崩溃冒烟，Windows 矩阵另在 Python 3.12 上跑 `layers` 架构门；源码树里没有编译扩展时，冒烟测试自动从已安装的 wheel 加载，本地有扩展时仍按原来的源码路径运行。`layers` 门会启动子进程真实导入 Web 模块，`startup` 门要构造 Browser，二者都需要编译扩展，因此留在 wheel 任务与本地 pre-commit；`.github/workflows/source-checks.yml` 的 PR 门禁只跑 `check_license.py`、三个纯源码策略门和离线 `tests/unit`。
 

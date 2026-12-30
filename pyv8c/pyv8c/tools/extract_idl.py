@@ -1,4 +1,9 @@
-"""Extract an interface snapshot from generated Blink bindings."""
+"""Extract an interface snapshot from generated Blink bindings.
+
+The extractor reads Chromium's generated ``web_idl_database.pickle`` as the authoritative
+definition/member manifest, parses generated binding tables with the schema from
+``idl_member_installer.h``, and fails closed on any bidirectional reconciliation difference.
+"""
 from __future__ import annotations
 
 import argparse
@@ -6,20 +11,158 @@ import ast
 import json
 import os
 import re
+import shutil
+import tempfile
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from ..engine.idl import DefinitionKind, IDL_VERSION, write_idl
+from .web_idl_manifest import (
+    ManifestError,
+    WebIdlManifest,
+    default_scripts_dir,
+    load_web_idl_manifest,
+)
 
 INTERFACE_DECL = re.compile(r"const\s+WrapperTypeInfo\s+V8(?P<binding>[A-Za-z0-9_]+)::wrapper_type_info_\s*\{")
 FUNCTION_DECL = re.compile(r"(?:void|v8::Local\s*<\s*v8::Value\s*>)\s+(?P<name>[A-Za-z0-9_]+Callback)\s*\([^)]*\)\s*\{")
 TABLE_DECL = re.compile(
-    r"static\s+const\s+IDLMemberInstaller::"
-    r"(?P<kind>Attribute|Operation|ConstantValue|NoAllocDirectCallOperation)Config\s+"
+    r"static\s+const\s+IDLMemberInstaller::(?P<config>[A-Za-z0-9_]+Config)\s+"
     r"(?P<name>k[A-Za-z0-9_]+Table)\s*\[\]\s*=\s*\{")
-#: Table kinds that hold operations under another name: Chromium emits the no-alloc
-#: direct-call fast path into its own table, whose entries add a brace level around the
-#: operation fields and a trailing ``v8::CFunction`` reference.
-OPERATION_TABLE_KINDS = {"NoAllocDirectCallOperation": "Operation"}
+INSTALL_CALL = re.compile(r"\bIDLMemberInstaller::(?P<name>[A-Za-z0-9_]+)\s*\(")
+INSTALL_FUNCTIONS = frozenset({
+    "InstallAttributes", "InstallConstants", "InstallOperations", "InstallExposedConstructs",
+})
+TABLE_KINDS = {
+    "AttributeConfig": "attribute",
+    "NoAllocDirectCallAttributeConfig": "attribute",
+    "OperationConfig": "operation",
+    "NoAllocDirectCallOperationConfig": "operation",
+    "ConstantValueConfig": "constant",
+    "ExposedConstructConfig": "construct",
+}
+
+
+class ExtractionError(ValueError):
+    """Generated bindings do not match Chromium's IDL installer schema."""
+
+
+class ReconciliationError(ExtractionError):
+    """Generated bindings disagree with Chromium's Web IDL Database."""
+
+
+@dataclass(frozen=True)
+class ConfigField:
+    name: str
+    type: str
+    nested: str | None = None
+
+
+ConfigSchema = tuple[ConfigField, ...]
+
+DEFAULT_INSTALLER_SCHEMA: dict[str, ConfigSchema] = {
+    "AttributeConfig": (
+        ConfigField("property_name", "const char*"),
+        ConfigField("callback_for_get", "v8::FunctionCallback"),
+        ConfigField("callback_for_set", "v8::FunctionCallback"),
+        ConfigField("v8_property_attribute", "unsigned"),
+        ConfigField("location", "unsigned"),
+        ConfigField("world", "unsigned"),
+        ConfigField("receiver_check", "unsigned"),
+        ConfigField("cross_origin_check_for_get", "unsigned"),
+        ConfigField("cross_origin_check_for_set", "unsigned"),
+        ConfigField("v8_side_effect", "unsigned"),
+        ConfigField("v8_cached_accessor", "unsigned"),
+    ),
+    "NoAllocDirectCallAttributeConfig": (
+        ConfigField("attribute_config", "AttributeConfig", "AttributeConfig"),
+        ConfigField("v8_cfunction_for_set", "raw_ptr<const v8::CFunction>"),
+    ),
+    "ConstantValueConfig": (
+        ConfigField("name", "const char*"),
+        ConfigField("value", "int64_t"),
+    ),
+    "OperationConfig": (
+        ConfigField("property_name", "const char*"),
+        ConfigField("callback", "v8::FunctionCallback"),
+        ConfigField("length", "unsigned"),
+        ConfigField("v8_property_attribute", "unsigned"),
+        ConfigField("location", "unsigned"),
+        ConfigField("world", "unsigned"),
+        ConfigField("receiver_check", "unsigned"),
+        ConfigField("cross_origin_check", "unsigned"),
+        ConfigField("v8_side_effect", "unsigned"),
+    ),
+    "NoAllocDirectCallOperationConfig": (
+        ConfigField("operation_config", "OperationConfig", "OperationConfig"),
+        ConfigField("v8_cfunction_table_data", "raw_ptr<const v8::CFunction>"),
+        ConfigField("v8_cfunction_table_size", "uint32_t"),
+    ),
+    "ExposedConstructConfig": (
+        ConfigField("name", "const char*"),
+        ConfigField("callback", "v8::AccessorNameGetterCallback"),
+    ),
+}
+
+REQUIRED_CONFIG_FIELDS = {
+    name: tuple(field.name for field in fields)
+    for name, fields in DEFAULT_INSTALLER_SCHEMA.items()
+}
+
+
+def parse_installer_schema(header_path: Path) -> dict[str, ConfigSchema]:
+    """Parse Chromium's ``idl_member_installer.h`` Config structs into ordered schemas."""
+    header_path = Path(header_path)
+    try:
+        source = header_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        raise ExtractionError(f"cannot read Chromium installer header {header_path}: {exc}") from exc
+    text = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", source)
+    parsed: dict[str, list[ConfigField]] = {}
+    for match in re.finditer(r"\bstruct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)Config\s*\{", text):
+        name = match.group("name") + "Config"
+        end = balanced_end(text, text.find("{", match.start()))
+        body = text[text.find("{", match.start()) + 1:end - 1]
+        fields: list[ConfigField] = []
+        for statement in split_top_level(body, ";"):
+            clean = " ".join(statement.split())
+            if not clean:
+                continue
+            clean = re.sub(r"^(?:public|private|protected)\s*:\s*", "", clean)
+            if "operator=" in clean or re.search(r"\boperator\s*=", clean):
+                continue
+            if "operator" in clean:
+                raise ExtractionError(f"{header_path}: unsupported declaration in {name}: {clean!r}")
+            clean = re.sub(r"\s*:\s*\d+$", "", clean)
+            if "," in clean:
+                raise ExtractionError(f"{header_path}: comma-separated fields in {name}: {clean!r}")
+            field_match = re.fullmatch(r"(?P<type>.+?)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)", clean)
+            if field_match is None:
+                raise ExtractionError(f"{header_path}: cannot parse field in {name}: {clean!r}")
+            fields.append(ConfigField(field_match.group("name"), field_match.group("type").strip()))
+        if not fields:
+            raise ExtractionError(f"{header_path}: {name} has no fields")
+        if name in parsed:
+            raise ExtractionError(f"{header_path}: duplicate struct {name}")
+        parsed[name] = fields
+    if not parsed:
+        raise ExtractionError(f"{header_path}: no IDLMemberInstaller Config structs found")
+    config_names = set(parsed)
+    schema: dict[str, ConfigSchema] = {}
+    for name, fields in parsed.items():
+        schema[name] = tuple(
+            ConfigField(field.name, field.type, field.type if field.type in config_names else None)
+            for field in fields)
+    missing = sorted(set(REQUIRED_CONFIG_FIELDS) - set(schema))
+    if missing:
+        raise ExtractionError(f"{header_path}: missing Config structs: {', '.join(missing)}")
+    for name, expected_fields in REQUIRED_CONFIG_FIELDS.items():
+        actual_fields = tuple(field.name for field in schema[name])
+        if actual_fields != expected_fields:
+            raise ExtractionError(
+                f"{header_path}: {name} fields changed: expected {expected_fields}, got {actual_fields}")
+    return schema
 #: A constructor callback, however the code generator names it: the older shape spells
 #: it ``URLConstructorCallback`` after the interface, the newer one emits a free
 #: ``ConstructorCallback`` inside the binding's own namespace and installs it with
@@ -150,18 +293,10 @@ def _table_entries(text, table_start):
     while index < len(body):
         if body[index] == "{":
             entry_end = balanced_end(body, index); fields = split_top_level(body[index + 1:entry_end - 1])
-            if fields and fields[0].startswith("{"):
-                fields = split_top_level(_unwrap(fields[0]))
-            if fields and fields[0].startswith('"'): entries.append(fields)
+            if fields: entries.append(fields)
             index = entry_end
         else: index += 1
     return entries
-
-
-def _unwrap(value):
-    """The fields inside an extra brace level, as a direct-call table writes them."""
-    value = value.strip()
-    return value[1:-1] if value.startswith("{") and value.endswith("}") else value
 
 
 def _find_functions(text):
@@ -214,22 +349,89 @@ def extract_callback_signatures(text):
     return signatures
 
 
-def _member_from_table(kind, fields, signatures):
-    if len(fields) < 2: return None
-    name = fields[0].strip().strip('"')
-    if kind == "Attribute":
-        if len(fields) < 8: return {"name": name, "kind": "attribute", "review": "manual-review-required", "raw": fields}
-        location = _flag(fields[4], "IDLMemberInstaller::FlagLocation") or "Unknown"
-        setter = None if fields[2].strip() == "nullptr" else fields[2].strip()
-        result = {"name": name, "kind": "attribute", "getter": fields[1].strip(),
-                "setter": setter,
-                "readonly": fields[2].strip() == "nullptr", "location": location.lower(),
-                "flags": _strip_unsigned(fields[3]), "property_flags": _property_mask(fields[3]),
-                "world": _flag(fields[5], "IDLMemberInstaller::FlagWorld"),
-                "receiver": _flag(fields[6], "IDLMemberInstaller::FlagReceiverCheck"),
-                "cross_origin": _flag(fields[7], "IDLMemberInstaller::FlagCrossOriginCheck"),
-                "side_effect": _flag(fields[8], "v8::SideEffectType") if len(fields) > 8 else None,
-                "cached_accessor": _flag(fields[9], "V8PrivateProperty::CachedAccessor") if len(fields) > 9 else None}
+def _decode_config(config_name, raw_fields, schema, source):
+    if config_name not in schema:
+        raise ExtractionError(f"{source}: unsupported IDLMemberInstaller::{config_name}")
+    config_schema = schema[config_name]
+    if len(raw_fields) != len(config_schema):
+        raise ExtractionError(
+            f"{source}: {config_name} entry has {len(raw_fields)} fields, expected {len(config_schema)}")
+    decoded = {}
+    for field, raw in zip(config_schema, raw_fields):
+        raw = raw.strip()
+        if field.nested:
+            if not (raw.startswith("{") and raw.endswith("}")):
+                raise ExtractionError(
+                    f"{source}: {config_name}.{field.name} must be a nested initializer, got {raw!r}")
+            inner_fields = split_top_level(raw[1:-1])
+            decoded[field.name] = _decode_config(field.nested, inner_fields, schema, source)
+        else:
+            decoded[field.name] = raw
+    return decoded
+
+
+def _decode_table_entries(text, table_start, config_name, schema, source):
+    try:
+        entries = _table_entries(text, table_start)
+    except ValueError as exc:
+        raise ExtractionError(f"{source}: malformed {config_name} table ({exc})") from exc
+    return [_decode_config(config_name, fields, schema, f"{source}[{index}]")
+            for index, fields in enumerate(entries)]
+
+
+def _required_flag(value, prefix, context):
+    parsed = _flag(value, prefix)
+    if parsed is None:
+        raise ExtractionError(f"{context}: cannot read {prefix} from {value!r}")
+    return parsed
+
+
+def _location_flag(value, context):
+    location = _required_flag(value, "IDLMemberInstaller::FlagLocation", context).lower()
+    if location not in ("instance", "prototype", "interface"):
+        raise ExtractionError(f"{context}: unknown location {location!r}")
+    return location
+
+
+def _member_from_config(config_name, values, signatures, source):
+    if config_name == "NoAllocDirectCallAttributeConfig":
+        return _member_from_config("AttributeConfig", values["attribute_config"], signatures, source)
+    if config_name == "NoAllocDirectCallOperationConfig":
+        return _member_from_config("OperationConfig", values["operation_config"], signatures, source)
+    if config_name == "ExposedConstructConfig":
+        name = values["name"].strip().strip('"')
+        callback = values["callback"].strip()
+        if not name or callback in ("", "nullptr"):
+            raise ExtractionError(f"{source}: malformed ExposedConstructConfig entry")
+        return {"name": name, "kind": "construct", "callback": callback}
+    if config_name == "AttributeConfig":
+        name = values["property_name"].strip().strip('"')
+        setter = None if values["callback_for_set"].strip() == "nullptr" else values["callback_for_set"].strip()
+        property_flags = _property_mask(values["v8_property_attribute"])
+        if property_flags is None:
+            raise ExtractionError(
+                f"{source}: cannot read v8 property attributes from {values['v8_property_attribute']!r}")
+        cross_get = _required_flag(values["cross_origin_check_for_get"],
+                                   "IDLMemberInstaller::FlagCrossOriginCheck", source)
+        cross_set = _required_flag(values["cross_origin_check_for_set"],
+                                   "IDLMemberInstaller::FlagCrossOriginCheck", source)
+        result = {
+            "name": name, "kind": "attribute",
+            "getter": values["callback_for_get"].strip(),
+            "setter": setter,
+            "readonly": setter is None,
+            "location": _location_flag(values["location"], source),
+            "flags": _strip_unsigned(values["v8_property_attribute"]),
+            "property_flags": property_flags,
+            "world": _required_flag(values["world"], "IDLMemberInstaller::FlagWorld", source),
+            "receiver": _required_flag(values["receiver_check"], "IDLMemberInstaller::FlagReceiverCheck", source),
+            "cross_origin": cross_get,
+            "cross_origin_get": cross_get,
+            "cross_origin_set": cross_set,
+            "side_effect": _required_flag(values["v8_side_effect"], "v8::SideEffectType", source),
+            "cached_accessor": _required_flag(
+                values["v8_cached_accessor"], "V8PrivateProperty::CachedAccessor", source),
+        }
         if setter:
             result["setter_signature"] = signatures.get(setter, {
                 "required": 1, "parameters": [], "status": "unresolved",
@@ -238,9 +440,17 @@ def _member_from_table(kind, fields, signatures):
             if not result["setter_signature"].get("parameters"):
                 result["setter_signature"]["status"] = "unresolved"
         return result
-    if kind == "Operation":
-        if len(fields) < 6: return {"name": name, "kind": "operation", "review": "manual-review-required", "raw": fields}
-        callback, length = fields[1].strip(), int(fields[2].strip()); location = _flag(fields[4], "IDLMemberInstaller::FlagLocation") or "Unknown"
+    if config_name == "OperationConfig":
+        name = values["property_name"].strip().strip('"')
+        callback = values["callback"].strip()
+        length_text = values["length"].strip()
+        if not re.fullmatch(r"\d+", length_text):
+            raise ExtractionError(f"{source}: invalid operation length {length_text!r} for {name!r}")
+        length = int(length_text)
+        property_flags = _property_mask(values["v8_property_attribute"])
+        if property_flags is None:
+            raise ExtractionError(
+                f"{source}: cannot read v8 property attributes from {values['v8_property_attribute']!r}")
         signature = dict(signatures.get(callback, {
             "required": length, "parameters": [], "status": "unresolved",
             "source_evidence": "operation table without parseable callback",
@@ -248,47 +458,75 @@ def _member_from_table(kind, fields, signatures):
         if length and len(signature.get("parameters") or ()) < length:
             signature["required"] = length
             signature["status"] = "unresolved"
-        return {"name": name, "kind": "operation", "callback": callback, "length": length, "location": location.lower(),
-                "flags": _strip_unsigned(fields[3]), "property_flags": _property_mask(fields[3]),
-                "world": _flag(fields[5], "IDLMemberInstaller::FlagWorld"),
-                "receiver": _flag(fields[6], "IDLMemberInstaller::FlagReceiverCheck") if len(fields) > 6 else None,
-                "cross_origin": _flag(fields[7], "IDLMemberInstaller::FlagCrossOriginCheck") if len(fields) > 7 else None,
-                "side_effect": _flag(fields[8], "v8::SideEffectType") if len(fields) > 8 else None,
-                "signature": signature}
-    return {"name": name, "kind": "constant", "value": fields[1].strip(), "location": "interface", "status": "unresolved"}
+        return {
+            "name": name, "kind": "operation", "callback": callback, "length": length,
+            "location": _location_flag(values["location"], source),
+            "flags": _strip_unsigned(values["v8_property_attribute"]),
+            "property_flags": property_flags,
+            "world": _required_flag(values["world"], "IDLMemberInstaller::FlagWorld", source),
+            "receiver": _required_flag(values["receiver_check"], "IDLMemberInstaller::FlagReceiverCheck", source),
+            "cross_origin": _required_flag(
+                values["cross_origin_check"], "IDLMemberInstaller::FlagCrossOriginCheck", source),
+            "side_effect": _required_flag(values["v8_side_effect"], "v8::SideEffectType", source),
+            "signature": signature,
+        }
+    if config_name == "ConstantValueConfig":
+        name = values["name"].strip().strip('"')
+        return {"name": name, "kind": "constant", "value": values["value"].strip(),
+                "location": "interface", "status": "unresolved"}
+    raise ExtractionError(f"{source}: unsupported IDLMemberInstaller::{config_name}")
 
 
-def extract_members(text):
-    signatures = extract_callback_signatures(text); members = {"instance": [], "prototype": [], "interface": []}
+def extract_tables(text, schema=None, *, source="<generated>"):
+    """Return ``(members, exposed_constructs, table_counts)`` for generated bindings text."""
+    schema = schema or DEFAULT_INSTALLER_SCHEMA
+    signatures = extract_callback_signatures(text)
+    members = {"instance": [], "prototype": [], "interface": []}
+    constructs = []
+    table_counts = {}
+    for call in INSTALL_CALL.finditer(text):
+        if call.group("name") not in INSTALL_FUNCTIONS:
+            raise ExtractionError(f"{source}: unknown IDLMemberInstaller call {call.group('name')}")
     installers = []
     for entry in re.finditer(
         r'\bvoid\s+V8[A-Za-z0-9_]+::(?:Impl::)?Install(?P<stage>Unconditional|ContextIndependent|ContextDependent)Properties\s*\([^)]*\)\s*\{',
         text):
         try:
             end = balanced_end(text, text.find('{', entry.start()))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise ExtractionError(f"{source}: malformed installation stage function ({exc})") from exc
         installers.append((entry.start(), end, entry.group('stage')))
     installer_index = 0
     for match in TABLE_DECL.finditer(text):
+        config_name = match.group("config")
+        table_name = match.group("name")
+        if config_name not in schema or config_name not in TABLE_KINDS:
+            raise ExtractionError(f"{source}: unsupported generated table type {config_name} ({table_name})")
+        table_source = f"{source}:{table_name}"
         while installer_index < len(installers) and installers[installer_index][1] <= match.start():
             installer_index += 1
         stage = (installers[installer_index][2]
                  if installer_index < len(installers)
                  and installers[installer_index][0] <= match.start() < installers[installer_index][1]
                  else None)
-        try: entries = _table_entries(text, text.find("{", match.start()))
-        except ValueError: continue
-        kind = OPERATION_TABLE_KINDS.get(match.group("kind"), match.group("kind"))
-        for fields in entries:
-            member = _member_from_table(kind, fields, signatures)
-            if member is not None:
-                if stage == 'ContextDependent':
-                    member['install_phase'] = 'object'
-                elif stage == 'ContextIndependent':
-                    member['install_phase'] = 'template_late'
-                members.setdefault(member.get("location", "interface"), []).append(member)
-    return members
+        entries = _decode_table_entries(text, text.find("{", match.start()), config_name, schema, table_source)
+        table_counts[config_name] = table_counts.get(config_name, 0) + 1
+        for entry_index, values in enumerate(entries):
+            entry_source = f"{table_source}[{entry_index}]"
+            member = _member_from_config(config_name, values, signatures, entry_source)
+            if member.get("kind") == "construct":
+                constructs.append(member["name"])
+                continue
+            if stage == 'ContextDependent':
+                member['install_phase'] = 'object'
+            elif stage == 'ContextIndependent':
+                member['install_phase'] = 'template_late'
+            members.setdefault(member.get("location", "interface"), []).append(member)
+    return members, constructs, table_counts
+
+
+def extract_members(text, schema=None, *, source="<generated>"):
+    return extract_tables(text, schema, source=source)[0]
 
 
 def _primitive_constant(expression):
@@ -778,32 +1016,110 @@ def _filename_interface(path, text):
     return None
 
 
-def extract(root, idl_root=None):
+def _reconcile(result, constructs, manifest):
+    """Compare generated bindings with Chromium's Web IDL Database in both directions."""
+    generated_names = {name for name in result if not name.startswith("_")}
+    expected_names = set(manifest.definitions) | set(manifest.synthetic_iterators)
+    missing_definitions = sorted(expected_names - generated_names)
+    unexpected_definitions = sorted(generated_names - expected_names)
+    missing_members = []
+    unexpected_members = []
+    for name, definition in sorted(manifest.definitions.items()):
+        item = result.get(name)
+        if item is None:
+            continue
+        generated_attributes = set()
+        generated_operations = set()
+        for bucket, entries in (item.get("members") or {}).items():
+            for member in entries:
+                kind = member.get("kind")
+                member_name = member.get("name")
+                static = (member.get("location") or bucket) == "interface"
+                if kind == "attribute":
+                    generated_attributes.add((member_name, static))
+                elif kind == "operation":
+                    generated_operations.add((member_name, static))
+        expected_attributes = {(spec.name, spec.is_static) for spec in definition.attributes}
+        expected_operations = {(spec.name, spec.is_static) for spec in definition.operations}
+        for label, expected, actual in (
+                ("attribute", expected_attributes, generated_attributes),
+                ("operation", expected_operations, generated_operations)):
+            for member_name, static in sorted(expected - actual):
+                missing_members.append(
+                    f"{name}.{label} {member_name!r} ({'static' if static else 'instance'})")
+            for member_name, static in sorted(actual - expected):
+                unexpected_members.append(
+                    f"{name}.{label} {member_name!r} ({'static' if static else 'instance'})")
+        expected_constants = {spec.name for spec in definition.constants}
+        generated_constants = {entry.get("name") for entry in (item.get("constants") or ())}
+        for constant_name in sorted(expected_constants - generated_constants):
+            missing_members.append(f"{name}.constant {constant_name!r}")
+        for constant_name in sorted(generated_constants - expected_constants):
+            unexpected_members.append(f"{name}.constant {constant_name!r}")
+    missing_constructs = sorted(manifest.construct_names - constructs)
+    unexpected_constructs = sorted(constructs - manifest.construct_names)
+    anomalies = (
+        [f"missing definition {name}" for name in missing_definitions]
+        + [f"unexpected definition {name}" for name in unexpected_definitions]
+        + [f"missing member {item}" for item in missing_members]
+        + [f"unexpected member {item}" for item in unexpected_members]
+        + [f"missing ExposedConstruct {name}" for name in missing_constructs]
+        + [f"unexpected ExposedConstruct {name}" for name in unexpected_constructs]
+    )
+    if anomalies:
+        shown = "\n".join(f"  - {item}" for item in anomalies[:30])
+        more = f"\n  ... and {len(anomalies) - 30} more" if len(anomalies) > 30 else ""
+        raise ReconciliationError(
+            f"generated bindings disagree with Chromium Web IDL Database"
+            f" ({len(anomalies)} differences):\n{shown}{more}")
+    return {
+        "passed": True,
+        "manifest_definitions": len(manifest.definitions),
+        "generated_definitions": len(generated_names),
+        "synthetic_iterators": sorted(manifest.synthetic_iterators),
+        "missing_definitions": 0,
+        "unexpected_definitions": 0,
+        "missing_members": 0,
+        "unexpected_members": 0,
+        "missing_constructs": 0,
+        "unexpected_constructs": 0,
+    }
+
+
+def extract(root, idl_root=None, *, manifest: WebIdlManifest, schema,
+            installer_schema_sha256: str = ""):
     root = Path(root)
+    schema = schema or DEFAULT_INSTALLER_SCHEMA
     constant_definitions = _constant_definitions(root)
     result, parse_failures, duplicate_sources = {}, [], 0
+    table_counts = {}
+    constructs = set()
     for path in sorted(root.rglob("v8_*.cc")):
         text = path.read_text(encoding="utf-8", errors="ignore")
+        relative = str(path).replace("/", "\\")
+        members, file_constructs, file_tables = extract_tables(text, schema, source=relative)
+        constructs.update(file_constructs)
+        for config_name, count in file_tables.items():
+            table_counts[config_name] = table_counts.get(config_name, 0) + count
         declarations = list(INTERFACE_DECL.finditer(text))
         if not declarations:
             inferred = _filename_interface(path, text)
             if inferred and inferred in result:
                 item = result[inferred]
-                relative = str(path).replace("/", "\\")
                 if relative not in item["sources"]:
                     item["sources"].append(relative)
                     duplicate_sources += 1
-                _merge_members(item["members"], extract_members(text))
+                _merge_members(item["members"], members)
                 item["exposed_in"] = sorted(set(item.get("exposed_in", ())) | set(_exposure(text)))
                 item["template"] = _merge_template(item.get("template") or {}, extract_template(text))
             continue
         for declaration in declarations:
             try:
                 name, parent, constructible, allow_call = _canonical_declaration(text, declaration)
-                members = extract_members(text)
                 callback_signatures = extract_callback_signatures(text)
-            except (ValueError, TypeError): parse_failures.append(str(path)); continue
-            relative = str(path).replace("/", "\\"); item = result.get(name)
+            except (ValueError, TypeError) as exc:
+                raise ExtractionError(f"{relative}: cannot parse WrapperTypeInfo ({exc})") from exc
+            item = result.get(name)
             if item is None:
                 exposure = _exposure(text)
                 constructor_callback = next((callback for callback in callback_signatures if callback.endswith("ConstructorCallback")), None)
@@ -834,6 +1150,7 @@ def extract(root, idl_root=None):
             if current is None or (not current.get("resolved") and entry.get("resolved")):
                 extracted_constants[name] = entry
         item["constants"] = list(extracted_constants.values())
+    reconciliation = _reconcile(result, constructs, manifest)
     metadata = {}
     findings = []
     if idl_root is not None:
@@ -842,7 +1159,10 @@ def extract(root, idl_root=None):
         findings = _idl_handler_findings(result, metadata)
     #: The IDL raises the reading to ``"iterable"`` where the tables never list the four.
     _apply_iteration(result, metadata)
-    result["_report"] = _report(result, duplicate_sources, parse_failures, findings)
+    result["_report"] = _report(
+        result, duplicate_sources, parse_failures, findings,
+        manifest=manifest, schema=schema, table_counts=table_counts,
+        reconciliation=reconciliation, installer_schema_sha256=installer_schema_sha256)
     return result
 
 
@@ -850,7 +1170,9 @@ def _signature_status(signature):
     return (signature or {}).get("status", "unresolved")
 
 
-def _report(result, duplicate_sources=0, parse_failures=(), handler_findings=()):
+def _report(result, duplicate_sources=0, parse_failures=(), handler_findings=(),
+            *, manifest=None, schema=None, table_counts=None, reconciliation=None,
+            installer_schema_sha256=""):
     interfaces = {name: item for name, item in result.items() if not name.startswith("_")}
     signatures = []
     for item in interfaces.values():
@@ -861,7 +1183,7 @@ def _report(result, duplicate_sources=0, parse_failures=(), handler_findings=())
                     signatures.append(member.get("signature") or {})
                 elif member.get("kind") == "attribute" and member.get("setter"):
                     signatures.append(member.get("setter_signature") or {})
-    return {
+    report = {
         "interfaces": len(interfaces),
         "member_total": sum(sum(len(values) for values in item["members"].values()) for item in interfaces.values()),
         "interfaces_with_members": sum(any(item["members"].values()) for item in interfaces.values()),
@@ -872,6 +1194,22 @@ def _report(result, duplicate_sources=0, parse_failures=(), handler_findings=())
         "parse_failures": sorted(set(parse_failures)),
         "handler_findings": list(handler_findings),
     }
+    if manifest is not None:
+        report["manifest_counts"] = dict(manifest.counts)
+        report["web_idl_database"] = {
+            "file": Path(manifest.database_path).name,
+            "sha256": manifest.database_sha256,
+        }
+    if schema is not None:
+        report["installer_schema"] = {
+            name: [field.name for field in fields] for name, fields in sorted(schema.items())
+        }
+        report["installer_schema_sha256"] = installer_schema_sha256
+    if table_counts is not None:
+        report["table_counts"] = dict(sorted(table_counts.items()))
+    if reconciliation is not None:
+        report["reconciliation"] = reconciliation
+    return report
 
 
 def _compact_callback_metadata(item):
@@ -965,6 +1303,18 @@ def generated_bindings_dir(build_dir: Path) -> Path:
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "idl" / "idl.zip"
 
 
+def _write_atomic(output_path: Path, document: dict):
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary_dir = Path(tempfile.mkdtemp(prefix=".idl-export-", dir=target.parent))
+    try:
+        temporary = temporary_dir / target.name
+        write_idl(temporary, document)
+        os.replace(temporary, target)
+    finally:
+        shutil.rmtree(temporary_dir, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Parse Chromium-generated Blink V8 bindings into an interface baseline.")
     parser.add_argument("output", type=Path, nargs="?", default=DEFAULT_OUTPUT,
@@ -975,6 +1325,10 @@ def main():
                         help="GN output directory (default: <chromium-root>/src/out/Cronet145)")
     parser.add_argument("--bindings-dir", type=Path, default=None,
                         help="existing generated bindings directory")
+    parser.add_argument("--web-idl-database", type=Path, default=None,
+                        help="Chromium web_idl_database.pickle (default: beside generated bindings)")
+    parser.add_argument("--installer-header", type=Path, default=None,
+                        help="Chromium idl_member_installer.h (default: under --chromium-root)")
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--chromium-version", default=None, metavar="X.Y.Z.W",
                         help="release the bindings came from"
@@ -991,14 +1345,43 @@ def main():
         chromium_version = args.chromium_version or read_chromium_version(args.chromium_root)
     except ValueError as error:
         parser.error(str(error))
-    extracted = extract(renderer, args.chromium_root / "src" / "third_party" / "blink" / "renderer")
+    database_path = args.web_idl_database
+    if database_path is None:
+        candidates = (renderer / "web_idl_database.pickle",
+                      renderer / "bindings" / "web_idl_database.pickle")
+        database_path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
+    scripts_dir = default_scripts_dir(args.chromium_root)
+    try:
+        manifest = load_web_idl_manifest(database_path, scripts_dir if scripts_dir.is_dir() else None)
+        header_path = args.installer_header or (
+            args.chromium_root / "src" / "third_party" / "blink" / "renderer"
+            / "platform" / "bindings" / "idl_member_installer.h")
+        schema = parse_installer_schema(header_path)
+        schema_sha256 = sha256(header_path.read_bytes()).hexdigest()
+        extracted = extract(
+            renderer, args.chromium_root / "src" / "third_party" / "blink" / "renderer",
+            manifest=manifest, schema=schema, installer_schema_sha256=schema_sha256)
+    except ManifestError as error:
+        parser.exit(1, f"manifest error: {error}\n")
+    except (ExtractionError, ValueError, OSError) as error:
+        parser.exit(1, f"extraction failed: {error}\n")
     report = extracted.pop("_report")
+    provenance = {
+        "web_idl_database": report.get("web_idl_database"),
+        "installer_header": {
+            "file": Path(header_path).name,
+            "sha256": report.get("installer_schema_sha256"),
+        },
+        "manifest_counts": report.get("manifest_counts"),
+        "reconciliation": report.get("reconciliation"),
+    }
     document = {
         "idl": {"version": IDL_VERSION, "source": "tools/extract_idl.py",
-                "chromium_version": chromium_version, "report": report},
+                "chromium_version": chromium_version, "report": report,
+                "provenance": provenance},
         "interfaces": idl_interfaces(extracted),
     }
-    write_idl(output_path, document)
+    _write_atomic(output_path, document)
     if args.report: print(json.dumps(report, indent=2, sort_keys=True))
 
 if __name__ == "__main__": main()

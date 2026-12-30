@@ -1,6 +1,7 @@
 """The ``Document`` interface: collection accessors, factories and parsing hooks."""
 
 import time
+from html import escape
 from urllib.parse import urlsplit
 
 from pyv8c import pyv8
@@ -170,6 +171,28 @@ class Document(_ParentNodeMixin, Node):
         necessarily ``html``, since ``createDocument`` builds the requested root."""
         return next((x for x in self._children if isinstance(x, Element)), pyv8.Null)
     get_documentElement.__v8_native__ = "document_element"
+    def _serialize_html(self, snapshot=False, base_url=None):
+        """HTML of the live document, matching a browser's page content.
+
+        The doctype (with its public/system identifiers, when present) precedes
+        the root element's outer HTML.  Comments outside the root are omitted,
+        as Chrome's page content does, and frames stay ordinary iframe tags.
+        In snapshot mode scripts and base elements are removed and a
+        ``<base href>`` pointing at the document is placed at the head start.
+        """
+        parts = []
+        doctype = self.get_doctype()
+        if isinstance(doctype, DocumentType) and doctype.nodeName:
+            parts.append(doctype.outer_html())
+        root = self.get_documentElement()
+        if isinstance(root, Element):
+            if snapshot:
+                href = str(base_url if base_url is not None else self.get_URL())
+                base_tag = f'<base href="{escape(href, quote=True)}">'
+                parts.append(root._serialize_html(snapshot_base=base_tag))
+            else:
+                parts.append(root.outer_html())
+        return "".join(parts)
     def _html_element(self):
         """The ``html`` root, when this document is a full HTML document; a fragment
         has no wrapper, so ``body``/``head`` fall back to searching the tree."""
@@ -791,6 +814,23 @@ class Document(_ParentNodeMixin, Node):
 
     def fn_hasUnpartitionedCookieAccess(self, *_extra):
         return self.fn_hasStorageAccess()
+    def get_modelContext(self):
+        services = getattr(self, "_services", None)
+        realm = getattr(services, "realm_services", None)
+        origin = getattr(realm, "origin", None)
+        if isinstance(origin, tuple):
+            from ...foundation.urls import serialize_origin
+            origin_text = serialize_origin(origin)
+        else:
+            origin_text = self.get_URL()
+        from ..bom.utils import is_secure_context
+        if not is_secure_context(origin_text):
+            return pyv8.Undefined
+        value = self.__dict__.get("_model_context")
+        if value is None:
+            from .model_context import ModelContext
+            value = self.__dict__["_model_context"] = ModelContext(self)
+        return value
 
 
 

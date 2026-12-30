@@ -262,6 +262,13 @@ class PerformanceServerTiming:
                 "description": self._description}
 
 
+def _window_is_live(window):
+    if window is None:
+        return False
+    frame = window._parent_target() if hasattr(window, '_parent_target') else window
+    return frame is not None
+
+
 @interface('PerformanceEntry', None)
 class PerformanceEntry:
     """One measurement: what it was called, which kind it is, and when it happened."""
@@ -375,6 +382,30 @@ class PerformanceMeasure(PerformanceEntry):
                          {"detail": detail})
 
     def get_detail(self): return self._value("detail")
+
+
+@interface('PerformanceMarkConditional', 'PerformanceEntry')
+class PerformanceMarkConditional(PerformanceEntry):
+    """A conditional mark reported by a long animation frame entry."""
+
+    def __init__(self, name="", start_time=0.0, window=None, navigation_id=1, **_):
+        super().__init__(name, "mark-conditional", start_time, 0.0, navigation_id)
+        self._window = window
+
+    def get_window(self):
+        return self._window if _window_is_live(self._window) else pyv8.Null
+
+
+@interface('PerformanceMeasureConditional', 'PerformanceEntry')
+class PerformanceMeasureConditional(PerformanceEntry):
+    """A conditional measure reported by a long animation frame entry."""
+
+    def __init__(self, name="", start_time=0.0, duration=0.0, window=None, navigation_id=1, **_):
+        super().__init__(name, "measure-conditional", start_time, duration, navigation_id)
+        self._window = window
+
+    def get_window(self):
+        return self._window if _window_is_live(self._window) else pyv8.Null
 
 
 @interface('PerformanceEventTiming', 'PerformanceEntry')
@@ -887,6 +918,7 @@ class PerformanceObserver:
 
 __all__ = [
     "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure",
+    "PerformanceMarkConditional", "PerformanceMeasureConditional",
     "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming",
     "PerformanceNavigationTiming", "PerformanceEventTiming", "VisibilityStateEntry",
 ]

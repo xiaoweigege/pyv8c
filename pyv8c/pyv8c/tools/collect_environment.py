@@ -818,14 +818,19 @@ def main(argv=None):
     parser.add_argument("--profile", type=Path,
                         help="Chrome user-data-dir (or a profile inside it) whose installed "
                              "extensions the profile records; default: this machine's own")
+    parser.add_argument("--idl", type=Path,
+                        help="IDL document/archive to measure the browser surface against "
+                             "(default: packaged baseline)")
     arguments = parser.parse_args(argv)
 
     try:
         chrome = find_chrome(arguments.chrome)
         user_data = arguments.profile or default_user_data()
         extensions = profile_extensions(user_data) if user_data is not None else {}
+        view = idl_view(Idl.load(arguments.idl, profile=None)) if arguments.idl else None
         payload, surface, source = read_profile(
             chrome,
+            view=view,
             extensions=extensions,
             headed=arguments.headed,
             accept_lang=arguments.accept_lang,

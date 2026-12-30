@@ -32,7 +32,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_IDL_PATH = PACKAGE_ROOT / "idl" / "idl.zip"
 _HOST_IDLS = {
     "win32": DEFAULT_IDL_PATH,
-    "darwin": DEFAULT_IDL_PATH.with_name("idl-158.0.8127.36.zip"),
+    "darwin": DEFAULT_IDL_PATH.with_name("idl-159.0.8154.113.zip"),
 }
 #: The profile a collection run writes; the surface is a section of it.
 PROFILE_PATH = PACKAGE_ROOT / "data" / "chrome-environment.json"
@@ -403,9 +403,10 @@ def _read_file(target, label) -> tuple:
     return found, timings
 
 
-#: Canvas 2D attributes the packaged IDL document omits (its CanvasRenderingContext2D
-#: mixins were not extracted).  Added here in Chrome's prototype order so both the
-#: window and worker 2D contexts expose the same state surface as the reference build.
+#: Canvas 2D attributes the legacy 154 baseline omits (its CanvasRenderingContext2D
+#: mixins were not extracted by the old extractor).  Kept only as a missing-member
+#: fallback for that shipped baseline; regenerated baselines already carry them, and the
+#: patch never overrides a member the document declares.
 _CANVAS_2D_SUPPLEMENT = (
     "globalAlpha", "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY",
     "shadowBlur", "lineWidth", "miterLimit", "lineDashOffset",
@@ -526,6 +527,8 @@ class IdlMember:
     property_flags: int | None
     receiver: str
     cross_origin: str
+    cross_origin_get: str
+    cross_origin_set: str
     side_effect: str
     length: int | None
     value: int | None
@@ -542,6 +545,7 @@ class IdlMember:
 def _member(location, entry) -> IdlMember:
     length = entry.get("length")
     stated_flags = entry.get("property_flags")
+    cross_origin = str(entry.get("cross_origin") or "")
     return IdlMember(
         name=str(entry.get("name") or ""),
         kind=str(entry.get("kind") or ""),
@@ -549,7 +553,9 @@ def _member(location, entry) -> IdlMember:
         flags=str(entry.get("flags") or ""),
         property_flags=stated_flags if isinstance(stated_flags, int) else None,
         receiver=str(entry.get("receiver") or ""),
-        cross_origin=str(entry.get("cross_origin") or ""),
+        cross_origin=cross_origin,
+        cross_origin_get=str(entry.get("cross_origin_get") or cross_origin),
+        cross_origin_set=str(entry.get("cross_origin_set") or cross_origin),
         side_effect=str(entry.get("side_effect") or ""),
         length=int(length) if isinstance(length, int) else None,
         value=(entry.get("value") if isinstance(entry.get("value"), int) else None),

@@ -10,6 +10,37 @@ from .document_elements import HTMLTemplateElement
 from .construction import build_batch, build_fragment, build_fragment_batch, fragment_classes
 
 
+_DOCTYPE = re.compile(
+    r"""^(?P<name>\S+)"""
+    r"""(?:\s+(?P<kind>PUBLIC|SYSTEM)\s+(?P<first>"[^"]*"|'[^']*')"""
+    r"""(?:\s+(?P<second>"[^"]*"|'[^']*'))?)?""",
+    re.I,
+)
+
+
+def _document_type(decl, services):
+    """Build the DocumentType a doctype declaration names, ids included."""
+    from ..dom.character_data import DocumentType
+    parts = str(decl).split(None, 1)
+    declaration = parts[1].strip() if len(parts) > 1 else ""
+    match = _DOCTYPE.match(declaration)
+    if match is None:
+        return DocumentType(name="", services=services)
+    public_id = system_id = ""
+    kind = match.group("kind")
+    if kind:
+        def quoted(value):
+            return value[1:-1] if value else ""
+        first = quoted(match.group("first"))
+        if kind.upper() == "PUBLIC":
+            public_id = first
+            system_id = quoted(match.group("second"))
+        else:
+            system_id = first
+    return DocumentType(name=match.group("name").lower(), public_id=public_id,
+                        system_id=system_id, services=services)
+
+
 def _append_node(parent, node):
     """Insert a parser-built node, merging adjacent text as HTML parsing does."""
     if isinstance(node, Text):
@@ -220,10 +251,7 @@ class DOMParser(_TreeBuilderMixin, HTMLParser):
     def handle_comment(self, data): self._append(Comment(data, services=self.services))
     def handle_decl(self, decl):
         if decl.lower().startswith("doctype"):
-            from ..dom.character_data import DocumentType
-            parts = decl.split(None, 1)
-            name = parts[1].strip() if len(parts) > 1 else "html"
-            self._append(DocumentType(name=name, services=self.services))
+            self._append(_document_type(decl, self.services))
 
 
 class _BatchFragmentParser(DOMParser):
@@ -398,6 +426,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         #: A document parse builds html/head/body as it reads; a fragment parse has no modes.
         self.building = getattr(root, "nodeType", None) == 9
         self.mode = "before-html" if self.building else None
+        self._after_html = False
         self.html = self.head = self.body = None
 
     def _depth(self):
@@ -438,6 +467,16 @@ class IncrementalDOMParser(_TreeBuilderMixin):
         """Where a top-level node goes: what a browser's insertion modes put there."""
         kind, name = getattr(node, "nodeType", None), getattr(node, "localName", None)
         text = str(node.nodeValue or "") if kind == 3 else None
+        if kind == 8 and self.building and self.mode == "after-body":
+            # HTML insertion modes: a comment after </body> belongs to html,
+            # and one after </html> is a child of the document, not the body.
+            if self._after_html:
+                self.root.append_child(node)
+            elif self.html is not None:
+                self.html.append_child(node)
+            else:
+                self.root.append_child(node)
+            return
         if kind in (8, 10):                     # a comment or a doctype
             self._enter()
             self.target.append_child(node)
@@ -538,6 +577,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
             self.mode = "after-body"
         elif tag == "html" and self.html is not None:
             self.mode = "after-body"
+            self._after_html = True
 
     def write_markup(self, markup):
         """Splice written markup into the input stream (``document.write``): the tokens
@@ -577,8 +617,7 @@ class IncrementalDOMParser(_TreeBuilderMixin):
                 else: self._append(Text(unescape(value), services=self.services))
             elif kind == "comment": self._append(Comment(value, services=self.services))
             elif kind == "decl":
-                from ..dom.character_data import DocumentType
-                parts = value.split(None, 1); self._append(DocumentType(name=parts[1].strip() if len(parts) > 1 else "html", services=self.services))
+                self._append(_document_type(value, self.services))
             if self.services.document_services.parser_is_blocked(): return False
         if self.building:
             # A document whose markup placed nothing still gets the skeleton, as the last step.

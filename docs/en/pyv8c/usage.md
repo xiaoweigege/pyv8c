@@ -85,6 +85,7 @@ The SQLite file can contain credentials in cookies and site storage. Keep it in 
 | Call | Contract |
 | --- | --- |
 | `set_content(html, url="about:blank")` | Injects HTML and awaits wait_until (load by default); commit exposes an in-progress document |
+| `html(raw=False)` | Returns an offline HTML snapshot of the rendered document (including DOCTYPE): removes `script` and existing `base` elements and inserts a `<base>` for the current URL at the start of `head`; `raw=True` returns the browser's full serialization (keeping scripts and base). Iframes remain tags without inlining child documents |
 | `goto(url, timeout=30, wait_until="load")` | Navigates and waits for `commit`, `domcontentloaded`, or `load`; `None` is treated as the commit phase |
 | `evaluate(script, filename=None, timeout=30)` | Executes source code and materializes returnable data; does not automatically await Promises |
 | `evaluate_handle(script, filename=None)` | Returns a primitive value or a live JS handle; does not perform data snapshot conversion |
@@ -172,7 +173,7 @@ The current time control estimates internal field dimensions using a 24-hour clo
 | `interface_overrides` | None; experimental replacement callbacks for interface members |
 | `webgl_backend` | `simulated`; WebGL backend, `angle` is experimental (see [ANGLE prototype](angle-prototype.md)) |
 | `angle_library_dir` | None; EGL/GLES library directory for ANGLE, resolved by `comfy-angle` when unset |
-| `idl_path` | None. When omitted, a packaged Mac profile path pairs with `idl/idl-158.0.8127.36.zip` (a missing file falls back). `Browser()` with no environment, a mapping, a `BrowserEnvironment`, and any other profile all read the in-package `idl.zip`. An explicit path wins. A direct `Idl.load()` still reads the in-package `idl.zip` |
+| `idl_path` | None. When omitted, a packaged Mac profile path pairs with `idl/idl-159.0.8154.113.zip` (a missing file falls back). `Browser()` with no environment, a mapping, a `BrowserEnvironment`, and any other profile all read the in-package `idl.zip`. An explicit path wins. A direct `Idl.load()` still reads the in-package `idl.zip` |
 | `baseline_mismatch` | `warn`; warns when the implementation or Window order does not match the selected baseline, `error` enables strict validation |
 
 `new_profile(proxy=..., trace=..., traceable=..., trace_callback=..., trace_scripts=...)` can set the corresponding session options; `new_page(trace_scripts=...)` can also override script filtering, see [Browser Tracing](tracing.md). For thread restrictions on network and resource callbacks, see [Resource Loading](resource-loading.md).

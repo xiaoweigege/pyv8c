@@ -7,6 +7,7 @@ from ...foundation.urls import credentials_netloc, origin_string
 from ...web.dom.collections import DOMTokenList, HYPERLINK_REL_TOKENS, LINK_REL_TOKENS
 from .utils import url_value, set_url_value
 from .elements import HTMLElement
+from .window_features import WindowFeaturesMixin
 
 
 #: The destinations ``link.as`` may report; anything else reads back as empty.
@@ -54,7 +55,7 @@ class HTMLLinkElement(HTMLElement):
 
 
 @interface('HTMLAnchorElement', 'HTMLElement')
-class HTMLAnchorElement(HTMLElement):
+class HTMLAnchorElement(WindowFeaturesMixin, HTMLElement):
     """``<a>``: the URL decomposition members ``href`` carries.  Assigning one parses
     the current href, replaces that component and writes the result back, per URLUtils."""
 
@@ -136,3 +137,8 @@ class HTMLAnchorElement(HTMLElement):
         window = getattr(getattr(self._services, "document_services", None), "window", None)
         if window is not None:
             window.location.set_href(href)
+
+
+@interface('HTMLAreaElement', 'HTMLElement')
+class HTMLAreaElement(WindowFeaturesMixin, HTMLElement):
+    """``<area>``: its hyperlink URL surface plus the reflected window features."""

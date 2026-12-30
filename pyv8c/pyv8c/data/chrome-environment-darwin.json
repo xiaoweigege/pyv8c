@@ -4,7 +4,7 @@
     "browser": "Chrome/159.0.8154.113",
     "executable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "platform": "darwin",
-    "collected": "2026-12-26T13:00:10+00:00",
+    "collected": "2026-12-29T17:05:02+00:00",
     "arguments": [
       "--remote-debugging-port=0",
       "--remote-allow-origins=*",
@@ -18,16 +18,7 @@
       "--window-size=1920,1080",
       "--window-position=80,60"
     ],
-    "extensions": "/tmp/pyv8c-empty-chrome-profile",
-    "preserved_overrides": [
-      "media.prefers_color_scheme",
-      "fonts.default_family",
-      "form_controls.file_button_label",
-      "form_controls.file_empty_label",
-      "form_controls.reset_label",
-      "form_controls.submit_label",
-      "form_controls.time_font_family"
-    ]
+    "extensions": "/tmp/pyv8c-empty-chrome-profile"
   },
   "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
   "app_version": "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
@@ -54,14 +45,14 @@
   "screen.width": 2056,
   "screen.height": 1329,
   "screen.avail_width": 2056,
-  "screen.avail_height": 1231,
+  "screen.avail_height": 1232,
   "screen.avail_left": 0,
   "screen.avail_top": 39,
   "screen.color_depth": 30,
   "screen.pixel_depth": 30,
   "connection.effective_type": "4g",
   "connection.rtt": 100,
-  "connection.downlink": 1.55,
+  "connection.downlink": 1.45,
   "connection.save_data": false,
   "battery.charging": true,
   "battery.charging_time": 0.0,
@@ -205,7 +196,7 @@
     "KeyA": "a",
     "Backquote": "`",
     "KeyL": "l",
-    "IntlBackslash": "§",
+    "IntlBackslash": "\u00a7",
     "Quote": "'",
     "KeyW": "w",
     "Digit8": "8",
@@ -376,7 +367,6 @@
     "width",
     "zoom"
   ],
-  "media.prefers_color_scheme": "light",
   "speech.voices": [
     {
       "name": "Google Deutsch",
@@ -403,25 +393,25 @@
       "default": false
     },
     {
-      "name": "Google español",
+      "name": "Google espa\u00f1ol",
       "lang": "es-ES",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google español de Estados Unidos",
+      "name": "Google espa\u00f1ol de Estados Unidos",
       "lang": "es-US",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google français",
+      "name": "Google fran\u00e7ais",
       "lang": "fr-FR",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google हिन्दी",
+      "name": "Google \u0939\u093f\u0928\u094d\u0926\u0940",
       "lang": "hi-IN",
       "local_service": false,
       "default": false
@@ -439,13 +429,13 @@
       "default": false
     },
     {
-      "name": "Google 日本語",
+      "name": "Google \u65e5\u672c\u8a9e",
       "lang": "ja-JP",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google 한국의",
+      "name": "Google \ud55c\uad6d\uc758",
       "lang": "ko-KR",
       "local_service": false,
       "default": false
@@ -463,31 +453,31 @@
       "default": false
     },
     {
-      "name": "Google português do Brasil",
+      "name": "Google portugu\u00eas do Brasil",
       "lang": "pt-BR",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google русский",
+      "name": "Google \u0440\u0443\u0441\u0441\u043a\u0438\u0439",
       "lang": "ru-RU",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google 普通话（中国大陆）",
+      "name": "Google\u00a0\u666e\u901a\u8bdd\uff08\u4e2d\u56fd\u5927\u9646\uff09",
       "lang": "zh-CN",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google 粤語（香港）",
+      "name": "Google\u00a0\u7ca4\u8a9e\uff08\u9999\u6e2f\uff09",
       "lang": "zh-HK",
       "local_service": false,
       "default": false
     },
     {
-      "name": "Google 國語（臺灣）",
+      "name": "Google \u570b\u8a9e\uff08\u81fa\u7063\uff09",
       "lang": "zh-TW",
       "local_service": false,
       "default": false
@@ -1112,7 +1102,7 @@
       "full_name": "Hiragino Sans W8",
       "family": "Hiragino Sans W8",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W8.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W8.ttc",
       "index": 0
     },
     {
@@ -1120,15 +1110,15 @@
       "full_name": ".Hiragino Kaku Gothic Interface W8",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W8",
-      "path": "ヒラギノ角ゴシック W8.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W8.ttc",
       "index": 1
     },
     {
       "postscript_name": "HiraKakuStd-W8",
-      "full_name": "ヒラギノ角ゴ Std W8",
+      "full_name": "\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4 Std W8",
       "family": "Hiragino Kaku Gothic Std W8",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W8.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W8.ttc",
       "index": 2
     },
     {
@@ -1136,7 +1126,7 @@
       "full_name": "Hiragino Kaku Gothic StdN W8",
       "family": "Hiragino Kaku Gothic StdN W8",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W8.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W8.ttc",
       "index": 3
     },
     {
@@ -1176,7 +1166,7 @@
       "full_name": "Hiragino Sans W9",
       "family": "Hiragino Sans W9",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W9.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W9.ttc",
       "index": 0
     },
     {
@@ -1184,7 +1174,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W9",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W9",
-      "path": "ヒラギノ角ゴシック W9.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W9.ttc",
       "index": 1
     },
     {
@@ -1888,7 +1878,7 @@
       "full_name": "HiraMinProN-W3",
       "family": "Hiragino Mincho ProN W3",
       "style": "Regular",
-      "path": "ヒラギノ明朝 ProN.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u660e\u671d ProN.ttc",
       "index": 0
     },
     {
@@ -1896,7 +1886,7 @@
       "full_name": "HiraMinPro-W3",
       "family": "Hiragino Mincho Pro W3",
       "style": "Regular",
-      "path": "ヒラギノ明朝 ProN.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u660e\u671d ProN.ttc",
       "index": 1
     },
     {
@@ -1904,7 +1894,7 @@
       "full_name": "HiraMinProN-W6",
       "family": "Hiragino Mincho ProN W6",
       "style": "Regular",
-      "path": "ヒラギノ明朝 ProN.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u660e\u671d ProN.ttc",
       "index": 2
     },
     {
@@ -1912,7 +1902,7 @@
       "full_name": "HiraMinPro-W6",
       "family": "Hiragino Mincho Pro W6",
       "style": "Regular",
-      "path": "ヒラギノ明朝 ProN.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u660e\u671d ProN.ttc",
       "index": 3
     },
     {
@@ -1925,8 +1915,8 @@
     },
     {
       "postscript_name": "AlBayan",
-      "full_name": "البيان بسيط",
-      "family": "البيان",
+      "full_name": "\u0627\u0644\u0628\u064a\u0627\u0646 \u0628\u0633\u064a\u0637",
+      "family": "\u0627\u0644\u0628\u064a\u0627\u0646",
       "style": "Plain",
       "path": "AlBayan.ttc",
       "index": 0
@@ -1941,8 +1931,8 @@
     },
     {
       "postscript_name": "AlBayan-Bold",
-      "full_name": "البيان عريض",
-      "family": "البيان",
+      "full_name": "\u0627\u0644\u0628\u064a\u0627\u0646 \u0639\u0631\u064a\u0636",
+      "family": "\u0627\u0644\u0628\u064a\u0627\u0646",
       "style": "Bold",
       "path": "AlBayan.ttc",
       "index": 2
@@ -2301,8 +2291,8 @@
     },
     {
       "postscript_name": "Nadeem",
-      "full_name": "نديم عادي",
-      "family": "نديم",
+      "full_name": "\u0646\u062f\u064a\u0645 \u0639\u0627\u062f\u064a",
+      "family": "\u0646\u062f\u064a\u0645",
       "style": "Regular",
       "path": "Nadeem.ttc",
       "index": 0
@@ -3559,7 +3549,7 @@
       "postscript_name": "Thonburi-Bold",
       "full_name": "Thonburi Bold",
       "family": "Thonburi",
-      "style": "粗體",
+      "style": "\u7c97\u9ad4",
       "path": "Thonburi.ttc",
       "index": 1
     },
@@ -3877,16 +3867,16 @@
     },
     {
       "postscript_name": "GujaratiMT",
-      "full_name": "गुजराती एचटी",
-      "family": "गुजराती एचटी",
+      "full_name": "\u0917\u0941\u091c\u0930\u093e\u0924\u0940 \u090f\u091a\u091f\u0940",
+      "family": "\u0917\u0941\u091c\u0930\u093e\u0924\u0940 \u090f\u091a\u091f\u0940",
       "style": "Regular",
       "path": "GujaratiMT.ttc",
       "index": 0
     },
     {
       "postscript_name": "GujaratiMT-Bold",
-      "full_name": "गुजराती एचटी बोल्ड",
-      "family": "गुजराती एचटी",
+      "full_name": "\u0917\u0941\u091c\u0930\u093e\u0924\u0940 \u090f\u091a\u091f\u0940 \u092c\u094b\u0932\u094d\u0921",
+      "family": "\u0917\u0941\u091c\u0930\u093e\u0924\u0940 \u090f\u091a\u091f\u0940",
       "style": "Bold",
       "path": "GujaratiMT.ttc",
       "index": 1
@@ -4701,16 +4691,16 @@
     },
     {
       "postscript_name": "InaiMathi",
-      "full_name": "इनाईमाथी",
-      "family": "इनाईमाथी",
+      "full_name": "\u0907\u0928\u093e\u0908\u092e\u093e\u0925\u0940",
+      "family": "\u0907\u0928\u093e\u0908\u092e\u093e\u0925\u0940",
       "style": "Regular",
       "path": "InaiMathi-MN.ttc",
       "index": 0
     },
     {
       "postscript_name": "InaiMathi-Bold",
-      "full_name": "इनाईमाथी बोल्ड",
-      "family": "इनाईमाथी",
+      "full_name": "\u0907\u0928\u093e\u0908\u092e\u093e\u0925\u0940 \u092c\u094b\u0932\u094d\u0921",
+      "family": "\u0907\u0928\u093e\u0908\u092e\u093e\u0925\u0940",
       "style": "Bold",
       "path": "InaiMathi-MN.ttc",
       "index": 1
@@ -5181,8 +5171,8 @@
     },
     {
       "postscript_name": "MonotypeGurmukhi",
-      "full_name": "गुरुमुखी एमटी",
-      "family": "गुरुमुखी एमटी",
+      "full_name": "\u0917\u0941\u0930\u0941\u092e\u0941\u0916\u0940 \u090f\u092e\u091f\u0940",
+      "family": "\u0917\u0941\u0930\u0941\u092e\u0941\u0916\u0940 \u090f\u092e\u091f\u0940",
       "style": "Regular",
       "path": "Gurmukhi.ttf",
       "index": 0
@@ -5333,9 +5323,9 @@
     },
     {
       "postscript_name": "Damascus",
-      "full_name": "دمشق ریگولر",
-      "family": "دمشق",
-      "style": "ریگولر",
+      "full_name": "\u062f\u0645\u0634\u0642 \u0631\u06cc\u06af\u0648\u0644\u0631",
+      "family": "\u062f\u0645\u0634\u0642",
+      "style": "\u0631\u06cc\u06af\u0648\u0644\u0631",
       "path": "Damascus.ttc",
       "index": 0
     },
@@ -5349,9 +5339,9 @@
     },
     {
       "postscript_name": "DamascusLight",
-      "full_name": "دمشق لائٹ",
-      "family": "دمشق",
-      "style": "لائٹ",
+      "full_name": "\u062f\u0645\u0634\u0642 \u0644\u0627\u0626\u0679",
+      "family": "\u062f\u0645\u0634\u0642",
+      "style": "\u0644\u0627\u0626\u0679",
       "path": "Damascus.ttc",
       "index": 2
     },
@@ -5365,9 +5355,9 @@
     },
     {
       "postscript_name": "DamascusMedium",
-      "full_name": "دمشق میڈیم",
-      "family": "دمشق",
-      "style": "میڈیم",
+      "full_name": "\u062f\u0645\u0634\u0642 \u0645\u06cc\u0688\u06cc\u0645",
+      "family": "\u062f\u0645\u0634\u0642",
+      "style": "\u0645\u06cc\u0688\u06cc\u0645",
       "path": "Damascus.ttc",
       "index": 4
     },
@@ -5381,9 +5371,9 @@
     },
     {
       "postscript_name": "DamascusBold",
-      "full_name": "دمشق بولڈ",
-      "family": "دمشق",
-      "style": "بولڈ",
+      "full_name": "\u062f\u0645\u0634\u0642 \u0628\u0648\u0644\u0688",
+      "family": "\u062f\u0645\u0634\u0642",
+      "style": "\u0628\u0648\u0644\u0688",
       "path": "Damascus.ttc",
       "index": 6
     },
@@ -5397,9 +5387,9 @@
     },
     {
       "postscript_name": "DamascusSemiBold",
-      "full_name": "دمشق سیمی بولڈ",
-      "family": "دمشق",
-      "style": "سیمی بولڈ",
+      "full_name": "\u062f\u0645\u0634\u0642 \u0633\u06cc\u0645\u06cc \u0628\u0648\u0644\u0688",
+      "family": "\u062f\u0645\u0634\u0642",
+      "style": "\u0633\u06cc\u0645\u06cc \u0628\u0648\u0644\u0688",
       "path": "Damascus.ttc",
       "index": 8
     },
@@ -5997,16 +5987,16 @@
     },
     {
       "postscript_name": "GeezaPro",
-      "full_name": "گیزا پرو ریگولر",
-      "family": "گیزا پرو",
+      "full_name": "\u06af\u06cc\u0632\u0627 \u067e\u0631\u0648 \u0631\u06cc\u06af\u0648\u0644\u0631",
+      "family": "\u06af\u06cc\u0632\u0627 \u067e\u0631\u0648",
       "style": "Regular",
       "path": "GeezaPro.ttc",
       "index": 0
     },
     {
       "postscript_name": "GeezaPro-Bold",
-      "full_name": "گیزا پرو بولڈ",
-      "family": "گیزا پرو",
+      "full_name": "\u06af\u06cc\u0632\u0627 \u067e\u0631\u0648 \u0628\u0648\u0644\u0688",
+      "family": "\u06af\u06cc\u0632\u0627 \u067e\u0631\u0648",
       "style": "Bold",
       "path": "GeezaPro.ttc",
       "index": 1
@@ -6064,7 +6054,7 @@
       "full_name": "Hiragino Sans W7",
       "family": "Hiragino Sans W7",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W7.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W7.ttc",
       "index": 0
     },
     {
@@ -6072,7 +6062,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W7",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W7",
-      "path": "ヒラギノ角ゴシック W7.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W7.ttc",
       "index": 1
     },
     {
@@ -6208,7 +6198,7 @@
       "full_name": "HiraMaruPro-W4",
       "family": "Hiragino Maru Gothic Pro W4",
       "style": "Regular",
-      "path": "ヒラギノ丸ゴ ProN W4.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u4e38\u30b3\u3099 ProN W4.ttc",
       "index": 0
     },
     {
@@ -6216,7 +6206,7 @@
       "full_name": "HiraMaruProN-W4",
       "family": "Hiragino Maru Gothic ProN W4",
       "style": "Regular",
-      "path": "ヒラギノ丸ゴ ProN W4.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u4e38\u30b3\u3099 ProN W4.ttc",
       "index": 1
     },
     {
@@ -6224,7 +6214,7 @@
       "full_name": "Hiragino Sans W6",
       "family": "Hiragino Sans W6",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W6.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W6.ttc",
       "index": 0
     },
     {
@@ -6232,7 +6222,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W6",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W6",
-      "path": "ヒラギノ角ゴシック W6.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W6.ttc",
       "index": 1
     },
     {
@@ -6240,15 +6230,15 @@
       "full_name": "Hiragino Kaku Gothic ProN W6",
       "family": "Hiragino Kaku Gothic ProN W6",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W6.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W6.ttc",
       "index": 2
     },
     {
       "postscript_name": "HiraKakuPro-W6",
-      "full_name": "ヒラギノ角ゴ Pro W6",
+      "full_name": "\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4 Pro W6",
       "family": "Hiragino Kaku Gothic Pro W6",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W6.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W6.ttc",
       "index": 3
     },
     {
@@ -6256,7 +6246,7 @@
       "full_name": "Hiragino Sans W4",
       "family": "Hiragino Sans W4",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W4.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W4.ttc",
       "index": 0
     },
     {
@@ -6264,7 +6254,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W4",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W4",
-      "path": "ヒラギノ角ゴシック W4.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W4.ttc",
       "index": 1
     },
     {
@@ -6360,7 +6350,7 @@
       "full_name": "Hiragino Sans W5",
       "family": "Hiragino Sans W5",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W5.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W5.ttc",
       "index": 0
     },
     {
@@ -6368,7 +6358,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W5",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W5",
-      "path": "ヒラギノ角ゴシック W5.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W5.ttc",
       "index": 1
     },
     {
@@ -6504,7 +6494,7 @@
       "full_name": "Hiragino Sans W1",
       "family": "Hiragino Sans W1",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W1.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W1.ttc",
       "index": 0
     },
     {
@@ -6512,7 +6502,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W1",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W1",
-      "path": "ヒラギノ角ゴシック W1.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W1.ttc",
       "index": 1
     },
     {
@@ -6688,7 +6678,7 @@
       "full_name": "Hiragino Sans W0",
       "family": "Hiragino Sans W0",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W0.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W0.ttc",
       "index": 0
     },
     {
@@ -6696,7 +6686,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W0",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W0",
-      "path": "ヒラギノ角ゴシック W0.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W0.ttc",
       "index": 1
     },
     {
@@ -6720,7 +6710,7 @@
       "full_name": "Hiragino Sans W2",
       "family": "Hiragino Sans W2",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W2.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W2.ttc",
       "index": 0
     },
     {
@@ -6728,7 +6718,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W2",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W2",
-      "path": "ヒラギノ角ゴシック W2.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W2.ttc",
       "index": 1
     },
     {
@@ -6912,7 +6902,7 @@
       "full_name": "Hiragino Sans W3",
       "family": "Hiragino Sans W3",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W3.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W3.ttc",
       "index": 0
     },
     {
@@ -6920,7 +6910,7 @@
       "full_name": ".Hiragino Kaku Gothic Interface W3",
       "family": ".Hiragino Kaku Gothic Interface",
       "style": "W3",
-      "path": "ヒラギノ角ゴシック W3.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W3.ttc",
       "index": 1
     },
     {
@@ -6928,15 +6918,15 @@
       "full_name": "Hiragino Kaku Gothic ProN W3",
       "family": "Hiragino Kaku Gothic ProN W3",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W3.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W3.ttc",
       "index": 2
     },
     {
       "postscript_name": "HiraKakuPro-W3",
-      "full_name": "ヒラギノ角ゴ Pro W3",
+      "full_name": "\u30d2\u30e9\u30ae\u30ce\u89d2\u30b4 Pro W3",
       "family": "Hiragino Kaku Gothic Pro W3",
       "style": "Regular",
-      "path": "ヒラギノ角ゴシック W3.ttc",
+      "path": "\u30d2\u30e9\u30ad\u3099\u30ce\u89d2\u30b3\u3099\u30b7\u30c3\u30af W3.ttc",
       "index": 3
     },
     {
@@ -6960,7 +6950,7 @@
       "full_name": "Alibaba-PuHuiTi-R",
       "family": "Alibaba PuHuiTi R",
       "style": "Regular",
-      "path": "CC0_阿里普惠体Regular.ttf",
+      "path": "CC0_\u963f\u91cc\u666e\u60e0\u4f53Regular.ttf",
       "index": 0
     },
     {
@@ -6968,7 +6958,7 @@
       "full_name": "FZLanTingHei-R-GBK",
       "family": "FZLanTingHei-R-GBK",
       "style": "Regular",
-      "path": "兰亭黑_GBK.TTF",
+      "path": "\u5170\u4ead\u9ed1_GBK.TTF",
       "index": 0
     },
     {
@@ -6984,7 +6974,7 @@
       "full_name": "DFPHeiW3-GB",
       "family": "DFPHeiW3-GB",
       "style": "Regular",
-      "path": "华康黑体W3.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W3.ttf",
       "index": 0
     },
     {
@@ -7024,7 +7014,7 @@
       "full_name": "Alibaba-PuHuiTi-L",
       "family": "Alibaba PuHuiTi L",
       "style": "Regular",
-      "path": "CC0_阿里普惠体Light.ttf",
+      "path": "CC0_\u963f\u91cc\u666e\u60e0\u4f53Light.ttf",
       "index": 0
     },
     {
@@ -7096,7 +7086,7 @@
       "full_name": "DFPHeiW5-GB",
       "family": "DFPHeiW5-GB",
       "style": "Regular",
-      "path": "华康黑体W5.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W5.ttf",
       "index": 0
     },
     {
@@ -7104,7 +7094,7 @@
       "full_name": "DFPHeiW7-GB",
       "family": "DFPHeiW7-GB",
       "style": "Regular",
-      "path": "华康黑体W7.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W7.ttf",
       "index": 0
     },
     {
@@ -7264,7 +7254,7 @@
       "full_name": "DFPHeiW12-GB",
       "family": "DFPHeiW12-GB",
       "style": "Regular",
-      "path": "华康黑体W12.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W12.ttf",
       "index": 0
     },
     {
@@ -7304,7 +7294,7 @@
       "full_name": "Alibaba-PuHuiTi-H",
       "family": "Alibaba PuHuiTi H",
       "style": "Regular",
-      "path": "CC0_阿里普惠体Heavy.ttf",
+      "path": "CC0_\u963f\u91cc\u666e\u60e0\u4f53Heavy.ttf",
       "index": 0
     },
     {
@@ -7464,7 +7454,7 @@
       "full_name": "DFHeiW5-A",
       "family": "DFHeiW5-A",
       "style": "Regular",
-      "path": "华康黑体W5-A.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W5-A.ttf",
       "index": 0
     },
     {
@@ -7488,7 +7478,7 @@
       "full_name": "Alibaba-PuHuiTi-M",
       "family": "Alibaba PuHuiTi M",
       "style": "Regular",
-      "path": "CC0_阿里普惠体Medium.ttf",
+      "path": "CC0_\u963f\u91cc\u666e\u60e0\u4f53Medium.ttf",
       "index": 0
     },
     {
@@ -7520,7 +7510,7 @@
       "full_name": "DFPHeiW9-GB",
       "family": "DFPHeiW9-GB",
       "style": "Regular",
-      "path": "华康黑体W9.ttf",
+      "path": "\u534e\u5eb7\u9ed1\u4f53W9.ttf",
       "index": 0
     },
     {
@@ -7592,7 +7582,7 @@
       "full_name": "Alibaba-PuHuiTi-B",
       "family": "Alibaba PuHuiTi B",
       "style": "Bold",
-      "path": "CC0_阿里普惠体Bold.ttf",
+      "path": "CC0_\u963f\u91cc\u666e\u60e0\u4f53Bold.ttf",
       "index": 0
     },
     {
@@ -8443,10 +8433,10 @@
           "setAttributionReporting"
         ],
         "WebGLRenderingContext": [
-          "texElementImage2D"
+          "drawingBufferToneMapping"
         ],
         "WebGL2RenderingContext": [
-          "texElementImage2D"
+          "drawingBufferToneMapping"
         ],
         "VTTCue": [
           "lineAlign",
@@ -8480,6 +8470,9 @@
           "trackDefaults",
           "videoTracks"
         ],
+        "ShadowRoot": [
+          "activeFocusable"
+        ],
         "SecurityPolicyViolationEvent": [
           "evalHash",
           "urlHash"
@@ -8489,6 +8482,7 @@
         ],
         "SVGPathElement": [
           "getPathData",
+          "getPathSegmentAtLength",
           "setPathData"
         ],
         "SVGElement": [
@@ -8503,8 +8497,23 @@
           "ontouchmove",
           "ontouchstart"
         ],
+        "SVGAElement": [
+          "hash",
+          "host",
+          "hostname",
+          "origin",
+          "password",
+          "pathname",
+          "port",
+          "protocol",
+          "search",
+          "username"
+        ],
         "Request": [
           "getRetryOptions"
+        ],
+        "RTCRtpSender": [
+          "createEncodedSource"
         ],
         "RTCEncodedVideoFrame": [
           "setMetadata"
@@ -8537,12 +8546,14 @@
           "createMesh2DVertexBuffer",
           "drawMesh",
           "endLayer",
+          "fillGlyphRun",
+          "fillGlyphRuns",
           "fillTextCluster",
           "globalHDRHeadroom",
+          "shapeText",
+          "strokeGlyphRun",
+          "strokeGlyphRuns",
           "strokeTextCluster"
-        ],
-        "OffscreenCanvas": [
-          "getElementTransform"
         ],
         "NetworkInformation": [
           "downlinkMax",
@@ -8550,31 +8561,17 @@
           "type"
         ],
         "Navigator": [
-          "adAuctionComponents",
-          "canLoadAdAuctionFencedFrame",
-          "clearOriginJoinedAdInterestGroups",
           "contacts",
-          "createAdRequest",
-          "createAuctionNonce",
           "createHandwritingRecognizer",
-          "deprecatedReplaceInURN",
-          "deprecatedRunAdAuctionEnforcesKAnonymity",
-          "deprecatedURNToURL",
-          "finalizeAd",
-          "getInterestGroupAdAuctionData",
+          "crossOriginStorage",
           "globalPrivacyControl",
-          "joinAdInterestGroup",
-          "leaveAdInterestGroup",
           "lockedMode",
           "ml",
           "playHaptics",
           "preferences",
-          "protectedAudience",
           "queryHandwritingRecognizer",
           "rtc",
-          "runAdAuction",
-          "smartCard",
-          "updateAdInterestGroups"
+          "smartCard"
         ],
         "NavigateEvent": [
           "deferPageSwap"
@@ -8604,7 +8601,6 @@
           "iterationComposite"
         ],
         "HTMLTemplateElement": [
-          "buffer",
           "crossOrigin",
           "integrity",
           "referrerPolicy",
@@ -8639,7 +8635,6 @@
           "replacedByUserAgent"
         ],
         "HTMLIFrameElement": [
-          "adAuctionHeaders",
           "browsingTopics",
           "connectionAllowlist",
           "permissionsPolicy",
@@ -8648,11 +8643,12 @@
         "HTMLFrameSetElement": [
           "ongamepadrawinputchanged",
           "onmove",
+          "onopenerchange",
           "onorientationchange",
           "ontimezonechange"
         ],
-        "HTMLFieldSetElement": [
-          "checkable"
+        "HTMLFormElement": [
+          "windowFeatures"
         ],
         "HTMLElement": [
           "accessKeyLabel",
@@ -8674,22 +8670,24 @@
           "unbounded"
         ],
         "HTMLCanvasElement": [
-          "configureHighDynamicRange",
-          "layoutSubtree"
+          "configureHighDynamicRange"
         ],
         "HTMLBodyElement": [
           "ongamepadrawinputchanged",
           "onmove",
+          "onopenerchange",
           "onorientationchange",
           "ontimezonechange"
         ],
         "HTMLAreaElement": [
           "attributionSrc",
           "hreflang",
-          "type"
+          "type",
+          "windowFeatures"
         ],
         "HTMLAnchorElement": [
-          "attributionSrc"
+          "attributionSrc",
+          "windowFeatures"
         ],
         "GamepadButton": [
           "type"
@@ -8712,27 +8710,14 @@
           "convertQuadFromNode",
           "convertRectFromNode",
           "getBoxQuads",
-          "getCanvasTransform",
           "headingOffset",
           "headingReset",
           "matchContainer",
-          "setCanvasTransform"
-        ],
-        "DocumentType": [
-          "afterHTML",
-          "afterHTMLUnsafe",
-          "beforeHTML",
-          "beforeHTMLUnsafe",
-          "replaceWithHTML",
-          "replaceWithHTMLUnsafe",
-          "streamAfterHTML",
-          "streamAfterHTMLUnsafe",
-          "streamBeforeHTML",
-          "streamBeforeHTMLUnsafe",
-          "streamReplaceWithHTML",
-          "streamReplaceWithHTMLUnsafe"
+          "nextFocusable",
+          "previousFocusable"
         ],
         "Document": [
+          "activeFocusable",
           "browsingTopics",
           "convertPointFromNode",
           "convertQuadFromNode",
@@ -8742,6 +8727,7 @@
           "onautofill",
           "onbeforefilter",
           "oncomplete",
+          "onfocusreset",
           "onoverscrollcancel",
           "onoverscrollchanging",
           "onoverscrollend",
@@ -8751,7 +8737,6 @@
           "ontouchmove",
           "ontouchstart",
           "permissionsPolicy",
-          "requestStorageAccessFor",
           "setSequentialFocusStartingPoint",
           "spellCheckCustomDictionary"
         ],
@@ -8762,8 +8747,13 @@
           "createMesh2DVertexBuffer",
           "drawMesh",
           "endLayer",
+          "fillGlyphRun",
+          "fillGlyphRuns",
           "fillTextCluster",
           "globalHDRHeadroom",
+          "shapeText",
+          "strokeGlyphRun",
+          "strokeGlyphRuns",
           "strokeTextCluster"
         ],
         "CanvasGradient": [
@@ -8809,9 +8799,6 @@
         ],
         "GPUExternalTexture": [
           "isZeroCopy"
-        ],
-        "GPUQueue": [
-          "copyElementImageToTexture"
         ],
         "GPURenderPassEncoder": [
           "multiDrawIndexedIndirect",
@@ -8861,10 +8848,6 @@
           "onadvertisementreceived",
           "watchAdvertisements",
           "watchingAdvertisements"
-        ],
-        "ElementImage": [
-          "height",
-          "width"
         ],
         "CaptureController": [
           "oncapturedmousechange"
@@ -8917,17 +8900,11 @@
           "convertPointFromNode",
           "convertQuadFromNode",
           "convertRectFromNode",
-          "getBoxQuads"
-        ],
-        "FencedFrameConfig": [
-          "setSharedStorageContext"
-        ],
-        "HTMLInstallElement": [
-          "initialPermissionStatus",
-          "oninstallresult",
-          "onpromptaction",
-          "onpromptdismiss",
-          "permissionStatus"
+          "focus",
+          "getBoxQuads",
+          "nextFocusable",
+          "previousFocusable",
+          "selectorText"
         ],
         "HTMLUserMediaElement": [
           "initialPermissionStatus",
@@ -9049,7 +9026,7 @@
       "SpeechGrammarList": 1,
       "TimelineTriggerRangeList": 31
     },
-    "against": "2e91e7fb5f8b57404e064ac11bf69a98c15a2f463d861502e0fe787a0f267cad",
+    "against": "05a71de104c516a3e1d285235d595c4cc1b02e543c1d748176276db80435aade",
     "own_order": [
       "Object",
       "Function",
@@ -10296,11 +10273,5 @@
       "webkitRequestFileSystem",
       "webkitResolveLocalFileSystemURL"
     ]
-  },
-  "fonts.default_family": "PingFang SC",
-  "form_controls.file_button_label": "选择文件",
-  "form_controls.file_empty_label": "未选择任何文件",
-  "form_controls.reset_label": "重置",
-  "form_controls.submit_label": "提交",
-  "form_controls.time_font_family": "Menlo"
+  }
 }
