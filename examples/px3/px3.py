@@ -14,7 +14,7 @@ from pyv8c import pyv8
 from pyv8c.async_api import Browser
 
 DEFAULT_URL = 'https://www.skyscanner.com.au/sttc/px/captcha-v2/index.html?url=Lz8=&uuid=b74291f0-c061-11f1-ae58-2588bb3de0f3&vid=72d0bd15-c061-11f1-9900-dad3975d6'
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 READY = '''(() => {
   const node = document.querySelector('#px-captcha');
   return !!node && node.getBoundingClientRect().height > 4 && /press/i.test(node.textContent || '');

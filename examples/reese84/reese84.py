@@ -17,7 +17,7 @@ ORIGIN = 'https://orion.nv.gov'
 URL = ORIGIN + '/portal/public/#/public/nvsos/en/CaseXscreen?screen=external-GenericFilingsSearch&tabRoute=agent'
 SDK_PATH = '/sworthe-which-welcolmembling-those-That-th-edgem'
 API_URL = ORIGIN + '/core/api/_q/v1/nv-sos/public/CRAEntities'
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 
 
 def trim_resources(url, request):

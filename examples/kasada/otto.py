@@ -17,7 +17,7 @@ from pyv8c.async_api import Browser
 from pyv8c.network.curl_cffi import CurlCffiTransport
 
 DEFAULT_URL = 'https://www.otto.de/suche/banana/'
-DEFAULT_PROXY = 'http://127.0.0.1:6696'
+DEFAULT_PROXY = 'http://127.0.0.1:7890'
 CHALLENGE_FILES = {'ips.js', 'p.js', 'rc.js', 'fp', 'mfc', 'tl'}
 PRODUCT = 'article[data-qa="reptile-product-tile"]'
 

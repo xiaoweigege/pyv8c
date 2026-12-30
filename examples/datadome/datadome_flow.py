@@ -31,20 +31,20 @@ from pyv8c.network.wreq import WreqTransport
 from wreq import Emulation, Profile
 from wreq.emulation import Platform
 
-# URL = 'https://www.canlii.org/'
+URL = 'https://www.canlii.org/'
 # URL = 'https://www.neimanmarcus.com/'
 # URL = 'https://www.cma-cgm.com/'
 # URL = 'https://www.liberation.fr/'
 # URL = 'https://www.hermes.com/us/en/product/sursoie-to-go-pouch-H087533CCAB/'
 # URL = 'https://www.seloger.com/' # ip 封禁有
-# URL = 'https://www.ubaldi.com/accueil/' # 有 captcha, 没通过 风控好像挺高的, 一旦环境没有通过,后面好像通过挺难的.
+URL = 'https://www.ubaldi.com/accueil/'  # 有 captcha, 没通过 风控好像挺高的, 一旦环境没有通过,后面好像通过挺难的.
 # URL = 'https://www.shutterstock.com/zh/?dd_referrer='
 # URL = 'https://www.yelp.com/?dd_referrer='
 # URL = 'https://www.hellyhansen.com/'
-URL = 'https://www.norauto.fr/' # redirect 之后会 403 可能需要继续处理？
+URL = 'https://www.norauto.fr/'  # redirect 之后会 403 可能需要继续处理？
 # URL = 'https://www.fnac.com/'
 # URL = 'https://free3d.com'
-# URL = 'https://widget.thefork.com/' # 有检测 tls 指纹, 开抓包会直接封禁
+# URL = 'https://widget.thefork.com/en' # 有检测 tls 指纹, 开抓包会直接封禁
 
 # DEFAULT_PROXY = 'http://127.0.0.1:9000'
 DEFAULT_PROXY = 'http://127.0.0.1:7890'
@@ -274,6 +274,8 @@ async def run(*, url=URL, proxy=DEFAULT_PROXY, timeout=90, max_rounds=5):
     #: 首页的每次响应，以及每种挑战每次提交的结果。
     seen = {'home': [], 'submissions': [], 'tags': None}
 
+    logger.info(f'访问: {URL}')
+
     def intercept(request_url, request):
         return allow_request(request_url, request, url=url, seen=seen)
 
@@ -361,15 +363,18 @@ async def main():
     proxy = None if args.proxy.lower() in {'none', ''} else args.proxy
     logger.remove()
     logger.add(sys.stdout, level='INFO', filter=lambda record: record['name'] == __name__)
-    try:
-        result = await run(url=args.url, proxy=proxy, timeout=args.timeout, max_rounds=args.max_rounds)
-    except TimeoutError:
-        logger.error('运行失败：等待 {} 秒仍没有走完挑战', args.timeout)
-        return 1
-    except (Exception, pyv8.JSException, pyv8.JavaScriptTerminated) as error:  # noqa: BLE001
-        logger.error('运行失败：{}: {}', type(error).__name__, error)
-        return 1
-    logger.success('首页放行：HTTP {}，共 {} 轮，耗时 {} 秒', result['status'], result['rounds'], result['elapsed'])
+    for _ in range(1):
+        try:
+            result = await run(url=args.url, proxy=proxy, timeout=args.timeout, max_rounds=args.max_rounds)
+            logger.success('首页放行：HTTP {}，共 {} 轮，耗时 {} 秒', result['status'], result['rounds'],
+                           result['elapsed'])
+        except TimeoutError:
+            logger.error('运行失败：等待 {} 秒仍没有走完挑战', args.timeout)
+            # return 1
+        except (Exception, pyv8.JSException, pyv8.JavaScriptTerminated) as error:  # noqa: BLE001
+            logger.error('运行失败：{}: {}', type(error).__name__, error)
+            # return 1
+
     return 0
 
 

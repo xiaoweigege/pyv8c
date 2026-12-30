@@ -191,6 +191,7 @@ async def run(*, proxy=DEFAULT_PROXY, timeout=120, park=None):
                             '最后一次导航 POST HTTP {}，可使用 page.net 获取目标数据',
                             last_post['status'],
                         )
+
                         return {
                             'elapsed': round(loop.time() - started, 2),
                             'status': last_post['status'],
